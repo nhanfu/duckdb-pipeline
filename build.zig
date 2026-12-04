@@ -1,0 +1,56 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const duckdb_dir = b.option([]const u8, "duckdb_dir", "Thư mục chứa duckdb.h và libduckdb.so") orelse "/opt/duckdb";
+    const pq_include = b.option([]const u8, "pq_include", "Thư mục chứa libpq-fe.h") orelse "/usr/include/postgresql";
+    const pg_include = b.option([]const u8, "pg_include", "Thư mục include server của Postgres (để build ext)");
+
+    const tc = b.addTranslateC(.{
+        .root_source_file = b.path("src/c.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    tc.addIncludePath(.{ .cwd_relative = duckdb_dir });
+    tc.addIncludePath(.{ .cwd_relative = pq_include });
+    const c_mod = tc.createModule();
+
+    const core = b.addModule("core", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    core.addImport("c", c_mod);
+    core.addLibraryPath(.{ .cwd_relative = duckdb_dir });
+    core.addRPath(.{ .cwd_relative = duckdb_dir });
+    core.linkSystemLibrary("duckdb", .{});
+    core.linkSystemLibrary("pq", .{});
+
+    const tests = b.addTest(.{ .root_module = core });
+    const run_tests = b.addRunArtifact(tests);
+    const test_step = b.step("test", "Chạy unit test");
+    test_step.dependOn(&run_tests.step);
+
+    // Extension Postgres: zig build ext -Dpg_include=$(pg_config --includedir-server)
+    if (pg_include) |inc| {
+        const ext_mod = b.createModule(.{
+            .root_source_file = b.path("src/ext.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        ext_mod.addImport("c", c_mod);
+        ext_mod.addLibraryPath(.{ .cwd_relative = duckdb_dir });
+        ext_mod.addRPath(.{ .cwd_relative = duckdb_dir });
+        ext_mod.linkSystemLibrary("duckdb", .{});
+        ext_mod.linkSystemLibrary("pq", .{});
+        ext_mod.addIncludePath(.{ .cwd_relative = inc });
+        ext_mod.addCSourceFile(.{ .file = b.path("ext/duck.c"), .flags = &.{ "-fPIC", "-fno-strict-aliasing", "-fwrapv" } });
+        const lib = b.addLibrary(.{ .name = "duck", .linkage = .dynamic, .root_module = ext_mod });
+        const ext_step = b.step("ext", "Build duck.so cho Postgres");
+        ext_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
+    }
+}

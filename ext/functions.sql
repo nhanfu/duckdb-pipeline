@@ -1,0 +1,8 @@
+CREATE FUNCTION duck_lsn_to_int(text) RETURNS bigint
+  AS 'MODULE_PATHNAME' LANGUAGE C IMMUTABLE STRICT;
+CREATE FUNCTION duck_last_commit_lsn() RETURNS pg_lsn
+  AS 'MODULE_PATHNAME' LANGUAGE C;
+CREATE FUNCTION duck_wait_lsn(node text, lsn pg_lsn, timeout_ms int DEFAULT 5000) RETURNS boolean
+  AS 'MODULE_PATHNAME' LANGUAGE C STRICT;
+CREATE FUNCTION duck_query(node text, sql text) RETURNS SETOF jsonb
+  AS 'MODULE_PATHNAME' LANGUAGE C STRICT;

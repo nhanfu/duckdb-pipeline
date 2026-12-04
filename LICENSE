@@ -1,0 +1,76 @@
+duck Source-Available License, Version 1.0
+
+Copyright (c) 2026 Nhan Nguyen. All rights reserved.
+
+1. Definitions
+
+"Software" means this project's source code, build scripts, documentation and
+any binaries built from them, including modifications and derivative works.
+
+"Licensor" means the copyright holder named above.
+
+"Permitted Use" means use of the Software for any of the following:
+  (a) personal, non-commercial use;
+  (b) academic, educational and scientific research;
+  (c) evaluation, prototyping, development, testing and benchmarking, provided
+      the Software is not used to process live business data or to serve
+      production workloads;
+  (d) contribution to the Software itself.
+
+"Enterprise Use" means any use of the Software by or on behalf of a company,
+government body or other organization that is not a Permitted Use. This
+includes, without limitation: running the Software in production or against
+live business data; using it as part of a product or service offered to third
+parties (including hosted or managed services); and distributing it, alone or
+bundled, in a commercial offering.
+
+2. Grant for Permitted Use
+
+Subject to this license, the Licensor grants you a free, worldwide,
+non-exclusive, non-transferable, revocable license to use, copy, modify and
+run the Software for Permitted Use. Employees of an organization may do so
+within (c) above without a commercial license.
+
+3. Enterprise Use requires a commercial license
+
+You must obtain a written commercial license from the Licensor before any
+Enterprise Use. Without one, Enterprise Use is not permitted. Contact:
+nhan.html@gmail.com.
+
+4. Redistribution
+
+You may redistribute the Software or your modifications only for Permitted Use,
+only under this same license, and only with this file and all copyright
+notices intact. Modified files must carry a notice that they were changed.
+Redistribution for Enterprise Use requires a commercial license.
+
+5. Third-party components
+
+The Software depends on third-party software (including Zig, PostgreSQL,
+Redis/hiredis and DuckDB). Those components remain under their own licenses,
+which are not changed by this file.
+
+6. Ownership and contributions
+
+The Licensor retains all rights not expressly granted. Unless agreed otherwise
+in writing, a contribution you submit to the Software is licensed to the
+Licensor under terms that allow the Licensor to use, modify and relicense it
+(including under commercial licenses).
+
+7. Termination
+
+This license terminates automatically if you breach it. On termination you
+must stop using the Software and delete your copies. Sections 5, 6, 8 and 9
+survive termination.
+
+8. No warranty
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+PURPOSE AND NON-INFRINGEMENT.
+
+9. Limitation of liability
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, THE LICENSOR IS NOT LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
+ARISING FROM OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.
