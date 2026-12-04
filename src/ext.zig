@@ -7,6 +7,8 @@ const pipeline = core.pipeline;
 const relay = core.relay;
 const route = core.route;
 const dispatcher = core.dispatcher;
+const appconfig = core.appconfig;
+const scope = core.scope;
 
 const gpa = std.heap.c_allocator;
 
@@ -25,10 +27,13 @@ const Guc = struct {
     const nodes = 3;
     const ext_dir = 4;
     const publication = 5;
+    const config_file = 6;
     const redis_port = 0;
     const node_timeout_s = 1;
     const wait_ms = 2;
     const redis_db = 3;
+    const config_gen = 4;
+    const enabled = 5;
 };
 
 const LOG = 0;
@@ -51,18 +56,156 @@ fn gucStr(id: c_int, default: [:0]const u8) [:0]const u8 {
     return default;
 }
 
-fn loadConfig() pipeline.Config {
-    return .{
-        .redis_host = gucStr(Guc.redis_host, "127.0.0.1"),
-        .redis_port = @intCast(duck_c_guc_int(Guc.redis_port)),
-        .redis_db = @intCast(duck_c_guc_int(Guc.redis_db)),
-        .pg_conninfo = gucStr(Guc.conninfo, "dbname=postgres"),
-        .slot = gucStr(Guc.slot, "duck_slot"),
-        .publication = gucStr(Guc.publication, "duck_pub"),
-        .ext_dir = if (duck_c_guc_str(Guc.ext_dir)) |p| (if (std.mem.span(p).len > 0) std.mem.span(p) else null) else null,
-        .node_timeout_ms = @as(i64, duck_c_guc_int(Guc.node_timeout_s)) * 1000,
-    };
+// =================== cấu hình ===================
+// Nếu `duck.config_file` đặt thì mọi thiết lập (Postgres, Redis, node, phạm vi) lấy từ YAML; nếu không thì
+// dùng các GUC duck.*. File được đọc lại khi `duck.config_generation` hoặc đường dẫn đổi (duckctl reload).
+var cfg_app: ?appconfig.App = null;
+var cfg_nodes_text: ?[]u8 = null;
+var cfg_conninfo: ?[:0]u8 = null;
+var cfg_seen_gen: c_int = -1;
+var cfg_seen_path: ?[]u8 = null;
+
+fn configPath() []const u8 {
+    return if (duck_c_guc_str(Guc.config_file)) |p| std.mem.span(p) else "";
 }
+
+fn clearSettings() void {
+    if (cfg_app) |*a| a.deinit();
+    cfg_app = null;
+    if (cfg_nodes_text) |t| gpa.free(t);
+    cfg_nodes_text = null;
+    if (cfg_conninfo) |t| gpa.free(t);
+    cfg_conninfo = null;
+}
+
+/// Đọc lại YAML nếu đường dẫn hoặc thế hệ đổi. Đọc lỗi thì giữ cấu hình cũ (và báo một lần).
+fn refreshSettings() void {
+    const path = configPath();
+    const gen = duck_c_guc_int(Guc.config_gen);
+    const same_path = if (cfg_seen_path) |p| std.mem.eql(u8, p, path) else path.len == 0;
+    if (gen == cfg_seen_gen and same_path) return;
+    cfg_seen_gen = gen;
+    if (cfg_seen_path) |p| gpa.free(p);
+    cfg_seen_path = gpa.dupe(u8, path) catch null;
+    if (path.len == 0) {
+        clearSettings();
+        return;
+    }
+    var d: appconfig.Diag = .{};
+    var app = appconfig.loadFile(gpa, path, &d) catch |e| {
+        logf(WARNING, "duck: cấu hình {s} lỗi ({s}): {s}; giữ cấu hình cũ", .{ path, @errorName(e), d.message() });
+        return;
+    };
+    var skipped: u32 = 0;
+    app.resolveSecrets(&d, true, &skipped) catch |e| {
+        logf(WARNING, "duck: bí mật trong cấu hình {s} lỗi ({s}): {s}; giữ cấu hình cũ", .{ path, @errorName(e), d.message() });
+        app.deinit();
+        return;
+    };
+    const nt = app.nodesText(gpa) catch {
+        app.deinit();
+        return;
+    };
+    const ci = app.conninfo(gpa) catch {
+        gpa.free(nt);
+        app.deinit();
+        return;
+    };
+    clearSettings();
+    cfg_app = app;
+    cfg_nodes_text = nt;
+    cfg_conninfo = ci;
+    logf(LOG, "duck: đã nạp cấu hình {s} (database {s}, {d} node)", .{ path, app.database, app.nodes.len });
+}
+
+fn enabled() bool {
+    return duck_c_guc_int(Guc.enabled) != 0;
+}
+
+/// Văn bản danh sách node đang hiệu lực (YAML hoặc GUC). Hợp lệ đến lần refresh kế tiếp.
+fn nodesTextNow() []const u8 {
+    refreshSettings();
+    if (configPath().len > 0) return cfg_nodes_text orelse "";
+    return if (duck_c_guc_str(Guc.nodes)) |p| std.mem.span(p) else "";
+}
+
+fn extDirNow() ?[]const u8 {
+    refreshSettings();
+    if (configPath().len > 0) return if (cfg_app) |a| a.extension_dir else null;
+    return if (duck_c_guc_str(Guc.ext_dir)) |p| (if (std.mem.span(p).len > 0) std.mem.span(p) else null) else null;
+}
+
+/// Ảnh chụp cấu hình dùng trong một vòng đời của worker; mọi chuỗi thuộc `arena`.
+const LoopCfg = struct {
+    arena: std.heap.ArenaAllocator,
+    cfg: pipeline.Config,
+    nodes: []config.Node,
+    app: ?*appconfig.App, // bản sao YAML (null: chế độ GUC)
+    gen: c_int,
+    path: []const u8,
+    nodes_text: []const u8,
+
+    fn load() !*LoopCfg {
+        refreshSettings();
+        const self = try gpa.create(LoopCfg);
+        errdefer gpa.destroy(self);
+        self.arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        self.gen = duck_c_guc_int(Guc.config_gen);
+        self.path = try a.dupe(u8, configPath());
+        self.app = null;
+        if (self.path.len > 0) {
+            // trỏ vào bản toàn cục (đã kiểm tra hợp lệ); chỉ dùng trước khi `stale()` báo đổi
+            if (cfg_app == null) return error.NoConfig;
+            const copy: *appconfig.App = &cfg_app.?;
+            self.app = copy;
+            self.nodes_text = try a.dupe(u8, try copy.nodesText(a));
+            self.nodes = try config.parseNodes(a, self.nodes_text);
+            self.cfg = .{
+                .redis_host = try a.dupeSentinel(u8, copy.redis_host, 0),
+                .redis_port = copy.redis_port,
+                .redis_db = copy.redis_db,
+                .pg_conninfo = try copy.conninfo(a),
+                .slot = try a.dupe(u8, gucStr(Guc.slot, "duck_slot")),
+                .publication = try a.dupe(u8, gucStr(Guc.publication, "duck_pub")),
+                .ext_dir = if (copy.extension_dir) |x| try a.dupe(u8, x) else null,
+                .node_timeout_ms = @as(i64, copy.node_timeout_s) * 1000,
+            };
+        } else {
+            self.nodes_text = try a.dupe(u8, if (duck_c_guc_str(Guc.nodes)) |p| std.mem.span(p) else "");
+            self.nodes = try config.parseNodes(a, self.nodes_text);
+            self.cfg = .{
+                .redis_host = try a.dupeSentinel(u8, gucStr(Guc.redis_host, "127.0.0.1"), 0),
+                .redis_port = @intCast(duck_c_guc_int(Guc.redis_port)),
+                .redis_db = @intCast(duck_c_guc_int(Guc.redis_db)),
+                .pg_conninfo = try a.dupeSentinel(u8, gucStr(Guc.conninfo, "dbname=postgres"), 0),
+                .slot = try a.dupe(u8, gucStr(Guc.slot, "duck_slot")),
+                .publication = try a.dupe(u8, gucStr(Guc.publication, "duck_pub")),
+                .ext_dir = if (duck_c_guc_str(Guc.ext_dir)) |p| (if (std.mem.span(p).len > 0) try a.dupe(u8, std.mem.span(p)) else null) else null,
+                .node_timeout_ms = @as(i64, duck_c_guc_int(Guc.node_timeout_s)) * 1000,
+            };
+        }
+        return self;
+    }
+
+    fn deinit(self: *LoopCfg) void {
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+
+    /// Cấu hình đã đổi (hoặc worker bị tắt) kể từ lúc nạp: vòng lặp phải thoát để dựng lại.
+    fn stale(self: *const LoopCfg) bool {
+        refreshSettings();
+        if (duck_c_guc_int(Guc.config_gen) != self.gen) return true;
+        if (!std.mem.eql(u8, configPath(), self.path)) return true;
+        if (self.path.len == 0) {
+            const cur = if (duck_c_guc_str(Guc.nodes)) |p| std.mem.span(p) else "";
+            return !std.mem.eql(u8, cur, self.nodes_text);
+        }
+        return false;
+    }
+};
 
 // =================== SQL: LSN ===================
 export fn duck_zig_parse_lsn(s: [*]const u8, len: usize, out: *u64) c_int {
@@ -72,14 +215,26 @@ export fn duck_zig_parse_lsn(s: [*]const u8, len: usize, out: *u64) c_int {
 
 // =================== relay (background worker) ===================
 export fn duck_zig_relay_main() void {
-    while (true) {
+    while (enabled()) {
         relayLoop() catch |e| logf(WARNING, "duck relay: {s}, thử lại sau", .{@errorName(e)});
         _ = duck_c_wait(-1, 2000);
     }
 }
 
 fn relayLoop() !void {
-    const cfg = loadConfig();
+    const lc = try LoopCfg.load();
+    defer lc.deinit();
+    const cfg = lc.cfg;
+    if (lc.app) |app| {
+        // áp phạm vi replicate lên publication trước khi mở slot
+        const r = scope.sync(gpa, app, cfg.publication) catch |e| {
+            var d: [200]u8 = undefined;
+            logf(WARNING, "duck relay: áp phạm vi replicate lỗi: {s} {s}", .{ @errorName(e), lastPgError(&d, cfg.pg_conninfo) });
+            return e;
+        };
+        if (r.publication_changed) logf(LOG, "duck relay: đã cập nhật publication theo cấu hình", .{});
+        if (r.nodes_marked) logf(LOG, "duck relay: phạm vi đổi, các node sẽ dựng lại từ snapshot", .{});
+    }
     var buf: [600]u8 = undefined;
     const repl = std.fmt.bufPrint(&buf, "{s} replication=database\x00", .{cfg.pg_conninfo}) catch return error.NoSpaceLeft;
     const drv = try pipeline.RelayDriver.open(gpa, cfg, repl[0 .. repl.len - 1 :0]);
@@ -91,18 +246,39 @@ fn relayLoop() !void {
             return e;
         };
         _ = duck_c_wait(if (got) -1 else drv.socket(), if (got) 0 else 500);
+        if (!enabled() or lc.stale()) return;
     }
+}
+
+/// Lý do kết nối Postgres thất bại (để log rõ hơn một mã lỗi).
+fn lastPgError(buf: []u8, conninfo: [:0]const u8) []const u8 {
+    const pg = scope.Pg.connect(conninfo) catch return "(không kết nối được Postgres)";
+    defer pg.close();
+    const m = pg.errorMessage();
+    const n = @min(m.len, buf.len);
+    @memcpy(buf[0..n], m[0..n]);
+    return buf[0..n];
 }
 
 // =================== dispatcher (background worker) ===================
 export fn duck_zig_dispatcher_main() void {
-    while (true) {
+    while (enabled()) {
         dispatcherLoop() catch |e| logf(WARNING, "duck dispatcher: {s}, thử lại sau", .{@errorName(e)});
         _ = duck_c_wait(-1, 2000);
     }
 }
 
 var g_runners: ?[]pipeline.NodeRunner = null;
+
+/// 1 nếu có node để định tuyến tới (cấu hình đã nạp và danh sách node không rỗng).
+export fn duck_zig_routing_ready() c_int {
+    if (!enabled()) return 0;
+    if (configPath().len > 0) {
+        refreshSettings();
+        return if (cfg_app != null and cfg_app.?.nodes.len > 0) 1 else 0;
+    }
+    return if (nodesTextNow().len > 0) 1 else 0;
+}
 
 /// C gọi khi tiến trình thoát: đóng mọi DuckDB để không còn luồng sống lúc destructor tĩnh của libduckdb chạy.
 export fn duck_zig_shutdown() void {
@@ -115,11 +291,10 @@ export fn duck_zig_shutdown() void {
 }
 
 fn dispatcherLoop() !void {
-    const cfg = loadConfig();
-    const nodes_text = try gpa.dupe(u8, if (duck_c_guc_str(Guc.nodes)) |p| std.mem.span(p) else "");
-    defer gpa.free(nodes_text);
-    const nodes = try config.parseNodes(gpa, nodes_text);
-    defer gpa.free(nodes);
+    const lc = try LoopCfg.load();
+    defer lc.deinit();
+    const cfg = lc.cfg;
+    const nodes = lc.nodes;
     var bus = try dispatcher.RedisBus.init(gpa, cfg.redis_host, cfg.redis_port, cfg.io_timeout_ms, cfg.redis_db);
     defer bus.deinit();
     const runners = try gpa.alloc(pipeline.NodeRunner, nodes.len);
@@ -144,9 +319,8 @@ fn dispatcherLoop() !void {
             }
         }
         _ = duck_c_wait(-1, if (any) 0 else 50);
-        // đổi `duck.nodes` (SIGHUP): dựng lại
-        const cur = if (duck_c_guc_str(Guc.nodes)) |p| std.mem.span(p) else "";
-        if (!std.mem.eql(u8, cur, nodes_text)) return;
+        // tắt (duckctl stop) hoặc đổi cấu hình (SIGHUP): thoát để dựng lại
+        if (!enabled() or lc.stale()) return;
     }
 }
 
@@ -156,7 +330,7 @@ var pool_text: ?[]u8 = null;
 var pool_cfgs: ?[]config.Node = null;
 
 fn getPool() !*route.Pool {
-    const cur = if (duck_c_guc_str(Guc.nodes)) |p| std.mem.span(p) else "";
+    const cur = nodesTextNow();
     if (pool != null and pool_text != null and std.mem.eql(u8, pool_text.?, cur)) return &pool.?;
     if (pool) |*p| p.deinit();
     pool = null;
@@ -164,8 +338,7 @@ fn getPool() !*route.Pool {
     if (pool_text) |t| gpa.free(t);
     pool_text = try gpa.dupe(u8, cur);
     pool_cfgs = try config.parseNodes(gpa, pool_text.?);
-    const ext_dir: ?[]const u8 = if (duck_c_guc_str(Guc.ext_dir)) |p| (if (std.mem.span(p).len > 0) std.mem.span(p) else null) else null;
-    pool = try route.Pool.init(gpa, pool_cfgs.?, ext_dir);
+    pool = try route.Pool.init(gpa, pool_cfgs.?, extDirNow());
     return &pool.?;
 }
 

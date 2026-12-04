@@ -43,6 +43,14 @@ LANGUAGE sql STABLE AS $$
   ORDER BY 1, 2
 $$;
 
+-- Bảng có nằm trong phạm vi replicate (publication duck_pub) không. Event trigger chỉ ghi DDL của bảng trong phạm vi.
+CREATE OR REPLACE FUNCTION duck_in_scope(rel oid) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_publication_tables p ON p.schemaname = n.nspname AND p.tablename = c.relname
+                 WHERE c.oid = rel AND p.pubname = 'duck_pub')
+$$;
+
 CREATE OR REPLACE FUNCTION duck_ddl_end() RETURNS event_trigger
 LANGUAGE plpgsql AS $$
 DECLARE r record; seen oid[] := '{}'; stmt text; relname text;
@@ -50,10 +58,10 @@ BEGIN
   FOR r IN SELECT * FROM pg_event_trigger_ddl_commands() LOOP
     CONTINUE WHEN r.schema_name IS NULL AND r.command_tag <> 'CREATE SCHEMA';
     CONTINUE WHEN r.schema_name LIKE 'pg\_temp%' OR r.schema_name = 'pg_catalog';
-    IF r.object_type = 'table' AND r.command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO') THEN
+    IF r.object_type = 'table' AND r.command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO') AND duck_in_scope(r.objid) THEN
       PERFORM duck_fix_replica_identity(r.objid);
       INSERT INTO public._ddl_log(spec) VALUES (duck_table_spec(r.objid));
-    ELSIF r.object_type = 'table' AND r.command_tag = 'ALTER TABLE' AND NOT (r.objid = ANY (seen)) THEN
+    ELSIF r.object_type = 'table' AND r.command_tag = 'ALTER TABLE' AND NOT (r.objid = ANY (seen)) AND duck_in_scope(r.objid) THEN
       seen := seen || r.objid;
       relname := replace(split_part(r.object_identity, '.', 2), '"', '');
       -- current_query() có thể chứa nhiều câu lệnh: chọn câu ALTER TABLE nhắc tới bảng này
@@ -87,6 +95,15 @@ CREATE EVENT TRIGGER duck_ddl_drop ON sql_drop EXECUTE FUNCTION duck_ddl_drop();
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'duck_pub') THEN
     CREATE PUBLICATION duck_pub FOR ALL TABLES;
+  END IF;
+END $$;
+
+-- Publication do phạm vi replicate (YAML) quản lý và tạo lại khi đổi phạm vi: không để nó là thành viên extension.
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
+             WHERE d.classid = 'pg_publication'::regclass AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+               AND d.objid = (SELECT oid FROM pg_publication WHERE pubname = 'duck_pub') AND e.extname = 'duck') THEN
+    ALTER EXTENSION duck DROP PUBLICATION duck_pub;
   END IF;
 END $$;
 

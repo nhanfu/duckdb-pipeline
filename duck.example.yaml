@@ -1,0 +1,38 @@
+# Cấu hình đồng bộ Postgres -> DuckDB. Dùng với:
+#   duckctl -c duck.yaml check     # kiểm tra
+#   duckctl -c duck.yaml load      # đặt file này cho server và nạp
+#   duckctl -c duck.yaml reload    # sau khi sửa file
+# Server Postgres phải đọc được file. Bí mật viết thẳng trong file thì file không được cho "người khác" đọc (mode 640 hoặc chặt hơn).
+
+postgres:                         # kết nối của duckctl và relay (role cần là superuser)
+  host: /var/run/postgresql       # thư mục socket hoặc hostname; bỏ trống thì dùng mặc định của libpq
+  port: 5432
+  user: postgres
+  # Mật khẩu: tốt nhất là KHÔNG khai báo; dùng socket + peer, chứng chỉ, hoặc ~/.pgpass (libpq tự đọc).
+  # Nếu cần, chọn MỘT trong ba:
+  #   password_file: /etc/duck/pg.password    # file chứa đúng mật khẩu, mode 600/640
+  #   password_env: DUCK_PG_PASSWORD          # biến môi trường của tiến trình Postgres (unit systemd)
+  #   password: ...                           # viết thẳng: kém an toàn nhất
+
+redis:
+  host: 127.0.0.1
+  port: 6379
+  db: 0                           # 0..15
+
+nodes:                            # node DuckDB nhận dữ liệu
+  - name: n1
+    uri: "quack:localhost:9494"   # node từ xa qua Quack; hoặc đường dẫn file .duckdb (cục bộ)
+    # Token Quack (>= 4 ký tự, không chứa ',' hoặc '#'). Chọn MỘT trong ba:
+    token_file: /etc/duck/n1.token  # khuyên dùng: file chỉ chứa token, owner postgres, mode 600/640
+    # token_env: DUCK_N1_TOKEN      # biến môi trường của tiến trình Postgres
+    # token: secret                 # viết thẳng: kém an toàn nhất
+
+extension_dir: /opt/duckdb/extensions   # nơi có extension quack của DuckDB
+node_timeout_s: 30                # node im lặng quá thời gian này bị loại, sau đó dựng lại từ snapshot
+
+replicate:
+  database: app                   # một database cho mỗi cấu hình
+  schemas:
+    - public                      # cả schema, gồm bảng tạo sau này
+    - name: sales
+      tables: [orders, customers] # hoặc chỉ các bảng liệt kê (phải tồn tại lúc nạp)

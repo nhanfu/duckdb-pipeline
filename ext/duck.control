@@ -1,5 +1,5 @@
 comment = 'Đồng bộ Postgres -> DuckDB: relay, dispatcher, định tuyến đọc (Zig)'
-default_version = '0.1'
+default_version = '0.2'
 module_pathname = '$libdir/duck'
 relocatable = false
 schema = public

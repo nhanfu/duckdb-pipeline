@@ -12,6 +12,7 @@ pub const removed_set = "duck:removed"; // node bị loại khỏi nhóm
 pub const pos_hash = "duck:pos"; // node -> stream id đã áp
 pub const confirmed_key = "duck:confirmed"; // LSN relay đã xác nhận về Postgres
 pub const safe_key = "duck:safe"; // mọi commit có LSN <= giá trị này đã nằm trong stream (điểm an toàn cho offset)
+pub const scope_key = "duck:scope"; // băm phạm vi replicate mà các node đã được dựng theo
 
 pub const Entry = struct {
     id: []const u8,

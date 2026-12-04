@@ -29,6 +29,18 @@ pub fn build(b: *std.Build) void {
     core.linkSystemLibrary("duckdb", .{});
     core.linkSystemLibrary("pq", .{});
 
+    // duckctl: công cụ dòng lệnh điều khiển extension
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    cli_mod.addImport("core", core);
+    cli_mod.addImport("c", c_mod);
+    const cli = b.addExecutable(.{ .name = "duckctl", .root_module = cli_mod });
+    b.installArtifact(cli);
+
     const tests = b.addTest(.{ .root_module = core });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Chạy unit test");

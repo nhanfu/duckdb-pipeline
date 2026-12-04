@@ -17,6 +17,8 @@
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
 #include "storage/ipc.h"
+#include "storage/lock.h"
+#include "commands/publicationcmds.h"
 #include "storage/latch.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
@@ -46,6 +48,7 @@ extern int duck_zig_wait_lsn(const char *node, uint64_t lsn, int timeout_ms, cha
 extern int duck_zig_route(const char *sql, uint64_t min_lsn, void **out, char *err, size_t errlen);
 
 extern void duck_zig_shutdown(void);
+extern int duck_zig_routing_ready(void);
 
 /* Đóng DuckDB khi tiến trình thoát (đăng ký một lần mỗi tiến trình). */
 static bool exit_cb_registered = false;
@@ -66,6 +69,10 @@ static char *g_slot = NULL;
 static char *g_nodes = NULL;
 static char *g_ext_dir = NULL;
 static char *g_publication = NULL;
+static char *g_config_file = NULL;
+static int g_config_gen = 0;
+static bool g_enabled = true;
+static bool g_autostart = true;
 static int g_redis_port = 6379;
 static int g_node_timeout_s = 30;
 static int g_wait_ms = 5000;
@@ -81,6 +88,7 @@ const char *duck_c_guc_str(int id)
 	case 3: return g_nodes;
 	case 4: return g_ext_dir;
 	case 5: return g_publication;
+	case 6: return g_config_file;
 	}
 	return NULL;
 }
@@ -92,6 +100,8 @@ int duck_c_guc_int(int id)
 	case 1: return g_node_timeout_s;
 	case 2: return g_wait_ms;
 	case 3: return g_redis_db;
+	case 4: return g_config_gen;
+	case 5: return g_enabled ? 1 : 0;
 	}
 	return 0;
 }
@@ -214,13 +224,33 @@ static bool type_routable(Oid t)
 	return false;
 }
 
+/* Bảng nằm trong phạm vi replicate: thuộc publication (cả schema hoặc liệt kê từng bảng), trừ bảng nội bộ. */
+static bool rel_in_scope(Relation rel)
+{
+	Oid pubid = get_publication_oid("duck_pub", true);
+	Oid relid = RelationGetRelid(rel);
+	Publication *pub;
+	bool ok;
+
+	if (!OidIsValid(pubid) || !is_publishable_relation(rel))
+		return false;
+	if (strcmp(RelationGetRelationName(rel), "_ddl_log") == 0)
+		return false;
+	pub = GetPublication(pubid);
+	ok = pub->alltables
+		|| list_member_oid(GetRelationPublications(relid), pubid)
+		|| list_member_oid(GetSchemaPublications(rel->rd_rel->relnamespace), pubid);
+	pfree(pub);
+	return ok;
+}
+
 static bool route_eligible(QueryDesc *qd)
 {
 	PlannedStmt *ps = qd->plannedstmt;
 	ListCell *lc;
 	int i, base = 0;
 
-	if (!g_route_reads || g_nodes == NULL || g_nodes[0] == '\0')
+	if (!g_route_reads || !g_enabled || !duck_zig_routing_ready())
 		return false;
 	if (qd->operation != CMD_SELECT || ps->commandType != CMD_SELECT || ps->utilityStmt != NULL)
 		return false;
@@ -249,7 +279,7 @@ static bool route_eligible(QueryDesc *qd)
 		{
 			Relation rel = relation_open(rte->relid, NoLock);
 			bool ok = (rel->rd_rel->relkind == RELKIND_RELATION || rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
-				&& is_publishable_relation(rel);
+				&& rel_in_scope(rel);
 			relation_close(rel, NoLock);
 			if (!ok)
 				return false;
@@ -388,19 +418,94 @@ static void bgw_setup(void)
 	BackgroundWorkerUnblockSignals();
 }
 
+/* Mỗi loại worker chỉ chạy một bản: khóa advisory mức session (tự nhả khi tiến trình thoát).
+ * Chặn bản trùng khi duck_start() gọi lúc worker tĩnh đang chờ khởi động lại. */
+/* Worker không qua InitPostgres nên không ai nhả khóa session khi thoát: tự nhả trước khi rời shmem. */
+static LOCKTAG g_worker_tag;
+static bool g_worker_locked = false;
+
+static void worker_unlock(void)
+{
+	if (g_worker_locked)
+	{
+		g_worker_locked = false;
+		LockRelease(&g_worker_tag, ExclusiveLock, true);
+	}
+}
+
+static void worker_unlock_cb(int code, Datum arg)
+{
+	worker_unlock();
+}
+
+static bool worker_lock(int which)
+{
+	SET_LOCKTAG_ADVISORY(g_worker_tag, InvalidOid, 0x6475636b, which, 1);
+	if (LockAcquire(&g_worker_tag, ExclusiveLock, true, true) == LOCKACQUIRE_NOT_AVAIL)
+		return false;
+	g_worker_locked = true;
+	before_shmem_exit(worker_unlock_cb, 0);
+	return true;
+}
+
 void duck_relay_main(Datum arg)
 {
 	bgw_setup();
+	if (!worker_lock(1))
+	{
+		elog(LOG, "duck: relay đã chạy ở tiến trình khác, thoát");
+		return;
+	}
 	elog(LOG, "duck: relay khởi động");
 	duck_zig_relay_main();
+	worker_unlock();
+	elog(LOG, "duck: relay dừng");
 }
 
 void duck_dispatcher_main(Datum arg)
 {
 	bgw_setup();
+	if (!worker_lock(2))
+	{
+		elog(LOG, "duck: dispatcher đã chạy ở tiến trình khác, thoát");
+		return;
+	}
 	ensure_exit_cb();
 	elog(LOG, "duck: dispatcher khởi động");
 	duck_zig_dispatcher_main();
+	worker_unlock();
+	elog(LOG, "duck: dispatcher dừng");
+}
+
+/* duck_spawn(name): đăng ký động một worker ('duck relay' hoặc 'duck dispatcher'). */
+PG_FUNCTION_INFO_V1(duck_spawn);
+Datum duck_spawn(PG_FUNCTION_ARGS)
+{
+	char *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *fn;
+	BackgroundWorker w;
+	BackgroundWorkerHandle *h;
+
+	if (strcmp(name, "duck relay") == 0)
+		fn = "duck_relay_main";
+	else if (strcmp(name, "duck dispatcher") == 0)
+		fn = "duck_dispatcher_main";
+	else
+		ereport(ERROR, (errmsg("duck_spawn: worker không hợp lệ: %s", name)));
+	memset(&w, 0, sizeof w);
+	snprintf(w.bgw_name, BGW_MAXLEN, "%s", name);
+	snprintf(w.bgw_type, BGW_MAXLEN, "%s", name);
+	w.bgw_flags = BGWORKER_SHMEM_ACCESS;
+	w.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	w.bgw_restart_time = 5;
+	snprintf(w.bgw_library_name, BGW_MAXLEN, "duck");
+	snprintf(w.bgw_function_name, BGW_MAXLEN, "%s", fn);
+	w.bgw_notify_pid = MyProcPid;
+	if (!RegisterDynamicBackgroundWorker(&w, &h))
+		ereport(ERROR, (errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+						errmsg("duck_spawn: hết chỗ cho background worker"),
+						errhint("Tăng max_worker_processes.")));
+	PG_RETURN_VOID();
 }
 
 static void register_worker(const char *name, const char *fn)
@@ -422,20 +527,24 @@ void _PG_init(void)
 	DefineCustomStringVariable("duck.redis_host", "Host Redis", NULL, &g_redis_host, "127.0.0.1", PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.redis_port", "Cổng Redis", NULL, &g_redis_port, 6379, 1, 65535, PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.redis_db", "Database logic của Redis", NULL, &g_redis_db, 0, 0, 15, PGC_SIGHUP, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.conninfo", "conninfo tới database đồng bộ", NULL, &g_conninfo, "dbname=postgres", PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.conninfo", "conninfo tới database đồng bộ", NULL, &g_conninfo, "dbname=postgres", PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.slot", "Tên replication slot", NULL, &g_slot, "duck_slot", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.publication", "Tên publication", NULL, &g_publication, "duck_pub", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.nodes", "Danh sách node: name=uri#token,...", NULL, &g_nodes, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.nodes", "Danh sách node: name=uri#token,...", NULL, &g_nodes, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.extension_dir", "Thư mục extension DuckDB (có quack)", NULL, &g_ext_dir, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.node_timeout_s", "Giây không báo cáo trước khi loại node", NULL, &g_node_timeout_s, 30, 1, 86400, PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.wait_timeout_ms", "Thời hạn chờ node đạt LSN (read-after-write)", NULL, &g_wait_ms, 5000, 0, 600000, PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.config_file", "Đường dẫn file cấu hình YAML (rỗng: dùng các GUC duck.*)", NULL, &g_config_file, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("duck.config_generation", "Tăng khi nạp lại cấu hình (duckctl reload)", NULL, &g_config_gen, 0, 0, INT_MAX, PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("duck.enabled", "Bật/tắt relay, dispatcher và định tuyến đọc (duckctl start/stop)", NULL, &g_enabled, true, PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("duck.autostart", "Tự đăng ký worker khi Postgres khởi động", NULL, &g_autostart, true, PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("duck.route_reads", "Định tuyến SELECT tới node DuckDB", NULL, &g_route_reads, true, PGC_USERSET, 0, NULL, NULL, NULL);
 
 	/* hook chạy được cả khi không preload; bgworker chỉ đăng ký khi preload */
 	prev_ExecutorRun = ExecutorRun_hook;
 	ExecutorRun_hook = duck_ExecutorRun;
 
-	if (!process_shared_preload_libraries_in_progress)
+	if (!process_shared_preload_libraries_in_progress || !g_autostart)
 		return;
 	register_worker("duck relay", "duck_relay_main");
 	register_worker("duck dispatcher", "duck_dispatcher_main");

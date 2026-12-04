@@ -102,4 +102,106 @@ expect "cờ removed được xóa" "0" "$(redis-cli SISMEMBER duck:removed n1)"
 $PSQL -c "INSERT INTO e_users(id,name) VALUES (5000,'sau_bootstrap')" >/dev/null
 waitnode "tiếp tục nhận event sau bootstrap" "SELECT name FROM e_users WHERE id=5000" "sau_bootstrap"
 
+echo "== 11. duckctl: file cấu hình YAML, phạm vi replicate, start/stop, reload"
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+(cd "$ROOT" && zig build 2>&1 | tail -3)
+CTL="$ROOT/zig-out/bin/duckctl"
+CFG=/tmp/duck_e2e/duck_e2e.yaml
+printf 'secret\n' > /tmp/duck_e2e/n1.token; sudo -n chgrp postgres /tmp/duck_e2e/n1.token; chmod 640 /tmp/duck_e2e/n1.token
+write_cfg() { printf 'redis: { host: 127.0.0.1, port: 6379, db: 0 }\nnodes:\n  - { name: n1, uri: "quack:localhost:9494", token_file: /tmp/duck_e2e/n1.token }\nextension_dir: /opt/duckdb/extensions\nnode_timeout_s: 10\nreplicate:\n  database: postgres\n  schemas:\n%b\n' "$1" > $CFG; }
+workers() { $PSQL -c "SELECT count(*) FROM duck_workers()"; }
+waitfor() { for i in $(seq 1 ${4:-100}); do v=$(eval "$2"); [ "$v" = "$3" ] && { ok "$1"; return; }; sleep 0.2; done; bad "$1" "$3" "$v"; }
+
+printf 'replicate:\n  database: postgres\n' > /tmp/duck_e2e/bad.yaml
+$CTL -c /tmp/duck_e2e/bad.yaml check >/tmp/duck_e2e/bad.out 2>&1; rc=$?
+expect "check từ chối cấu hình thiếu schemas (mã thoát 1)" "1" "$rc"
+grep -q "schemas" /tmp/duck_e2e/bad.out && ok "thông báo lỗi nêu rõ khóa thiếu" || bad "thông báo lỗi" "chứa 'schemas'" "$(cat /tmp/duck_e2e/bad.out)"
+write_cfg "    - name: public\n      tables: [khong_ton_tai_xyz]"
+$CTL -c $CFG load >/tmp/duck_e2e/bad.out 2>&1; rc=$?
+expect "load từ chối bảng không tồn tại (mã thoát 1)" "1" "$rc"
+expect "file cấu hình hỏng không được áp" "" "$($PSQL -c "SHOW duck.config_file")"
+
+$PSQL -c "SET client_min_messages=warning" -c "DROP SCHEMA IF EXISTS e_in CASCADE" -c "DROP SCHEMA IF EXISTS e_out CASCADE" -c "CREATE SCHEMA e_in" -c "CREATE TABLE e_in.t(id int primary key, v text)" -c "INSERT INTO e_in.t VALUES (1,'a')" >/dev/null
+write_cfg "    - public\n    - e_in"
+$CTL -c $CFG check >/dev/null && ok "check chấp nhận cấu hình hợp lệ" || bad "check" "mã 0" "lỗi"
+$CTL -c $CFG load && ok "load" || bad "load" "mã 0" "lỗi"
+expect "server dùng đúng file cấu hình" "$CFG" "$($PSQL -c "SHOW duck.config_file")"
+waitfor "publication theo phạm vi YAML (comment duck-scope)" "$PSQL -c \"SELECT left(obj_description(oid,'pg_publication'),11) FROM pg_publication WHERE pubname='duck_pub'\"" "duck-scope:" 150
+waitfor "relay + dispatcher chạy lại sau khi nạp" "workers" 2 150
+expect "bảng trong phạm vi: public.e_users, e_in.t" "1" "$($PSQL -c "SELECT count(*) FROM duck_replicated_tables() WHERE schemaname='e_in' AND tablename='t'")"
+
+# trong phạm vi: schema e_in (kể cả bảng tạo sau); ngoài phạm vi: schema e_out
+$PSQL -c "CREATE SCHEMA e_out" -c "CREATE TABLE e_out.t(id int primary key)" -c "INSERT INTO e_out.t VALUES (1),(2)" \
+      -c "CREATE TABLE e_in.t2(id int primary key)" -c "INSERT INTO e_in.t2 VALUES (1)" -c "INSERT INTO e_in.t VALUES (2,'b')" >/dev/null
+waitnode "bảng tạo sau trong schema được replicate" "SELECT count(*) FROM e_in.t2" 1
+waitnode "dữ liệu bảng trong phạm vi" "SELECT count(*) FROM e_in.t" 2
+expect "bảng ngoài phạm vi không được tạo trên node" "0" "$(NODE "SELECT count(*) FROM duckdb_tables() WHERE schema_name='e_out'")"
+expect "bảng ngoài phạm vi vẫn đọc được (từ Postgres)" "2" "$($PSQL -c "SELECT count(*) FROM e_out.t")"
+NODEX "UPDATE e_in.t SET v=''TU_NODE'' WHERE id=1" >/dev/null
+expect "bảng trong phạm vi được định tuyến tới node" "TU_NODE" "$($PSQL -c "SELECT v FROM e_in.t WHERE id=1")"
+NODEX "UPDATE e_in.t SET v=''a'' WHERE id=1" >/dev/null
+
+# thu hẹp phạm vi: đổi băm phạm vi, node dựng lại từ snapshot, bảng ngoài phạm vi ngừng nhận event
+h0=$(redis-cli GET duck:scope)
+write_cfg "    - public\n    - name: e_in\n      tables: [t]"
+$CTL -c $CFG reload && ok "reload" || bad "reload" "mã 0" "lỗi"
+waitfor "băm phạm vi trong Redis đổi" "[ \"\$(redis-cli GET duck:scope)\" != \"$h0\" ] && echo doi" doi 150
+waitfor "node dựng lại xong (cờ removed xóa)" "redis-cli SISMEMBER duck:removed n1" 0 400
+want=$(PGD "SELECT count(*) FROM e_users")
+waitnode "dữ liệu khớp Postgres sau khi dựng lại" "SELECT count(*) FROM e_users" "$want"
+expect "phạm vi mới chỉ còn e_in.t" "t" "$($PSQL -c "SELECT string_agg(tablename, ',') FROM duck_replicated_tables() WHERE schemaname='e_in'")"
+$PSQL -c "INSERT INTO e_in.t2 VALUES (99)" -c "INSERT INTO e_in.t VALUES (3,'c')" >/dev/null
+waitnode "bảng còn trong phạm vi vẫn nhận event" "SELECT count(*) FROM e_in.t" 3
+expect "bảng đã ra khỏi phạm vi ngừng nhận event" "1" "$(NODE "SELECT count(*) FROM e_in.t2")"
+
+# stop/start
+$CTL -c $CFG status | grep -q "worker duck relay" && ok "status liệt kê worker và node" || bad "status" "có 'worker duck relay'" "thiếu"
+$CTL -c $CFG status | grep -q "^node n1" || bad "status" "có dòng node n1" "thiếu"
+$CTL -c $CFG stop && ok "stop" || bad "stop" "mã 0" "lỗi"
+expect "không còn worker nào" "0" "$(workers)"
+$PSQL -c "INSERT INTO e_users(id,name) VALUES (6000,'khi_dung')" >/dev/null; sleep 2
+expect "đang dừng: node không nhận event" "0" "$(NODE "SELECT count(*) FROM e_users WHERE id=6000")"
+expect "đang dừng: đọc đi thẳng Postgres (tắt định tuyến)" "khi_dung" "$($PSQL -c "SELECT name FROM e_users WHERE id=6000")"
+$CTL -c $CFG start && ok "start" || bad "start" "mã 0" "lỗi"
+expect "relay + dispatcher chạy lại" "2" "$(workers)"
+waitnode "node bắt kịp event ghi lúc dừng" "SELECT name FROM e_users WHERE id=6000" "khi_dung"
+$CTL -c $CFG restart >/dev/null && ok "restart" || bad "restart" "mã 0" "lỗi"
+expect "restart: worker chạy lại" "2" "$(workers)"
+$PSQL -c "INSERT INTO e_users(id,name) VALUES (6001,'sau_restart')" >/dev/null
+waitnode "restart: vẫn đồng bộ" "SELECT name FROM e_users WHERE id=6001" "sau_restart"
+
+# bí mật: token từ file, kiểm tra quyền, GUC không lộ cho user thường
+secret_cfg() { printf 'redis: { host: 127.0.0.1, port: 6379, db: 0 }\nnodes:\n  - { name: n1, uri: "quack:localhost:9494", %s }\nextension_dir: /opt/duckdb/extensions\nnode_timeout_s: 10\nreplicate:\n  database: postgres\n  schemas: [public]\n' "$1" > $CFG; }
+secret_cfg "token_file: /tmp/duck_e2e/n1.token"
+$CTL -c $CFG reload >/dev/null && ok "reload với token_file" || bad "reload token_file" "mã 0" "lỗi"
+$PSQL -c "INSERT INTO e_users(id,name) VALUES (7000,'token_file')" >/dev/null
+waitnode "node nhận event khi token đọc từ file" "SELECT name FROM e_users WHERE id=7000" "token_file"
+chmod 644 /tmp/duck_e2e/n1.token
+$CTL -c $CFG check >/tmp/duck_e2e/bad.out 2>&1; rc=$?
+expect "check từ chối file token cho người khác đọc (mã thoát 1)" "1" "$rc"
+grep -q "cho người khác truy cập" /tmp/duck_e2e/bad.out && ok "thông báo nêu rõ lý do và cách sửa" || bad "thông báo quyền" "chứa 'cho người khác truy cập'" "$(cat /tmp/duck_e2e/bad.out)"
+chmod 640 /tmp/duck_e2e/n1.token
+secret_cfg "token: secret"; chmod 644 $CFG
+$CTL -c $CFG check >/tmp/duck_e2e/bad.out 2>&1; rc=$?
+expect "check từ chối token viết thẳng khi file cấu hình ai cũng đọc được" "1" "$rc"
+chmod 640 $CFG; $CTL -c $CFG check >/dev/null && ok "mode 640 thì chấp nhận" || bad "mode 640" "mã 0" "lỗi"
+secret_cfg "token_file: /tmp/duck_e2e/n1.token"; chmod 644 $CFG
+$CTL -c $CFG reload >/dev/null
+$PSQL -c "DROP ROLE IF EXISTS e_plain" -c "CREATE ROLE e_plain" >/dev/null
+out=$($PSQL -c "SET ROLE e_plain" -c "SHOW duck.nodes" 2>&1 | tail -n 1)
+echo "$out" | grep -qi "pg_read_all_settings" && ok "user thường không đọc được duck.nodes" || bad "GUC duck.nodes" "bị từ chối" "$out"
+out=$($PSQL -c "SET ROLE e_plain" -c "SHOW duck.conninfo" 2>&1 | tail -n 1)
+echo "$out" | grep -qi "pg_read_all_settings" && ok "user thường không đọc được duck.conninfo" || bad "GUC duck.conninfo" "bị từ chối" "$out"
+$PSQL -c "DROP ROLE e_plain" >/dev/null
+
+# trả về chế độ GUC
+$PSQL -c "ALTER SYSTEM RESET duck.config_file" -c "ALTER SYSTEM RESET duck.config_generation" -c "SELECT pg_reload_conf()" >/dev/null
+waitfor "về chế độ GUC" "$PSQL -c \"SHOW duck.config_file\"" "" 50
+sleep 4
+$PSQL -c "SET client_min_messages=warning" -c "DROP PUBLICATION duck_pub" -c "CREATE PUBLICATION duck_pub FOR ALL TABLES" -c "DROP SCHEMA e_in CASCADE" -c "DROP SCHEMA e_out CASCADE" >/dev/null
+redis-cli DEL duck:scope >/dev/null
+waitfor "worker chạy ở chế độ GUC" "workers" 2 100
+$PSQL -c "INSERT INTO e_users(id,name) VALUES (6002,'cuoi')" >/dev/null
+waitnode "đồng bộ lại ở chế độ GUC" "SELECT name FROM e_users WHERE id=6002" "cuoi"
+
 echo; [ $fail = 0 ] && echo "TẤT CẢ ĐẠT" || echo "CÓ LỖI"; exit $fail

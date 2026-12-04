@@ -11,7 +11,7 @@ pub const Node = struct {
 
 pub const ParseError = error{ BadNode, DuplicateNode, InvalidName } || Allocator.Error;
 
-fn validName(n: []const u8) bool {
+pub fn validName(n: []const u8) bool {
     if (n.len == 0 or n.len > 63) return false;
     for (n) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
     return true;

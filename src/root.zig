@@ -17,6 +17,10 @@ pub const resp = @import("resp.zig");
 pub const event = @import("event.zig");
 pub const ack = @import("ack.zig");
 pub const config = @import("config.zig");
+pub const yaml = @import("yaml.zig");
+pub const appconfig = @import("appconfig.zig");
+pub const scope = @import("scope.zig");
+pub const ctl = @import("ctl.zig");
 const c = @import("c");
 test "translate-c hoạt động" {
     const std = @import("std");

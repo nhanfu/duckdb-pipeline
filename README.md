@@ -6,22 +6,48 @@ Thiết kế: `docs/adr/0002-postgres-source-redis-bus.md`. Phát hiện khi tri
 ## Module (`src/`)
 - Lõi: `lsn`, `pgoutput` (giải mã B/C/R/I/U/D/T), `typemap`, `sqlgen`, `ddl`, `txbatch` (ghép giao dịch), `resp`, `redis`, `event`, `ack`, `config`.
 - Chạy: `relay` (slot -> XADD, xác nhận slot = min(applied)), `dispatcher` (stream -> node, một batch + `_sync_offset` một transaction), `node` (DuckDB local hoặc `quack:`), `bootstrap` (snapshot REPEATABLE READ), `pipeline` (vòng chạy + test e2e).
+- Cấu hình và điều khiển: `yaml` (bộ phân tích tối thiểu), `appconfig` (file YAML -> cấu hình, publication), `scope` (áp phạm vi lên Postgres và Redis), `ctl` (lệnh của `duckctl`).
 - Đọc: `route` (phân loại câu lệnh, chờ LSN, pool), `ext` (hàm xuất cho C).
 - `duck_objects.sql`: `_ddl_log`, `duck_table_spec`, event trigger, publication. Nguồn duy nhất cho script extension và test.
 - `ext/duck.c`: shim C (GUC, bgworker relay + dispatcher, ExecutorRun hook, `duck_query`, `duck_wait_lsn`, `duck_last_commit_lsn`).
 
 ## Build và test
 ```
-zig build test                      # 82 test, cần Postgres (db duck_test), Redis (db 15), libduckdb
-ext/install.sh                      # build duck.so và duck--0.1.sql, cài vào Postgres
-test/e2e.sh                         # kịch bản end-to-end trên hệ thống chạy thật
+zig build                           # duckctl -> zig-out/bin/duckctl
+zig build test                      # 96 test, cần Postgres (db duck_test), Redis (db 15), libduckdb
+ext/install.sh                      # build duck.so, cài script extension 0.2 (và nâng cấp 0.1 -> 0.2)
+test/e2e.sh                         # end-to-end trên hệ thống chạy thật (mục 11 kiểm thử duckctl)
 ```
+
+## File cấu hình và `duckctl`
+`duck.example.yaml` mô tả đầy đủ. Phần quyết định phạm vi replicate:
+```yaml
+replicate:
+  database: app
+  schemas:
+    - public                      # cả schema (gồm bảng tạo sau)
+    - name: sales
+      tables: [orders, customers] # hoặc chỉ các bảng liệt kê
+```
+```
+duckctl -c duck.yaml check     # kiểm tra file, không đụng tới server
+duckctl -c duck.yaml load      # kiểm tra (kể cả thử áp publication), đặt file cho server, nạp ngay
+duckctl -c duck.yaml reload    # đọc lại sau khi sửa file
+duckctl -c duck.yaml start | stop | restart
+duckctl -c duck.yaml status    # worker, slot, bảng được replicate, trạng thái từng node
+```
+Cơ chế: `load`/`reload` đặt `duck.config_file` và tăng `duck.config_generation` bằng `ALTER SYSTEM` + `pg_reload_conf()`;
+mọi tiến trình (worker, session) đọc lại YAML khi thế hệ đổi, và file lỗi thì giữ cấu hình cũ.
+Relay tạo lại publication `duck_pub` theo `replicate` (băm phạm vi lưu trong COMMENT của publication) rồi mới mở slot.
+Phạm vi đổi nghĩa là node đang giữ tập bảng khác, nên mọi node được đánh dấu dựng lại từ snapshot.
+Bảng ngoài phạm vi không được replicate, không bị event trigger ghi DDL và không được định tuyến đọc tới node.
+`stop` đặt `duck.enabled=off` (giữ qua restart Postgres), worker tự thoát và định tuyến đọc tắt; `start` bật lại và đăng ký worker còn thiếu.
+Không đặt `duck.config_file` thì extension dùng các GUC `duck.*` như trước.
 
 ## Cấu hình
 `shared_preload_libraries='duck'`, `wal_level=logical`, rồi `CREATE EXTENSION duck`. GUC:
-`duck.redis_host`, `redis_port`, `redis_db`, `conninfo`, `slot`, `publication`,
-`nodes` (`name=uri#token,...`, uri `quack:host:port` hoặc đường dẫn file), `extension_dir`,
-`node_timeout_s`, `wait_timeout_ms`, `route_reads`.
+`config_file`, `config_generation`, `enabled`, `autostart` (do `duckctl` quản lý), `slot`, `publication`, `wait_timeout_ms`, `route_reads`;
+khi không dùng YAML: `redis_host`, `redis_port`, `redis_db`, `conninfo`, `nodes` (`name=uri#token,...`), `extension_dir`, `node_timeout_s`.
 
 Môi trường: Zig 0.17.1 (`/opt/zig`), Postgres 18, Redis 8 (AOF everysec, noeviction), hiredis, libduckdb v2.0.1 (`/opt/duckdb`).
 
