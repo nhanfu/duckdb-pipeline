@@ -1,7 +1,7 @@
 //! Định tuyến đọc tới node (ADR 0002 mục 7, 10, 11): quy tắc chọn truy vấn, chạy trên node,
 //! phân loại lỗi để rơi về Postgres, và chờ LSN cho read-after-write.
 const std = @import("std");
-const node_mod = @import("node.zig");
+const node_mod = @import("client/node.zig");
 const config = @import("config.zig");
 const Allocator = std.mem.Allocator;
 
@@ -105,13 +105,12 @@ pub const Pool = struct {
     gpa: Allocator,
     cfgs: []const config.Node,
     conns: []?*node_mod.Node,
-    ext_dir: ?[]const u8,
     rr: usize = 0,
 
-    pub fn init(gpa: Allocator, cfgs: []const config.Node, ext_dir: ?[]const u8) !Pool {
+    pub fn init(gpa: Allocator, cfgs: []const config.Node) !Pool {
         const conns = try gpa.alloc(?*node_mod.Node, cfgs.len);
         @memset(conns, null);
-        return .{ .gpa = gpa, .cfgs = cfgs, .conns = conns, .ext_dir = ext_dir };
+        return .{ .gpa = gpa, .cfgs = cfgs, .conns = conns };
     }
 
     pub fn deinit(self: *Pool) void {
@@ -136,7 +135,7 @@ pub const Pool = struct {
         if (self.conns[i]) |n| return n;
         const n = try self.gpa.create(node_mod.Node);
         errdefer self.gpa.destroy(n);
-        n.* = try node_mod.Node.open(self.cfgs[i], self.ext_dir);
+        n.* = try node_mod.Node.open(self.cfgs[i]);
         errdefer n.close();
         // Truy vấn không có schema đi vào `public` như trên Postgres.
         if (!n.remote) n.exec("USE node.public") catch try n.exec("USE node.main");
@@ -191,7 +190,7 @@ fn memCfg(name: []const u8) config.Node {
 
 test "fetch: text, NULL, json, nhiều dòng" {
     const a = std.testing.allocator;
-    var nd = try node_mod.Node.open(memCfg("t"), null);
+    var nd = try node_mod.Node.open(memCfg("t"));
     defer nd.close();
     try nd.exec("CREATE TABLE node.main.t(id INTEGER, name VARCHAR, tags VARCHAR[])");
     try nd.exec("INSERT INTO node.main.t VALUES (1,'an',['a','b']),(2,NULL,[])");
@@ -229,7 +228,7 @@ fn fakeSleep(ctx: ?*anyopaque, ms: i64) bool {
 }
 
 test "waitLsn: đạt được, và hết hạn" {
-    var nd = try node_mod.Node.open(memCfg("t"), null);
+    var nd = try node_mod.Node.open(memCfg("t"));
     defer nd.close();
     try nd.ensureOffsetTable();
     fake_now = 0;
@@ -250,11 +249,11 @@ test "waitLsn: đạt được, và hết hạn" {
 test "Pool: round-robin, byName, bỏ qua node hỏng" {
     const a = std.testing.allocator;
     const cfgs = [_]config.Node{
-        .{ .name = "bad", .uri = "quack:127.0.0.1:1", .token = null },
+        .{ .name = "bad", .uri = "node:127.0.0.1:1", .token = null },
         memCfg("m1"),
         memCfg("m2"),
     };
-    var pool = try Pool.init(a, &cfgs, "/nonexistent-dir");
+    var pool = try Pool.init(a, &cfgs);
     defer pool.deinit();
     try std.testing.expectEqual(@as(?usize, 2), pool.byName("m2"));
     try std.testing.expectEqual(@as(?usize, null), pool.byName("zz"));
@@ -267,10 +266,10 @@ test "Pool: round-robin, byName, bỏ qua node hỏng" {
     pool.invalidate(1);
     try std.testing.expect(pool.conns[1] == null);
 
-    var only_bad = try Pool.init(a, cfgs[0..1], null);
+    var only_bad = try Pool.init(a, cfgs[0..1]);
     defer only_bad.deinit();
     try std.testing.expectError(error.NoNode, only_bad.next());
-    var empty = try Pool.init(a, &.{}, null);
+    var empty = try Pool.init(a, &.{});
     defer empty.deinit();
     try std.testing.expectError(error.NoNode, empty.next());
 }

@@ -1,0 +1,409 @@
+const std = @import("std");
+const c = @import("c");
+const config = @import("../config.zig");
+const wire = @import("wire.zig");
+const Allocator = std.mem.Allocator;
+
+pub const catalog = "node";
+
+pub const Error = error{ OpenFailed, QueryFailed } || Allocator.Error;
+
+pub const Offset = struct {
+    lsn: u64 = 0,
+    stream_id_buf: [48]u8 = undefined,
+    stream_id_len: usize = 0,
+
+    pub fn streamId(self: *const Offset) []const u8 {
+        return self.stream_id_buf[0..self.stream_id_len];
+    }
+};
+
+const heap = std.heap.c_allocator;
+
+const ResultT = struct {
+    local: c.duckdb_result = std.mem.zeroes(c.duckdb_result),
+    remote: ?wire.Rows = null,
+    is_remote: bool = false,
+
+    pub fn deinit(self: *ResultT) void {
+        if (self.is_remote) {
+            if (self.remote) |*r| r.deinit();
+            self.remote = null;
+        } else {
+            c.duckdb_destroy_result(&self.local);
+        }
+    }
+
+    pub fn rows(self: *ResultT) usize {
+        if (self.is_remote) return if (self.remote) |r| r.nrows else 0;
+        return @intCast(c.duckdb_row_count(&self.local));
+    }
+
+    pub fn cols(self: *ResultT) usize {
+        if (self.is_remote) return if (self.remote) |r| r.ncols else 0;
+        return @intCast(c.duckdb_column_count(&self.local));
+    }
+
+    pub fn isNull(self: *ResultT, col: usize, row: usize) bool {
+        if (self.is_remote) return self.remote.?.at(col, row) == null;
+        return c.duckdb_value_is_null(&self.local, col, row);
+    }
+
+    pub fn text(self: *ResultT, col: usize, row: usize) ?[]u8 {
+        if (self.is_remote) return self.remote.?.at(col, row);
+        if (self.isNull(col, row)) return null;
+        const p = c.duckdb_value_varchar(&self.local, col, row) orelse return null;
+        return std.mem.span(p);
+    }
+
+    pub fn freeText(self: *ResultT, s: []u8) void {
+        if (self.is_remote) return;
+        c.duckdb_free(s.ptr);
+    }
+};
+
+pub const Node = struct {
+    pub const Result = ResultT;
+    db: c.duckdb_database = null,
+    conn: c.duckdb_connection = null,
+    remote: bool = false,
+    uri: []const u8 = "",
+    token: ?[]const u8 = null,
+    host: [4]u8 = .{ 0, 0, 0, 0 },
+    port: u16 = 0,
+    err: [512]u8 = undefined,
+    err_len: usize = 0,
+
+    pub fn lastError(self: *const Node) []const u8 {
+        return self.err[0..self.err_len];
+    }
+
+    fn setErr(self: *Node, msg: []const u8) void {
+        const n = @min(msg.len, self.err.len);
+        @memcpy(self.err[0..n], msg[0..n]);
+        self.err_len = n;
+    }
+
+    pub fn close(self: *Node) void {
+        if (self.conn != null) c.duckdb_disconnect(&self.conn);
+        if (self.db != null) c.duckdb_close(&self.db);
+    }
+
+    pub fn sqlCatalog(self: *const Node) []const u8 {
+        return if (self.remote) "" else catalog;
+    }
+
+    fn runLocal(self: *Node, sql: []const u8, out: *ResultT) Error!void {
+        const z = heap.dupeSentinel(u8, sql, 0) catch return error.OutOfMemory;
+        defer heap.free(z);
+        out.* = .{};
+        if (c.duckdb_query(self.conn, z.ptr, &out.local) != c.DuckDBSuccess) {
+            const m = c.duckdb_result_error(&out.local);
+            self.setErr(if (m != null) std.mem.span(m) else "lỗi không rõ");
+            c.duckdb_destroy_result(&out.local);
+            out.* = .{};
+            return error.QueryFailed;
+        }
+    }
+
+    fn runRemote(self: *Node, sql: []const u8, out: *ResultT) Error!void {
+        const fd = wire.connectTcp(self.host, self.port) catch {
+            self.setErr("không kết nối được node");
+            return error.QueryFailed;
+        };
+        defer _ = c.close(fd);
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(heap);
+        wire.encodeRequest(heap, &req, self.token orelse "", sql) catch return error.OutOfMemory;
+        wire.writeAll(fd, req.items) catch {
+            self.setErr("không gửi được truy vấn tới node");
+            return error.QueryFailed;
+        };
+        const resp = wire.readResponse(heap, fd) catch {
+            self.setErr("không đọc được phản hồi của node");
+            return error.QueryFailed;
+        };
+        switch (resp) {
+            .err => |m| {
+                self.setErr(m);
+                heap.free(m);
+                return error.QueryFailed;
+            },
+            .rows => |rows| out.* = .{ .is_remote = true, .remote = rows },
+        }
+    }
+
+    pub fn run(self: *Node, sql: []const u8, out: *ResultT) Error!void {
+        if (self.remote) return self.runRemote(sql, out);
+        return self.runLocal(sql, out);
+    }
+
+    pub fn exec(self: *Node, sql: []const u8) Error!void {
+        var res: ResultT = .{};
+        try self.run(sql, &res);
+        res.deinit();
+    }
+
+    pub fn canSpanTxn(self: *const Node) bool {
+        return !self.remote;
+    }
+
+    pub fn execNode(self: *Node, sql: []const u8) Error!void {
+        try self.exec(sql);
+    }
+
+    pub fn query(self: *Node, sql: []const u8, out: *ResultT) Error!void {
+        if (!self.remote) return self.run(sql, out);
+        const full = std.fmt.allocPrint(heap, "SET search_path = 'public,main'; {s}", .{sql}) catch return error.OutOfMemory;
+        defer heap.free(full);
+        return self.run(full, out);
+    }
+
+    pub fn open(cfg: config.Node) Error!Node {
+        var n = Node{};
+        errdefer n.close();
+        if (config.isRemote(cfg.uri)) {
+            n.remote = true;
+            n.uri = cfg.uri;
+            n.token = cfg.token;
+            const hp = parseHostPort(cfg.uri) orelse return error.OpenFailed;
+            n.host = hp.host;
+            n.port = hp.port;
+            try n.execNode("SELECT 1");
+            return n;
+        }
+        if (c.duckdb_open(null, &n.db) != c.DuckDBSuccess) return error.OpenFailed;
+        if (c.duckdb_connect(n.db, &n.conn) != c.DuckDBSuccess) return error.OpenFailed;
+        var buf: [1024]u8 = undefined;
+        try n.exec("SET threads = 1");
+        try n.exec("SET memory_limit = '256MB'");
+        try n.exec(std.fmt.bufPrint(&buf, "ATTACH '{s}' AS {s}", .{ cfg.uri, catalog }) catch return error.OpenFailed);
+        return n;
+    }
+
+    fn offsetTable(self: *const Node) []const u8 {
+        return if (self.remote) "main._sync_offset" else "node.main._sync_offset";
+    }
+
+    pub fn ensureOffsetTable(self: *Node) Error!void {
+        var b: [200]u8 = undefined;
+        try self.execNode(std.fmt.bufPrint(&b, "CREATE TABLE IF NOT EXISTS {s}(lsn UBIGINT, stream_id VARCHAR)", .{self.offsetTable()}) catch return error.QueryFailed);
+        var r: ResultT = .{};
+        try self.run(std.fmt.bufPrint(&b, "SELECT count(*)::VARCHAR FROM {s}", .{self.offsetTable()}) catch return error.QueryFailed, &r);
+        defer r.deinit();
+        const t = r.text(0, 0) orelse return;
+        defer r.freeText(t);
+        if (std.mem.eql(u8, t, "0"))
+            try self.execNode(std.fmt.bufPrint(&b, "INSERT INTO {s} VALUES (0, '')", .{self.offsetTable()}) catch return error.QueryFailed);
+    }
+
+    pub fn readOffset(self: *Node) Error!Offset {
+        var b: [200]u8 = undefined;
+        var r: ResultT = .{};
+        try self.run(std.fmt.bufPrint(&b, "SELECT lsn::VARCHAR, stream_id FROM {s} LIMIT 1", .{self.offsetTable()}) catch return error.QueryFailed, &r);
+        defer r.deinit();
+        var off = Offset{};
+        if (r.rows() == 0) return off;
+        if (r.text(0, 0)) |t| {
+            defer r.freeText(t);
+            off.lsn = std.fmt.parseInt(u64, t, 10) catch 0;
+        }
+        if (r.text(1, 0)) |t| {
+            defer r.freeText(t);
+            const k = @min(t.len, off.stream_id_buf.len);
+            @memcpy(off.stream_id_buf[0..k], t[0..k]);
+            off.stream_id_len = k;
+        }
+        return off;
+    }
+
+    pub fn setOffset(self: *Node, lsn: u64, stream_id: []const u8) Error!void {
+        var b: [300]u8 = undefined;
+        try self.execNode(std.fmt.bufPrint(&b, "UPDATE {s} SET lsn = {d}, stream_id = '{s}'", .{ self.offsetTable(), lsn, stream_id }) catch return error.QueryFailed);
+    }
+
+    pub fn applyBatch(self: *Node, stmts: []const []const u8, lsn: u64, stream_id: []const u8) Error!void {
+        var b: [300]u8 = undefined;
+        const upd = std.fmt.bufPrint(&b, "UPDATE {s} SET lsn = {d}, stream_id = '{s}'", .{ self.offsetTable(), lsn, stream_id }) catch return error.QueryFailed;
+        if (self.remote) {
+            var aw = std.Io.Writer.Allocating.init(heap);
+            defer aw.deinit();
+            const w = &aw.writer;
+            w.writeAll("BEGIN;\n") catch return error.OutOfMemory;
+            for (stmts) |s| {
+                w.writeAll(s) catch return error.OutOfMemory;
+                w.writeAll(";\n") catch return error.OutOfMemory;
+            }
+            w.print("{s};\nCOMMIT;", .{upd}) catch return error.OutOfMemory;
+            self.execNode(aw.written()) catch |e| {
+                self.exec("ROLLBACK") catch {};
+                return e;
+            };
+            return;
+        }
+        try self.exec("BEGIN");
+        errdefer self.exec("ROLLBACK") catch {};
+        for (stmts) |s| try self.exec(s);
+        try self.exec(upd);
+        try self.exec("COMMIT");
+    }
+};
+
+const HostPort = struct { host: [4]u8, port: u16 };
+
+fn parseHostPort(uri: []const u8) ?HostPort {
+    const rest = if (std.mem.startsWith(u8, uri, "node:")) uri["node:".len..] else return null;
+    const colon = std.mem.lastIndexOfScalar(u8, rest, ':') orelse return null;
+    const h = rest[0..colon];
+    const port = std.fmt.parseInt(u16, rest[colon + 1 ..], 10) catch return null;
+    if (std.mem.eql(u8, h, "localhost")) return .{ .host = .{ 127, 0, 0, 1 }, .port = port };
+    var ip: [4]u8 = undefined;
+    var it = std.mem.splitScalar(u8, h, '.');
+    var i: usize = 0;
+    while (it.next()) |part| : (i += 1) {
+        if (i >= 4) return null;
+        ip[i] = std.fmt.parseInt(u8, part, 10) catch return null;
+    }
+    if (i != 4) return null;
+    return .{ .host = ip, .port = port };
+}
+
+fn memNode() !Node {
+    return Node.open(.{ .name = "t", .uri = ":memory:", .token = null });
+}
+
+test "mở node cục bộ, tạo _sync_offset, đọc lại" {
+    var n = try memNode();
+    defer n.close();
+    try n.ensureOffsetTable();
+    try n.ensureOffsetTable();
+    const off = try n.readOffset();
+    try std.testing.expectEqual(@as(u64, 0), off.lsn);
+    try std.testing.expectEqualStrings("", off.streamId());
+    var r: ResultT = .{};
+    try n.run("SELECT count(*) FROM node.main._sync_offset", &r);
+    defer r.deinit();
+    const t = r.text(0, 0).?;
+    defer r.freeText(t);
+    try std.testing.expectEqualStrings("1", t);
+}
+
+test "applyBatch commit cập nhật dữ liệu và offset cùng lúc" {
+    var n = try memNode();
+    defer n.close();
+    try n.ensureOffsetTable();
+    try n.exec("CREATE TABLE node.main.t(id INTEGER PRIMARY KEY, v VARCHAR)");
+    try n.applyBatch(&.{
+        "INSERT OR REPLACE INTO node.main.t VALUES (1, 'a')",
+        "INSERT OR REPLACE INTO node.main.t VALUES (1, 'b')",
+    }, 99, "5-1");
+    const off = try n.readOffset();
+    try std.testing.expectEqual(@as(u64, 99), off.lsn);
+    try std.testing.expectEqualStrings("5-1", off.streamId());
+    var r: ResultT = .{};
+    try n.run("SELECT v FROM node.main.t WHERE id = 1", &r);
+    defer r.deinit();
+    const t = r.text(0, 0).?;
+    defer r.freeText(t);
+    try std.testing.expectEqualStrings("b", t);
+}
+
+test "applyBatch lỗi giữa chừng rollback toàn bộ, kể cả offset" {
+    var n = try memNode();
+    defer n.close();
+    try n.ensureOffsetTable();
+    try n.exec("CREATE TABLE node.main.t(id INTEGER PRIMARY KEY, v VARCHAR)");
+    try std.testing.expectError(error.QueryFailed, n.applyBatch(&.{
+        "INSERT INTO node.main.t VALUES (1, 'a')",
+        "INSERT INTO node.main.nonexistent VALUES (1)",
+    }, 99, "5-1"));
+    try std.testing.expect(n.lastError().len > 0);
+    const off = try n.readOffset();
+    try std.testing.expectEqual(@as(u64, 0), off.lsn);
+    var r: ResultT = .{};
+    try n.run("SELECT count(*) FROM node.main.t", &r);
+    defer r.deinit();
+    const t = r.text(0, 0).?;
+    defer r.freeText(t);
+    try std.testing.expectEqualStrings("0", t);
+    try n.applyBatch(&.{"INSERT INTO node.main.t VALUES (2, 'x')"}, 100, "6-0");
+}
+
+test "NULL và lỗi cú pháp" {
+    var n = try memNode();
+    defer n.close();
+    var r: ResultT = .{};
+    try n.run("SELECT NULL::VARCHAR", &r);
+    try std.testing.expect(r.isNull(0, 0));
+    r.deinit();
+    try std.testing.expectError(error.QueryFailed, n.exec("SELEKT 1"));
+    try std.testing.expect(std.mem.indexOf(u8, n.lastError(), "syntax") != null);
+}
+
+test "setOffset và sqlCatalog" {
+    var n = try memNode();
+    defer n.close();
+    try n.ensureOffsetTable();
+    try n.setOffset(7, "1-2");
+    const off = try n.readOffset();
+    try std.testing.expectEqual(@as(u64, 7), off.lsn);
+    try std.testing.expectEqualStrings("node", n.sqlCatalog());
+}
+
+test "phân tích địa chỉ node từ xa" {
+    const hp = parseHostPort("node:127.0.0.1:9494").?;
+    try std.testing.expectEqual(@as(u16, 9494), hp.port);
+    try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &hp.host);
+    try std.testing.expectEqual(@as(u16, 9500), parseHostPort("node:localhost:9500").?.port);
+    try std.testing.expect(parseHostPort("node:không-có-cổng") == null);
+    try std.testing.expect(parseHostPort("quack:localhost:9494") == null);
+}
+
+const Served = struct {
+    fn run(srv: *@import("../nodesrv.zig").Server, lfd: c_int, n: usize) void {
+        srv.serve(lfd, n);
+    }
+};
+
+test "node từ xa: UPDATE/DELETE/DDL, lô nguyên tử, offset" {
+    const nodesrv = @import("../nodesrv.zig");
+    const gpa = std.testing.allocator;
+    var srv = try nodesrv.Server.open(gpa, ":memory:", "tokn");
+    defer srv.close();
+    const lfd = try nodesrv.listen(19501);
+    defer _ = c.close(lfd);
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 12) });
+    defer th.join();
+
+    var n = try Node.open(.{ .name = "r", .uri = "node:127.0.0.1:19501", .token = "tokn" });
+    defer n.close();
+    try n.exec("CREATE SCHEMA public");
+    try n.ensureOffsetTable();
+    try n.exec("CREATE TABLE main.t(id INTEGER PRIMARY KEY, v VARCHAR)");
+    try n.applyBatch(&.{"INSERT INTO main.t VALUES (1, 'a'), (2, 'b')"}, 10, "1-1");
+    try n.applyBatch(&.{"UPDATE main.t SET v = 'sua' WHERE id = 1"}, 11, "1-2");
+    var r: ResultT = .{};
+    try n.query("SELECT v FROM main.t WHERE id = 1", &r);
+    const t = r.text(0, 0).?;
+    try std.testing.expectEqualStrings("sua", t);
+    r.deinit();
+    try std.testing.expectError(error.QueryFailed, n.applyBatch(&.{
+        "DELETE FROM main.t WHERE id = 2",
+        "INSERT INTO main.khong_co VALUES (1)",
+    }, 12, "1-3"));
+    const off = try n.readOffset();
+    try std.testing.expectEqual(@as(u64, 11), off.lsn);
+    try std.testing.expectEqualStrings("1-2", off.streamId());
+}
+
+test "node từ xa: token sai bị từ chối ngay khi mở" {
+    const nodesrv = @import("../nodesrv.zig");
+    const gpa = std.testing.allocator;
+    var srv = try nodesrv.Server.open(gpa, ":memory:", "dung");
+    defer srv.close();
+    const lfd = try nodesrv.listen(19502);
+    defer _ = c.close(lfd);
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 1) });
+    defer th.join();
+    try std.testing.expectError(error.QueryFailed, Node.open(.{ .name = "x", .uri = "node:127.0.0.1:19502", .token = "sai" }));
+}

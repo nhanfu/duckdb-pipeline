@@ -44,4 +44,4 @@
 ## Chưa kiểm chứng
 
 - `zig build test` đạt toàn bộ, gồm các test end-to-end Postgres -> slot -> hàng đợi -> node (RAM và file DuckDB, mất file giữa chừng, node bị loại và bootstrap lại).
-- `test/e2e.sh` đã được cập nhật khỏi Redis nhưng **chưa chạy** trên hệ thống này: cần cài lại extension (`ext/install.sh`), restart Postgres, và node Quack `n1` ở cổng 9494. Vòng lặp gộp trong `ext.zig` (`relayLoop`) chỉ được kiểm tra qua đường chạy `pipeline`, chưa qua bgworker thật.
+- `test/e2e.sh` đã được cập nhật khỏi Redis nhưng **chưa chạy** trên hệ thống này: cần cài lại extension (`ext/install.sh`), restart Postgres, và tiến trình `duck-node serve` cho `n1` ở cổng 9494 (đã thay Quack). Vòng lặp gộp trong `ext.zig` (`relayLoop`) chỉ được kiểm tra qua đường chạy `pipeline`, chưa qua bgworker thật.

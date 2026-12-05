@@ -400,7 +400,7 @@ fn writeTmp(path: [:0]const u8, text: []const u8) !void {
 
 test "check: file hợp lệ và không hợp lệ" {
     const a = std.testing.allocator;
-    try writeTmp("/tmp/duck_ctl_ok.yaml", "replicate:\n  database: app\n  schemas: [public]\nnodes:\n  - { name: n1, uri: \"quack:h:1\" }\n");
+    try writeTmp("/tmp/duck_ctl_ok.yaml", "replicate:\n  database: app\n  schemas: [public]\nnodes:\n  - { name: n1, uri: \"node:h:1\" }\n");
     try writeTmp("/tmp/duck_ctl_bad.yaml", "replicate:\n  database: app\n");
     defer _ = c.unlink("/tmp/duck_ctl_ok.yaml");
     defer _ = c.unlink("/tmp/duck_ctl_bad.yaml");

@@ -267,7 +267,7 @@ test "map lồng, danh sách, chú thích, dấu nháy" {
         \\      tables: [orders, "line items"]
         \\nodes:
         \\- name: n1
-        \\  uri: quack:h:9494
+        \\  uri: node:h:9494
     );
     try std.testing.expectEqualStrings("localhost", v.get("postgres").?.get("host").?.scalar);
     try std.testing.expectEqualStrings("a#b: c", v.get("postgres").?.get("password").?.scalar);
@@ -279,7 +279,7 @@ test "map lồng, danh sách, chú thích, dấu nháy" {
     try std.testing.expectEqualStrings("line items", tb[1].scalar);
     // danh sách ngang hàng với khóa cha
     const nodes = v.get("nodes").?.seq;
-    try std.testing.expectEqualStrings("quack:h:9494", nodes[0].get("uri").?.scalar);
+    try std.testing.expectEqualStrings("node:h:9494", nodes[0].get("uri").?.scalar);
 }
 
 test "map dòng đơn {..} và trong danh sách" {
@@ -288,7 +288,7 @@ test "map dòng đơn {..} và trong danh sách" {
     const v = try parseT(arena.allocator(),
         \\redis: { host: 10.0.0.5, port: 6380 }
         \\nodes:
-        \\  - { name: n1, uri: "quack:h:1", token: "a,b" }
+        \\  - { name: n1, uri: "node:h:1", token: "a,b" }
         \\  - name: n2
         \\    uri: x
     );

@@ -28,7 +28,6 @@ pub const App = struct {
     pg_password: ?[]const u8 = null,
     queue_path: ?[]const u8 = null,
     nodes: []config.Node = &.{},
-    extension_dir: ?[]const u8 = null,
     node_timeout_s: u32 = 30,
     database: []const u8 = "",
     schemas: []Schema = &.{},
@@ -338,7 +337,7 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
-    try checkKeys(root, &.{ "postgres", "queue", "nodes", "extension_dir", "node_timeout_s", "replicate" }, "(gốc)", d);
+    try checkKeys(root, &.{ "postgres", "queue", "nodes", "node_timeout_s", "replicate" }, "(gốc)", d);
 
     if (root.get("postgres")) |pg| {
         try checkKeys(pg, &.{ "host", "port", "user", "password", "password_file", "password_env" }, "postgres", d);
@@ -353,10 +352,6 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
     if (root.get("queue")) |q| {
         try checkKeys(q, &.{"path"}, "queue", d);
         if (q.get("path")) |v| app.queue_path = try scalarOf(v, "queue.path", d);
-    }
-    if (root.get("extension_dir")) |v| {
-        const s = try scalarOf(v, "extension_dir", d);
-        if (s.len > 0) app.extension_dir = s;
     }
     if (root.get("node_timeout_s")) |v| {
         app.node_timeout_s = try intOf(u32, v, "node_timeout_s", d);
@@ -566,11 +561,10 @@ test "đọc cấu hình đầy đủ" {
         \\  path: /var/lib/duck/queue.duckdb
         \\nodes:
         \\  - name: n1
-        \\    uri: "quack:localhost:9494"
+        \\    uri: "node:localhost:9494"
         \\    token: secret
         \\  - name: n2
         \\    uri: /tmp/x.duckdb
-        \\extension_dir: /opt/duckdb/extensions
         \\node_timeout_s: 10
         \\replicate:
         \\  database: app
@@ -594,7 +588,7 @@ test "đọc cấu hình đầy đủ" {
     try std.testing.expectEqualStrings("host='/var/run/postgresql' port=5432 user='o\\'brien' dbname='app' connect_timeout=5", ci);
     const nt = try app.nodesText(a);
     defer a.free(nt);
-    try std.testing.expectEqualStrings("n1=quack:localhost:9494#secret,n2=/tmp/x.duckdb", nt);
+    try std.testing.expectEqualStrings("n1=node:localhost:9494#secret,n2=/tmp/x.duckdb", nt);
     // chuỗi node phải đọc lại được bằng parseNodes
     const back = try config.parseNodes(a, nt);
     defer a.free(back);
@@ -735,9 +729,9 @@ test "bí mật từ file và biến môi trường" {
         \\queue:
         \\  path: /tmp/duck_sec_queue.duckdb
         \\nodes:
-        \\  - { name: n1, uri: "quack:h:1", token_file: /tmp/duck_sec_tok }
-        \\  - { name: n2, uri: "quack:h:2", token_env: DUCK_TEST_TOKEN }
-        \\  - { name: n3, uri: "quack:h:3", token: inline }
+        \\  - { name: n1, uri: "node:h:1", token_file: /tmp/duck_sec_tok }
+        \\  - { name: n2, uri: "node:h:2", token_env: DUCK_TEST_TOKEN }
+        \\  - { name: n3, uri: "node:h:3", token: inline }
         \\  - { name: n4, uri: /tmp/x.duckdb }
         ++ "\n" ++ tail, &d, true);
     defer app.deinit();
@@ -752,7 +746,7 @@ test "bí mật từ file và biến môi trường" {
     // chuỗi node có token đã giải quyết
     const nt = try app.nodesText(a);
     defer a.free(nt);
-    try std.testing.expect(std.mem.indexOf(u8, nt, "n1=quack:h:1#tok3n-from-file") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nt, "n1=node:h:1#tok3n-from-file") != null);
 }
 
 test "từ chối bí mật sai: quyền rộng, thiếu, rỗng, biến chưa đặt, khai báo trùng" {
@@ -762,7 +756,7 @@ test "từ chối bí mật sai: quyền rộng, thiếu, rỗng, biến chưa �
     try writeSecret("/tmp/duck_sec_empty", "  \n", 0o600);
     defer _ = c.unlink("/tmp/duck_sec_open");
     defer _ = c.unlink("/tmp/duck_sec_empty");
-    const n = "nodes:\n  - { name: n1, uri: \"quack:h:1\", ";
+    const n = "nodes:\n  - { name: n1, uri: \"node:h:1\", ";
     try std.testing.expectError(error.Invalid, resolveText(a, n ++ "token_file: /tmp/duck_sec_open }\n" ++ tail, &d, true));
     try std.testing.expect(std.mem.indexOf(u8, d.message(), "cho người khác truy cập") != null);
     try std.testing.expectError(error.Invalid, resolveText(a, n ++ "token_file: /tmp/duck_sec_nope }\n" ++ tail, &d, true));
@@ -782,7 +776,7 @@ test "từ chối bí mật sai: quyền rộng, thiếu, rỗng, biến chưa �
 test "file cấu hình có bí mật inline không được cho người khác đọc" {
     const a = std.testing.allocator;
     var d: Diag = .{};
-    try writeSecret("/tmp/duck_sec_cfg", "nodes:\n  - { name: n1, uri: \"quack:h:1\", token: abcd }\n" ++ tail, 0o644);
+    try writeSecret("/tmp/duck_sec_cfg", "nodes:\n  - { name: n1, uri: \"node:h:1\", token: abcd }\n" ++ tail, 0o644);
     defer _ = c.unlink("/tmp/duck_sec_cfg");
     try std.testing.expectError(error.Invalid, loadFile(a, "/tmp/duck_sec_cfg", &d));
     try std.testing.expect(std.mem.indexOf(u8, d.message(), "ai cũng đọc được") != null);
@@ -790,7 +784,7 @@ test "file cấu hình có bí mật inline không được cho người khác �
     var app = try loadFile(a, "/tmp/duck_sec_cfg", &d);
     app.deinit();
     // không có bí mật inline thì mode 644 vẫn được
-    try writeSecret("/tmp/duck_sec_cfg2", "nodes:\n  - { name: n1, uri: \"quack:h:1\", token_env: X }\n" ++ tail, 0o644);
+    try writeSecret("/tmp/duck_sec_cfg2", "nodes:\n  - { name: n1, uri: \"node:h:1\", token_env: X }\n" ++ tail, 0o644);
     defer _ = c.unlink("/tmp/duck_sec_cfg2");
     var app2 = try loadFile(a, "/tmp/duck_sec_cfg2", &d);
     app2.deinit();

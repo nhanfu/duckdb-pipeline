@@ -1,5 +1,6 @@
 #!/bin/bash
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+DNODE=$ROOT/zig-out/bin/duck-node
 N=1; BASE=9494
 ONLY=""
 while getopts "n:p:qs:h" o; do
@@ -19,24 +20,23 @@ QUEUE=$DIR/queue.duckdb
 VICTIM=$N
 PSQL="sudo -n -u postgres psql -d postgres -Atq"
 port() { echo $((BASE + $1 - 1)); }
-NODE() { local i=$1; shift; duckdb -no-agent :memory: -csv -noheader -c "ATTACH 'quack:localhost:$(port $i)' AS r (TYPE quack, TOKEN 'tok$i'); USE r.public; $1" 2>&1 | tail -n 1; }
-NODEX() { local i=$1; shift; duckdb -no-agent :memory: -csv -noheader -c "SELECT * FROM quack_query('quack:localhost:$(port $i)', '$1', token='tok$i')" 2>&1 | tail -n 1; }
+NODEX() { local i=$1 sql=${2//\'\'/\'}; "$DNODE" query "$(port $i)" "tok$i" "$sql" 2>&1 | tail -n 1; }
+NODE() { NODEX "$1" "SET search_path = 'public,main'; $2"; }
 REMOVED() { $PSQL -c "SELECT coalesce((SELECT removed::int FROM duck_ctl.node_flag WHERE name='n$1'), 0)"; }
 SCOPEHASH() { $PSQL -c "SELECT coalesce((SELECT v FROM duck_ctl.scope WHERE k='scope'), '')"; }
 PGD() { $PSQL -c "SET duck.route_reads=off" -c "$1" | tail -n 1; }
-NODES_GUC() { local s="" i; for i in $(seq 1 $N); do s+="${s:+,}n$i=quack:localhost:$(port $i)#tok$i"; done; echo "$s"; }
+NODES_GUC() { local s="" i; for i in $(seq 1 $N); do s+="${s:+,}n$i=node:localhost:$(port $i)#tok$i"; done; echo "$s"; }
 nodes_block() {
   local i o
   for i in $(seq 1 $N); do
     if [ "$1" = inline ]; then o="token: tok$i"; else o="token_file: $DIR/n$i.token"; fi
-    printf '  - { name: n%s, uri: "quack:localhost:%s", %s }\n' "$i" "$(port $i)" "$o"
+    printf '  - { name: n%s, uri: "node:localhost:%s", %s }\n' "$i" "$(port $i)" "$o"
   done
 }
 write_cfg() {
   {
     [ "$N" -gt 1 ] && echo "queue: { path: $QUEUE }"
     echo "nodes:"; nodes_block "${2:-file}"
-    echo "extension_dir: /opt/duckdb/extensions"
     echo "node_timeout_s: 10"
     echo "replicate:"
     echo "  database: postgres"
@@ -44,7 +44,7 @@ write_cfg() {
     printf '%b\n' "$1"
   } > $CFG
 }
-start_node() { nohup $DIR/node.sh /tmp/duck_node$1.duckdb "$(port $1)" "tok$1" >/dev/null 2>&1 & }
+start_node() { nohup "$DNODE" serve /tmp/duck_node$1.duckdb "$(port $1)" "tok$1" >/dev/null 2>&1 & }
 fail=0
 want() { [ -z "$ONLY" ] || [[ " $ONLY " == *" $1 "* ]]; }
 ok()   { echo "  ok   $1"; }
@@ -52,13 +52,23 @@ bad()  { echo "  FAIL $1 (mong đợi '$2', nhận '$3')"; fail=1; }
 expect() { [ "$3" = "$2" ] && ok "$1" || bad "$1" "$2" "$3"; }
 waitnode() {
   local v="" fi_=0
-  for t in $(seq 1 100); do
+  for t in $(seq 1 ${4:-100}); do
     fi_=0
     for i in $(seq 1 $N); do v=$(NODE $i "$2"); [ "$v" = "$3" ] || { fi_=$i; break; }; done
     [ $fi_ = 0 ] && { ok "$1 (đủ $N node)"; return; }
     sleep 0.2
   done
   bad "$1 (node n$fi_)" "$3" "$v"
+}
+waitlsn() {
+  local t="" v="" i fi_=0
+  for t in $(seq 1 ${3:-300}); do
+    fi_=0
+    for i in $(seq 1 $N); do v=$(NODEX $i "SELECT CASE WHEN lsn >= $2 THEN 1 ELSE 0 END FROM main._sync_offset"); [ "$v" = 1 ] || { fi_=$i; break; }; done
+    [ $fi_ = 0 ] && { ok "$1 (đủ $N node)"; return; }
+    sleep 0.2
+  done
+  bad "$1 (node n$fi_)" "1" "${v:-0}"
 }
 waitfor() { for i in $(seq 1 ${4:-100}); do v=$(eval "$2"); [ "$v" = "$3" ] && { ok "$1"; return; }; sleep 0.2; done; bad "$1" "$3" "$v"; }
 workers() { $PSQL -c "SELECT count(*) FROM duck_workers()"; }
@@ -72,9 +82,9 @@ enable_relay() {
   $PSQL -c "SELECT duck_start()" >/dev/null
 }
 
-echo "== 0. Chuẩn bị: $N node Quack (cổng $BASE..$(port $N)), token riêng từng node"
-pkill -f "[n]ode.sh /tmp/duck_node" ; pkill -f "[d]uckdb -no-agent /tmp/duck_node" ; sleep 1
-mkdir -p $DIR && cp $ROOT/test/node.sh $DIR/node.sh && chmod +x $DIR/node.sh
+echo "== 0. Chuẩn bị: $N node duck-node (cổng $BASE..$(port $N)), token riêng từng node"
+pkill -f "[d]uck-node serve /tmp/duck_node" ; pkill -f "[d]uckdb -no-agent /tmp/duck_node" ; sleep 1
+mkdir -p $DIR
 sudo -n chgrp postgres $DIR && chmod 775 $DIR
 disable_relay
 for t in $(seq 1 100); do [ "$(workers)" = 0 ] && break; sleep 0.2; done
@@ -83,7 +93,7 @@ $PSQL -c "DELETE FROM duck_ctl.node_status" -c "DELETE FROM duck_ctl.relay_statu
 enable_relay
 rm -f $QUEUE
 for i in $(seq 1 $N); do
-  rm -f /tmp/duck_node$i.duckdb
+  rm -f /tmp/duck_node$i.duckdb /tmp/duck_node$i.duckdb.wal
   printf 'tok%s\n' "$i" > $DIR/n$i.token; sudo -n chgrp postgres $DIR/n$i.token; chmod 640 $DIR/n$i.token
   start_node $i
 done
@@ -186,7 +196,7 @@ fi
 
 if want 10; then
 echo "== 10. Node chết quá hạn (n$VICTIM) bị loại, quay lại thì bootstrap từ snapshot Postgres"
-pkill -f "[d]uckdb -no-agent /tmp/duck_node$VICTIM.duckdb"; sleep 1
+pkill -f "[d]uck-node serve /tmp/duck_node$VICTIM.duckdb"; sleep 1
 for i in $(seq 1 10); do $PSQL -c "INSERT INTO e_users(id,name) VALUES ($((4000+i)),'node_chet')" >/dev/null; done
 $PSQL -c "DELETE FROM e_users WHERE id = 2001" >/dev/null
 for t in $(seq 1 40); do [ "$(REMOVED $VICTIM)" = 1 ] && break; sleep 1; done
@@ -200,6 +210,52 @@ expect "bản ghi đã xóa lúc node chết không còn" "0" "$(NODE $VICTIM "S
 expect "cờ removed được xóa" "0" "$(REMOVED $VICTIM)"
 $PSQL -c "INSERT INTO e_users(id,name) VALUES (5000,'sau_bootstrap')" >/dev/null
 waitnode "tiếp tục nhận event sau bootstrap" "SELECT name FROM e_users WHERE id=5000" "sau_bootstrap"
+fi
+
+if want 12; then
+echo "== 12. Đọc: định tuyến đúng và truy vấn thực tế cho kết quả khớp Postgres"
+cmp_q() {
+  local pg nd i
+  pg=$($PSQL -c "SET duck.route_reads=off" -c "$2" 2>&1 | tail -n 1)
+  for i in $(seq 1 $N); do
+    local q="${2//e_read/public.e_read}"
+    q="${q//e_dim/public.e_dim}"
+    nd=$(NODEX $i "${q//\'/\'\'}")
+    expect "$1 (n$i)" "$pg" "$nd"
+  done
+}
+LSN_E_READ=$($PSQL -c "DROP TABLE IF EXISTS e_read, e_dim CASCADE" -c "CREATE TABLE e_dim(code text PRIMARY KEY, label text)" -c "INSERT INTO e_dim VALUES ('north','Bắc'),('south','Nam'),('east','Đông'),('west','Tây')" -c "CREATE TABLE e_read(id bigint PRIMARY KEY, region text, status text, amount numeric(12,2), flag boolean, ts timestamptz, tags text[], j jsonb, name text, qty int)" -c "INSERT INTO e_read SELECT g, (ARRAY['north','south','east','west'])[1+g%4], (ARRAY['open','closed','hold'])[1+g%3], round((g*37 % 100000)/100.0, 2), g%2=0, timestamptz '2026-06-01' + make_interval(hours => g), ARRAY['t'||(g%5),'u'||(g%7)], jsonb_build_object('k', g%10, 'tag', 'x'||(g%3)), CASE WHEN g%11=0 THEN NULL ELSE 'Tên '||g||' ñ' END, CASE WHEN g%13=0 THEN NULL ELSE g%50 END FROM generate_series(1,20000) g" -c "SELECT duck_last_commit_lsn() - '0/0'::pg_lsn" | tail -n 1)
+expect "Postgres có đủ dữ liệu sau khi tạo" "20000" "$($PSQL -c "SET duck.route_reads=off" -c 'SELECT count(*) FROM e_read' | tail -n 1)"
+waitlsn "node đã áp tới LSN commit tạo e_read" "$LSN_E_READ" 1500
+
+echo "-- routing"
+expect "route_reads=on: đếm đúng trên Postgres" "20000" "$($PSQL -c 'SELECT count(*) FROM e_read')"
+for i in $(seq 1 $N); do NODEX $i "UPDATE public.e_read SET name=''NODE_ONLY'' WHERE id=1" >/dev/null; done
+expect "routing: dòng chỉ có trên node được trả về" "NODE_ONLY" "$($PSQL -c 'SELECT name FROM e_read WHERE id=1')"
+expect "routing: aggregate có điều kiện đi tới node" "1" "$($PSQL -c "SELECT count(*) FROM e_read WHERE name='NODE_ONLY'")"
+expect "routing: route_reads=off đọc Postgres" "0" "$($PSQL -c "SET duck.route_reads=off" -c "SELECT count(*) FROM e_read WHERE name='NODE_ONLY'" | tail -n 1)"
+for i in $(seq 1 $N); do NODEX $i "UPDATE public.e_read SET name=''Tên 1 ñ'' WHERE id=1" >/dev/null; done
+expect "routing: đã khôi phục dòng trên node" "Tên 1 ñ" "$($PSQL -c 'SELECT name FROM e_read WHERE id=1')"
+
+echo "-- truy vấn thực tế (so Postgres và node)"
+cmp_q "lọc BETWEEN và AND" "SELECT count(*) FROM e_read WHERE status='open' AND amount BETWEEN 10 AND 500"
+cmp_q "group by, sum numeric" "SELECT string_agg(region||':'||c||':'||s, '|' ORDER BY region) FROM (SELECT region, count(*) c, sum(amount) s FROM e_read GROUP BY region) t"
+cmp_q "join với bảng nhỏ" "SELECT count(*)||'|'||sum(r.qty) FROM e_read r JOIN e_dim d ON d.code = r.region WHERE d.label <> 'Nam'"
+cmp_q "window row_number top 1 mỗi nhóm" "SELECT string_agg(region||'='||id, '|' ORDER BY region) FROM (SELECT region, id, row_number() OVER (PARTITION BY region ORDER BY amount DESC, id) rn FROM e_read) t WHERE rn=1"
+cmp_q "NULL: count và count distinct" "SELECT count(*)||'|'||count(name)||'|'||count(qty)||'|'||count(DISTINCT coalesce(qty,-1)) FROM e_read"
+cmp_q "IS DISTINCT FROM với NULL" "SELECT count(*) FROM e_read WHERE name IS DISTINCT FROM 'Tên 5 ñ'"
+cmp_q "text Unicode và NULL" "SELECT string_agg(coalesce(name,'<null>'), '|' ORDER BY id) FROM (SELECT id, name FROM e_read WHERE id <= 30) t"
+cmp_q "LIKE và length Unicode" "SELECT count(*)||'|'||sum(length(name)) FROM e_read WHERE name LIKE 'Tên 1%'"
+cmp_q "unnest mảng" "SELECT count(*) FROM e_read t, unnest(t.tags) AS u(x) WHERE x LIKE 't%'"
+cmp_q "ngày giờ theo tháng" "SELECT string_agg(y||'-'||m||':'||c, '|' ORDER BY y, m) FROM (SELECT extract(year FROM ts)::int y, extract(month FROM ts)::int m, count(*) c FROM e_read GROUP BY 1,2) t"
+cmp_q "jsonb ->>" "SELECT count(*) FROM e_read WHERE j->>'tag' = 'x1'"
+cmp_q "FILTER và CASE" "SELECT count(*) FILTER (WHERE flag)||'|'||count(*) FILTER (WHERE NOT flag)||'|'||sum(CASE WHEN status='hold' THEN 1 ELSE 0 END) FROM e_read"
+cmp_q "LIMIT OFFSET có ORDER BY" "SELECT string_agg(id::text, '|' ORDER BY id) FROM (SELECT id FROM e_read ORDER BY id LIMIT 5 OFFSET 100) t"
+cmp_q "EXISTS và IN" "SELECT count(*) FROM e_read r WHERE EXISTS (SELECT 1 FROM e_dim d WHERE d.code = r.region AND d.label LIKE 'B%') AND r.qty IN (1,2,3)"
+cmp_q "CTE với DISTINCT" "WITH x AS (SELECT DISTINCT region, status FROM e_read) SELECT count(*) FROM x"
+cmp_q "numeric chính xác" "SELECT sum(amount)::text FROM e_read WHERE region='north'"
+cmp_q "max, min có NULL" "SELECT coalesce(max(qty),-1)||'|'||min(qty) FROM e_read"
+cmp_q "avg làm tròn" "SELECT round(avg(amount),2)::text FROM e_read"
 fi
 
 if want 11; then

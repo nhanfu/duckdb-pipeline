@@ -1,5 +1,5 @@
 //! Cấu hình node: `name=uri#token,name2=uri2#token2`.
-//! uri: `quack:host:port` (node từ xa qua Quack) hoặc đường dẫn/`:memory:` (DuckDB cục bộ, dùng để thử).
+//! uri: `node:host:port` (tiến trình duck-node từ xa) hoặc đường dẫn/`:memory:` (DuckDB cục bộ, dùng để thử).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -41,20 +41,20 @@ pub fn parseNodes(a: Allocator, text: []const u8) ParseError![]Node {
     return list.toOwnedSlice(a);
 }
 
-pub fn isQuack(uri: []const u8) bool {
-    return std.mem.startsWith(u8, uri, "quack:");
+pub fn isRemote(uri: []const u8) bool {
+    return std.mem.startsWith(u8, uri, "node:");
 }
 
 test "parse nhiều node, có token" {
     const a = std.testing.allocator;
-    const ns = try parseNodes(a, "n1=quack:host1:9494#s3cret, n2=/tmp/x.duckdb");
+    const ns = try parseNodes(a, "n1=node:host1:9494#s3cret, n2=/tmp/x.duckdb");
     defer a.free(ns);
     try std.testing.expectEqual(@as(usize, 2), ns.len);
     try std.testing.expectEqualStrings("n1", ns[0].name);
-    try std.testing.expectEqualStrings("quack:host1:9494", ns[0].uri);
+    try std.testing.expectEqualStrings("node:host1:9494", ns[0].uri);
     try std.testing.expectEqualStrings("s3cret", ns[0].token.?);
     try std.testing.expect(ns[1].token == null);
-    try std.testing.expect(isQuack(ns[0].uri) and !isQuack(ns[1].uri));
+    try std.testing.expect(isRemote(ns[0].uri) and !isRemote(ns[1].uri));
 }
 
 test "parse rỗng, lỗi, trùng tên" {

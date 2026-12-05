@@ -3,7 +3,7 @@ const queue = @import("queue.zig");
 const bus_mod = @import("bus.zig");
 const txbatch = @import("txbatch.zig");
 const sqlgen = @import("sqlgen.zig");
-const node_mod = @import("node.zig");
+const node_mod = @import("client/node.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_id = 96;
@@ -216,7 +216,7 @@ const MemSink = struct {
 };
 
 fn newSink() !MemSink {
-    var n = try node_mod.Node.open(.{ .name = "t", .uri = ":memory:", .token = null }, null);
+    var n = try node_mod.Node.open(.{ .name = "t", .uri = ":memory:", .token = null });
     try n.ensureOffsetTable();
     try n.exec("CREATE SCHEMA IF NOT EXISTS node.public");
     try n.exec("CREATE TABLE node.public.users(id INTEGER PRIMARY KEY, name VARCHAR)");

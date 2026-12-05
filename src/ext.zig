@@ -21,9 +21,8 @@ const Guc = struct {
     const conninfo = 1;
     const slot = 2;
     const nodes = 3;
-    const ext_dir = 4;
-    const publication = 5;
-    const config_file = 6;
+    const publication = 4;
+    const config_file = 5;
     const node_timeout_s = 0;
     const wait_ms = 1;
     const config_gen = 2;
@@ -118,12 +117,6 @@ fn nodesTextNow() []const u8 {
     return if (duck_c_guc_str(Guc.nodes)) |p| std.mem.span(p) else "";
 }
 
-fn extDirNow() ?[]const u8 {
-    refreshSettings();
-    if (configPath().len > 0) return if (cfg_app) |a| a.extension_dir else null;
-    return if (duck_c_guc_str(Guc.ext_dir)) |p| (if (std.mem.span(p).len > 0) std.mem.span(p) else null) else null;
-}
-
 const LoopCfg = struct {
     arena: std.heap.ArenaAllocator,
     cfg: pipeline.Config,
@@ -153,7 +146,6 @@ const LoopCfg = struct {
                 .pg_conninfo = try copy.conninfo(a),
                 .slot = try a.dupe(u8, gucStr(Guc.slot, "duck_slot")),
                 .publication = try a.dupe(u8, gucStr(Guc.publication, "duck_pub")),
-                .ext_dir = if (copy.extension_dir) |x| try a.dupe(u8, x) else null,
                 .queue_path = if (self.nodes.len > 1) try a.dupeSentinel(u8, copy.queue_path orelse return error.QueuePathRequired, 0) else null,
                 .node_timeout_ms = @as(i64, copy.node_timeout_s) * 1000,
             };
@@ -166,7 +158,6 @@ const LoopCfg = struct {
                 .pg_conninfo = try a.dupeSentinel(u8, gucStr(Guc.conninfo, "dbname=postgres"), 0),
                 .slot = try a.dupe(u8, gucStr(Guc.slot, "duck_slot")),
                 .publication = try a.dupe(u8, gucStr(Guc.publication, "duck_pub")),
-                .ext_dir = if (duck_c_guc_str(Guc.ext_dir)) |p| (if (std.mem.span(p).len > 0) try a.dupe(u8, std.mem.span(p)) else null) else null,
                 .queue_path = if (self.nodes.len > 1) try a.dupeSentinel(u8, qp, 0) else null,
                 .node_timeout_ms = @as(i64, duck_c_guc_int(Guc.node_timeout_s)) * 1000,
             };
@@ -292,7 +283,7 @@ fn getPool() !*route.Pool {
     if (pool_text) |t| gpa.free(t);
     pool_text = try gpa.dupe(u8, cur);
     pool_cfgs = try config.parseNodes(gpa, pool_text.?);
-    pool = try route.Pool.init(gpa, pool_cfgs.?, extDirNow());
+    pool = try route.Pool.init(gpa, pool_cfgs.?);
     return &pool.?;
 }
 

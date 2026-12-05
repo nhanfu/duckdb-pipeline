@@ -5,7 +5,7 @@ const config = @import("config.zig");
 const relay = @import("relay.zig");
 const dispatcher = @import("dispatcher.zig");
 const bootstrap = @import("bootstrap.zig");
-const node_mod = @import("node.zig");
+const node_mod = @import("client/node.zig");
 const bus_mod = @import("bus.zig");
 const Allocator = std.mem.Allocator;
 
@@ -13,7 +13,6 @@ pub const Config = struct {
     pg_conninfo: [:0]const u8 = "dbname=postgres",
     slot: []const u8 = "duck_slot",
     publication: []const u8 = "duck_pub",
-    ext_dir: ?[]const u8 = null,
     queue_path: ?[:0]const u8 = null,
     node_timeout_ms: i64 = 30_000,
     io_timeout_ms: u32 = 5_000,
@@ -67,7 +66,7 @@ pub const RelayDriver = struct {
     pub fn pump(self: *RelayDriver, now_ms: i64, max_msgs: usize) !bool {
         var got = false;
         var i: usize = 0;
-        while (i < max_msgs and self.bus.canAccept()) : (i += 1) {
+        while (i < max_msgs and (self.r.in_tx or self.bus.canAccept())) : (i += 1) {
             switch (try self.sess.next()) {
                 .data => |d| {
                     got = true;
@@ -185,7 +184,7 @@ pub const NodeRunner = struct {
         self.node_err_len = 0;
         const nd = try self.gpa.create(node_mod.Node);
         errdefer self.gpa.destroy(nd);
-        nd.* = node_mod.Node.open(self.spec, self.cfg.ext_dir) catch |e| {
+        nd.* = node_mod.Node.open(self.spec) catch |e| {
             self.node_err_len = 0;
             return e;
         };
@@ -291,6 +290,13 @@ const E2E = struct {
     }
 };
 
+fn connTest() *c.PGconn {
+    const conn = c.PQconnectdb("dbname=duck_test").?;
+    const r = c.PQexec(conn, "SELECT set_config('duck.route_reads', 'off', false)");
+    c.PQclear(r);
+    return conn;
+}
+
 const Env = struct {
     a: Allocator,
     conn: *c.PGconn,
@@ -302,7 +308,7 @@ const Env = struct {
         const self = try a.create(Env);
         errdefer a.destroy(self);
         self.a = a;
-        self.conn = c.PQconnectdb("dbname=duck_test") orelse return error.SkipZigTest;
+        self.conn = connTest();
         errdefer c.PQfinish(self.conn);
         if (c.PQstatus(self.conn) != c.CONNECTION_OK) return error.SkipZigTest;
         if (queue_path) |p| {
@@ -349,7 +355,7 @@ const Env = struct {
 
     fn slotConfirmed(self: *Env) !u64 {
         _ = self;
-        const chk = c.PQconnectdb("dbname=duck_test").?;
+        const chk = connTest();
         defer c.PQfinish(chk);
         const sr = c.PQexec(chk, "SELECT (confirmed_flush_lsn - '0/0'::pg_lsn)::bigint FROM pg_replication_slots WHERE slot_name='duck_e2e'");
         defer c.PQclear(sr);
@@ -358,7 +364,7 @@ const Env = struct {
 
     fn removedInPg(self: *Env) !bool {
         _ = self;
-        const chk = c.PQconnectdb("dbname=duck_test").?;
+        const chk = connTest();
         defer c.PQfinish(chk);
         const sr = c.PQexec(chk, "SELECT removed::int FROM duck_ctl.node_flag WHERE name = 'e2e'");
         defer c.PQclear(sr);

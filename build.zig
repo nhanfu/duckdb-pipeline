@@ -41,6 +41,17 @@ pub fn build(b: *std.Build) void {
     const cli = b.addExecutable(.{ .name = "duckctl", .root_module = cli_mod });
     b.installArtifact(cli);
 
+    const node_mod = b.createModule(.{
+        .root_source_file = b.path("src/node_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    node_mod.addImport("core", core);
+    node_mod.addImport("c", c_mod);
+    const node_exe = b.addExecutable(.{ .name = "duck-node", .root_module = node_mod });
+    b.installArtifact(node_exe);
+
     const tests = b.addTest(.{ .root_module = core });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Chạy unit test");

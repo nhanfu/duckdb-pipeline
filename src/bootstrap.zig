@@ -7,7 +7,7 @@ const c = @import("c");
 const ddl = @import("ddl.zig");
 const sqlgen = @import("sqlgen.zig");
 const typemap = @import("typemap.zig");
-const node_mod = @import("node.zig");
+const node_mod = @import("client/node.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{ PgConnectFailed, PgQueryFailed } || node_mod.Error || ddl.Error || typemap.LiteralError;
@@ -207,7 +207,7 @@ test "bootstrap dựng bảng và đổ dữ liệu đủ kiểu từ Postgres t
     );
     defer pgExec(conn, "DROP TABLE IF EXISTS bs_a, bs_nopk, bs_s.t2; DROP SCHEMA IF EXISTS bs_s") catch {};
 
-    var nd = try node_mod.Node.open(.{ .name = "t", .uri = ":memory:", .token = null }, null);
+    var nd = try node_mod.Node.open(.{ .name = "t", .uri = ":memory:", .token = null });
     defer nd.close();
     try run(a, "dbname=duck_test", &nd, .{ .beat = noBeat });
 
@@ -234,7 +234,7 @@ test "bootstrap dựng bảng và đổ dữ liệu đủ kiểu từ Postgres t
 
 test "bootstrap lỗi khi không kết nối được Postgres" {
     const a = std.testing.allocator;
-    var nd = try node_mod.Node.open(.{ .name = "t", .uri = ":memory:", .token = null }, null);
+    var nd = try node_mod.Node.open(.{ .name = "t", .uri = ":memory:", .token = null });
     defer nd.close();
     try std.testing.expectError(error.PgConnectFailed, run(a, "host=127.0.0.1 port=1 connect_timeout=1 dbname=x", &nd, .{ .beat = noBeat }));
 }
