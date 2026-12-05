@@ -1,0 +1,6 @@
+Bench: bảng sale_line 5_000_000 dòng (bigint PK, 2 numeric, 2 timestamp, text/varchar), Postgres 18.7 local, DuckDB CLI v2.0.1, 12 CPU, 61 GB RAM. Đo wall time bằng /usr/bin/time.
+bootstrap-sql-insert  (SQL VALUES 1000 dòng/câu, INSERT, bảng có PK): 207.89 s, maxrss 456 MB
+bootstrap-sql-replace (SQL VALUES 1000 dòng/câu, INSERT OR REPLACE, bảng có PK): 257.31 s, maxrss 533 MB
+bulk-read_csv-insert (upper bound, không phải đường bootstrap): 2.83 s, maxrss 1112 MB
+Ghi chú: appender 200k dòng 62 ms (đo trước, không lặp lại). Không đo appender trên 5M trong bench này vì DuckDB CLI không có appender.
+Ngoại suy tuyến tính 100M dòng cho đường SQL: ~4160 s (insert) / ~5140 s (replace). Đây là ngoại suy, chưa đo.
