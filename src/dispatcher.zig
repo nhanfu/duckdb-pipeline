@@ -25,6 +25,7 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
         read_buf: [max_id]u8 = undefined,
         read_len: usize = 0,
         lsn: u64 = 0,
+        chunk_open: bool = false,
         last_report_ms: i64 = 0,
         heartbeat_ms: i64 = 1000,
         last_safe_write_ms: i64 = 0,
@@ -59,9 +60,20 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
             return self.commit_buf[0..self.commit_len];
         }
 
+        fn commitPending(self: *Self, stmts: []const []const u8, apps: []const append_mod.Append, new_lsn: u64, id: []const u8) !void {
+            self.sink.applyPart(stmts, apps, !self.chunk_open, true, new_lsn, id) catch |err| {
+                self.discard();
+                return err;
+            };
+            self.chunk_open = false;
+            setId(&self.commit_buf, &self.commit_len, id);
+            self.lsn = new_lsn;
+        }
+
         pub fn resync(self: *Self) !void {
             const off = try self.sink.readOffset();
             self.lsn = off.lsn;
+            self.chunk_open = false;
             const id = if (off.streamId().len == 0) "0-0" else off.streamId();
             setId(&self.commit_buf, &self.commit_len, id);
             setId(&self.read_buf, &self.read_len, id);
@@ -95,15 +107,30 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
             var apps: std.ArrayList(append_mod.Append) = .empty;
             var new_lsn = self.lsn;
             var last_commit: ?[]const u8 = null;
+            self.asm_.skip_before = self.lsn;
             for (entries) |e| {
                 const maybe = self.asm_.feed(e.msg) catch |err| {
                     self.discard();
                     return err;
                 };
                 if (maybe) |tx| {
+                    if (!tx.final) {
+                        if (last_commit) |id| {
+                            try self.commitPending(stmts.items, apps.items, new_lsn, id);
+                            last_commit = null;
+                        }
+                        stmts = .empty;
+                        apps = .empty;
+                        self.sink.applyPart(tx.stmts, tx.apps, !self.chunk_open, false, 0, "") catch |err| {
+                            self.discard();
+                            return err;
+                        };
+                        self.chunk_open = true;
+                        continue;
+                    }
                     if (tx.end_lsn > new_lsn) {
                         const base = stmts.items.len;
-                        for (tx.stmts) |s| try stmts.append(aa, try aa.dupe(u8, s));
+                        for (tx.stmts) |s2| try stmts.append(aa, try aa.dupe(u8, s2));
                         for (tx.apps) |ap| {
                             const cells = try aa.alloc([]const ?[]const u8, ap.cells.len);
                             for (ap.cells, cells) |row, *out| {
@@ -120,14 +147,7 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
                 }
             }
             const last_read = entries[entries.len - 1].id;
-            if (last_commit) |id| {
-                self.sink.applyBatch(stmts.items, apps.items, new_lsn, id) catch |err| {
-                    self.discard();
-                    return err;
-                };
-                setId(&self.commit_buf, &self.commit_len, id);
-                self.lsn = new_lsn;
-            }
+            if (last_commit) |id| try self.commitPending(stmts.items, apps.items, new_lsn, id);
             setId(&self.read_buf, &self.read_len, last_read);
             try self.bus.report(self.name, self.lsn, self.commitId(), now_ms);
             self.last_report_ms = now_ms;
@@ -135,6 +155,7 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
         }
 
         fn discard(self: *Self) void {
+            self.chunk_open = false;
             self.read_len = self.commit_len;
             @memcpy(self.read_buf[0..self.commit_len], self.commit_buf[0..self.commit_len]);
             self.asm_.in_tx = false;
@@ -205,6 +226,10 @@ const MemSink = struct {
     pub fn setOffset(self: *MemSink, lsn: u64, id: []const u8) !void {
         return self.n.setOffset(lsn, id);
     }
+    pub fn applyPart(self: *MemSink, stmts: []const []const u8, apps: []const append_mod.Append, begin: bool, commit: bool, lsn: u64, id: []const u8) !void {
+        return self.n.applyPart(stmts, apps, begin, commit, lsn, id);
+    }
+
     pub fn applyBatch(self: *MemSink, stmts: []const []const u8, apps: []const append_mod.Append, lsn: u64, id: []const u8) !void {
         return self.n.applyBatch(stmts, apps, lsn, id);
     }

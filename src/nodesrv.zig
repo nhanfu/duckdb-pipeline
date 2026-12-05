@@ -59,8 +59,19 @@ pub const Queue = struct {
     }
 };
 
+const reject_msg = "node đang nhận transaction lớn, đọc tạm qua Postgres";
+
+fn isRead(req: *const wire.Request) bool {
+    if (req.op == wire.op_stream) return true;
+    if (req.op != wire.op_query) return false;
+    const reads = [_][]const u8{ "SELECT", "WITH", "SET search_path", "SHOW" };
+    for (reads) |prefix| if (std.mem.startsWith(u8, req.sql, prefix)) return true;
+    return false;
+}
+
 pub const Server = struct {
     gpa: Allocator,
+    in_txn: bool = false,
     db: c.duckdb_database = null,
     conn: c.duckdb_connection = null,
     token: []const u8,
@@ -94,13 +105,20 @@ pub const Server = struct {
             wire.encodeErr(self.gpa, &out, "không được phép: token sai") catch return;
             return self.respond(fd, &out);
         }
+        if (self.in_txn and isRead(&req)) {
+            if (req.op == wire.op_stream) return sendStreamErr(fd, reject_msg);
+            wire.encodeErr(self.gpa, &out, reject_msg) catch return;
+            return self.respond(fd, &out);
+        }
         if (req.op == wire.op_stream) return self.stream(fd, &req);
         if (req.op == wire.op_append or req.op == wire.op_append_upsert) return self.append(fd, &req);
         const z = self.gpa.dupeSentinel(u8, req.sql, 0) catch return;
         defer self.gpa.free(z);
         var r: c.duckdb_result = std.mem.zeroes(c.duckdb_result);
         defer c.duckdb_destroy_result(&r);
-        if (c.duckdb_query(self.conn, z.ptr, &r) != c.DuckDBSuccess) {
+        const query_ok = c.duckdb_query(self.conn, z.ptr, &r) == c.DuckDBSuccess;
+        self.trackTxn(req.sql, query_ok);
+        if (!query_ok) {
             const m = c.duckdb_result_error(&r);
             wire.encodeErr(self.gpa, &out, if (m != null) std.mem.span(m) else "lỗi không rõ") catch return;
             return self.respond(fd, &out);
@@ -123,6 +141,14 @@ pub const Server = struct {
         const view = CellView{ .cells = cells };
         wire.encodeOk(self.gpa, &out, ncols, nrows, view) catch return;
         self.respond(fd, &out);
+    }
+
+    fn trackTxn(self: *Server, sql: []const u8, ok: bool) void {
+        if (std.mem.eql(u8, sql, "BEGIN")) {
+            if (ok) self.in_txn = true;
+        } else if (std.mem.eql(u8, sql, "COMMIT") or std.mem.eql(u8, sql, "ROLLBACK")) {
+            self.in_txn = false;
+        }
     }
 
     fn sendStreamErr(fd: c_int, msg: []const u8) void {
@@ -547,9 +573,7 @@ test "append: trong transaction, ép kiểu từ text, rollback xóa sạch" {
     try std.testing.expectEqual(wire.frame_end, f.kind);
     try std.testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, f.payload[0..8], .big));
 
-    const inside = try sqlCount(&srv, gpa, "SELECT count(*) FROM s.t");
-    defer gpa.free(inside);
-    try std.testing.expectEqualStrings("2", inside);
+    try std.testing.expectError(error.RemoteFailed, sqlCount(&srv, gpa, "SELECT count(*) FROM s.t"));
     try execSql(&srv, gpa, "ROLLBACK");
     const after = try sqlCount(&srv, gpa, "SELECT count(*) FROM s.t");
     defer gpa.free(after);

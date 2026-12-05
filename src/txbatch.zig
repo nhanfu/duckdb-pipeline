@@ -28,6 +28,8 @@ pub const Tx = struct {
     /// Các lô INSERT có thể thay bằng appender: `at` là chỉ số trong `stmts` mà lô thay thế.
     apps: []const append_mod.Append = &.{},
     end_lsn: u64,
+    /// `false`: đoạn giữa của một transaction lớn, chưa commit. Bộ nhớ được giải phóng sau khi áp dụng.
+    final: bool = true,
 };
 
 pub const Assembler = struct {
@@ -48,6 +50,10 @@ pub const Assembler = struct {
     done: bool = false, // `stmts` thuộc về Tx đã trả, cần dọn ở lần feed sau
     /// Số thông điệp dữ liệu bị bỏ qua vì nằm ngoài transaction (phần đầu stream bị XTRIM cắt giữa chừng).
     skipped_outside_tx: u64 = 0,
+    tx_bytes: usize = 0,
+    chunk_bytes: usize = 8 << 20,
+    skip_before: u64 = 0,
+    skip_tx: bool = false,
 
     pub fn init(gpa: Allocator, ctx: sqlgen.Ctx, loader: ?RelLoader) Assembler {
         return .{
@@ -66,6 +72,7 @@ pub const Assembler = struct {
     }
 
     fn resetTx(self: *Assembler) void {
+        self.tx_bytes = 0;
         self.stmts = .empty;
         self.run = .empty;
         self.run_head = "";
@@ -198,9 +205,17 @@ fn flushRun(self: *Assembler, ta: Allocator) Error!void {
         const ta = self.tx_arena.allocator();
         const msg = try pg.decode(ta, raw);
         switch (msg) {
-            .begin => {
+            .insert, .update, .delete, .truncate => if (self.in_tx) {
+                if (self.skip_tx) return null;
+                self.tx_bytes += raw.len;
+            },
+            else => {},
+        }
+        switch (msg) {
+            .begin => |b| {
                 self.resetTx();
                 self.in_tx = true;
+                self.skip_tx = self.skip_before > 0 and b.final_lsn < self.skip_before;
             },
             .relation => |r| try self.cacheRelation(r),
             .insert => |m| {
@@ -250,12 +265,23 @@ fn flushRun(self: *Assembler, ta: Allocator) Error!void {
                     self.skipped_outside_tx += 1;
                     return null;
                 }
+                if (self.skip_tx) {
+                    self.skip_tx = false;
+                    self.in_tx = false;
+                    self.done = true;
+                    return .{ .stmts = &.{}, .end_lsn = c.end_lsn };
+                }
                 try self.flushRun(ta);
                 self.in_tx = false;
                 self.done = true;
                 return .{ .stmts = self.stmts.items, .apps = self.apps.items, .end_lsn = c.end_lsn };
             },
             .ignored => {},
+        }
+        if (self.in_tx and !self.skip_tx and self.tx_bytes >= self.chunk_bytes) {
+            try self.flushRun(ta);
+            self.done = true;
+            return .{ .stmts = self.stmts.items, .apps = self.apps.items, .end_lsn = 0, .final = false };
         }
         return null;
     }
@@ -482,4 +508,60 @@ test "run INSERT giữ giá trị khi buffer thông điệp bị ghi đè trư�
     const tx = (try asm_.feed(commit)).?;
     try std.testing.expectEqualStrings("{p,q}", tx.apps[0].cells[0][1].?);
     try std.testing.expectEqualStrings("1", tx.apps[0].cells[0][0].?);
+}
+
+test "transaction lớn được tách thành chunk, tổng số dòng không đổi" {
+    const a = std.testing.allocator;
+    var asm_ = Assembler.init(a, .{}, null);
+    defer asm_.deinit();
+    asm_.chunk_bytes = 300;
+    var msgs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (msgs.items) |m| a.free(m);
+        msgs.deinit(a);
+    }
+    try msgs.append(a, try tu.begin(a, 100));
+    try msgs.append(a, try tu.relation(a, 7, "public", "users", 'd', &user_cols));
+    var i: usize = 0;
+    while (i < 50) : (i += 1) {
+        var idb: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&idb, "{d}", .{i});
+        try msgs.append(a, try tu.insert(a, 7, &.{ .{ .text = id }, .{ .text = "nguoi" } }));
+    }
+    try msgs.append(a, try tu.commit(a, 120));
+    var chunks: usize = 0;
+    var rows: usize = 0;
+    var final_seen = false;
+    for (msgs.items) |m| {
+        if (try asm_.feed(m)) |tx| {
+            for (tx.apps) |ap| rows += ap.cells.len;
+            if (tx.final) {
+                final_seen = true;
+                try std.testing.expectEqual(@as(u64, 120), tx.end_lsn);
+            } else {
+                chunks += 1;
+            }
+        }
+    }
+    try std.testing.expect(chunks >= 2);
+    try std.testing.expect(final_seen);
+    try std.testing.expectEqual(@as(usize, 50), rows);
+}
+
+test "transaction đã áp dụng (final_lsn trước skip_before) bị bỏ qua, không sinh lệnh" {
+    const a = std.testing.allocator;
+    var asm_ = Assembler.init(a, .{}, null);
+    defer asm_.deinit();
+    asm_.skip_before = 500;
+    const msgs = [_][]u8{
+        try tu.begin(a, 100),
+        try tu.relation(a, 7, "public", "users", 'd', &user_cols),
+        try tu.insert(a, 7, &.{ .{ .text = "1" }, .{ .text = "an" } }),
+        try tu.commit(a, 120),
+    };
+    defer freeMsgs(a, &msgs);
+    const tx = (try feedAll(&asm_, a, &msgs)).?;
+    try std.testing.expectEqual(@as(usize, 0), tx.stmts.len);
+    try std.testing.expectEqual(@as(usize, 0), tx.apps.len);
+    try std.testing.expect(tx.final);
 }

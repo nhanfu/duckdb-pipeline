@@ -172,6 +172,7 @@ pub const Node = struct {
             const hp = parseHostPort(cfg.uri) orelse return error.OpenFailed;
             n.host = hp.host;
             n.port = hp.port;
+            n.exec("ROLLBACK") catch {};
             try n.execNode("SELECT 1");
             return n;
         }
@@ -263,20 +264,29 @@ pub const Node = struct {
         self.err_len = n;
     }
 
-    fn applyAppendSegments(self: *Node, stmts: []const []const u8, apps: []const append_mod.Append, upd: []const u8) Error!void {
-        _ = self.exec("ROLLBACK") catch {};
-        try self.exec("BEGIN");
-        errdefer self.rollbackKeepError();
-        var i: usize = 0;
-        for (apps) |ap| {
-            if (ap.at > i) try self.execSegment(stmts[i..ap.at], null);
-            i = ap.at + 1;
-            _ = self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells, ap.upsert, ap.kinds) catch |e| {
-                if (e == error.OutOfMemory) return e;
-                try self.execNode(stmts[ap.at]);
-            };
+    fn applyParts(self: *Node, stmts: []const []const u8, apps: []const append_mod.Append, begin: bool, commit: bool, upd: []const u8) Error!void {
+        if (begin) {
+            if (self.remote) self.exec("ROLLBACK") catch {};
+            try self.exec("BEGIN");
         }
-        try self.execSegment(stmts[i..], upd);
+        if (self.remote and self.appender) {
+            var i: usize = 0;
+            for (apps) |ap| {
+                if (ap.at > i) try self.execSegment(stmts[i..ap.at], null);
+                i = ap.at + 1;
+                _ = self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells, ap.upsert, ap.kinds) catch |e| {
+                    if (e == error.OutOfMemory) return e;
+                    try self.execNode(stmts[ap.at]);
+                };
+            }
+            try self.execSegment(stmts[i..], null);
+        } else {
+            for (stmts) |st| try self.exec(st);
+        }
+        if (commit) {
+            try self.exec(upd);
+            try self.exec("COMMIT");
+        }
     }
 
     fn execSegment(self: *Node, stmts: []const []const u8, tail: ?[]const u8) Error!void {
@@ -296,22 +306,21 @@ pub const Node = struct {
     }
 
     pub fn applyBatch(self: *Node, stmts: []const []const u8, apps: []const append_mod.Append, lsn: u64, stream_id: []const u8) Error!void {
+        return self.applyPart(stmts, apps, true, true, lsn, stream_id);
+    }
+
+    /// Áp một đoạn của transaction. `begin` mở transaction trên node, `commit` ghi offset và commit.
+    /// Đoạn giữa (begin=false, commit=false) nối tiếp transaction đang mở; lỗi thì rollback toàn bộ.
+    pub fn applyPart(self: *Node, stmts: []const []const u8, apps: []const append_mod.Append, begin: bool, commit: bool, lsn: u64, stream_id: []const u8) Error!void {
         var b: [300]u8 = undefined;
         const upd = std.fmt.bufPrint(&b, "UPDATE {s} SET lsn = {d}, stream_id = '{s}'", .{ self.offsetTable(), lsn, stream_id }) catch return error.QueryFailed;
-        if (self.remote and self.appender and apps.len > 0) {
-            self.applyAppendSegments(stmts, apps, upd) catch |e| {
-                self.rollbackKeepError();
-                return e;
-            };
-            return;
-        }
-        if (self.remote) {
+        if (self.remote and begin and commit and !(self.appender and apps.len > 0)) {
             var aw = std.Io.Writer.Allocating.init(heap);
             defer aw.deinit();
             const w = &aw.writer;
             w.writeAll("BEGIN;\n") catch return error.OutOfMemory;
-            for (stmts) |s| {
-                w.writeAll(s) catch return error.OutOfMemory;
+            for (stmts) |st| {
+                w.writeAll(st) catch return error.OutOfMemory;
                 w.writeAll(";\n") catch return error.OutOfMemory;
             }
             w.print("{s};\nCOMMIT;", .{upd}) catch return error.OutOfMemory;
@@ -321,11 +330,10 @@ pub const Node = struct {
             };
             return;
         }
-        try self.exec("BEGIN");
-        errdefer self.exec("ROLLBACK") catch {};
-        for (stmts) |s| try self.exec(s);
-        try self.exec(upd);
-        try self.exec("COMMIT");
+        self.applyParts(stmts, apps, begin, commit, upd) catch |e| {
+            self.rollbackKeepError();
+            return e;
+        };
     }
 };
 
@@ -514,7 +522,7 @@ test "stream từ node: batch DataRow đúng, bool thành t/f, NULL là -1" {
     _ = c.duckdb_query(srv.conn, "CREATE SCHEMA public", null);
     const lfd = try nodesrv.listen(19504);
     defer _ = c.close(lfd);
-    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 2) });
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 3) });
     defer th.join();
 
     var n = try Node.open(.{ .name = "s", .uri = "node:127.0.0.1:19504", .token = "tokn" });
@@ -564,7 +572,7 @@ test "stream từ node: lỗi SQL và lệch số cột đều báo lỗi" {
     _ = c.duckdb_query(srv.conn, "CREATE SCHEMA public", null);
     const lfd = try nodesrv.listen(19505);
     defer _ = c.close(lfd);
-    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 3) });
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 4) });
     defer th.join();
     var n = try Node.open(.{ .name = "s", .uri = "node:127.0.0.1:19505", .token = "tokn" });
     defer n.close();
@@ -600,7 +608,7 @@ test "node từ xa: UPDATE/DELETE/DDL, lô nguyên tử, offset" {
     defer srv.close();
     const lfd = try nodesrv.listen(19501);
     defer _ = c.close(lfd);
-    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 12) });
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 13) });
     defer th.join();
 
     var n = try Node.open(.{ .name = "r", .uri = "node:127.0.0.1:19501", .token = "tokn" });
@@ -631,7 +639,7 @@ test "node từ xa: token sai bị từ chối ngay khi mở" {
     defer srv.close();
     const lfd = try nodesrv.listen(19502);
     defer _ = c.close(lfd);
-    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 1) });
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 2) });
     defer th.join();
     try std.testing.expectError(error.QueryFailed, Node.open(.{ .name = "x", .uri = "node:127.0.0.1:19502", .token = "sai" }));
 }
@@ -644,7 +652,7 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
     _ = c.duckdb_query(srv.conn, "CREATE SCHEMA main", null);
     const lfd = try nodesrv.listen(19506);
     defer _ = c.close(lfd);
-    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 20) });
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 21) });
     defer th.join();
 
     var n = try Node.open(.{ .name = "a", .uri = "node:127.0.0.1:19506", .token = "tokn", .appender = true });
@@ -672,6 +680,35 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
     try std.testing.expectError(error.QueryFailed, n.applyBatch(&bad_stmts, &bad, 60, "7-2"));
     const off2 = try n.readOffset();
     try std.testing.expectEqual(@as(u64, 50), off2.lsn);
+    var r2: ResultT = .{};
+    try n.run("SELECT count(*)::VARCHAR FROM main.t", &r2);
+    const cnt = r2.text(0, 0).?;
+    try std.testing.expectEqualStrings("2", cnt);
+    r2.freeText(cnt);
+    r2.deinit();
+}
+
+test "node từ xa: chunk mở transaction, đọc bị từ chối khi đang mở, commit chunk cuối ghi offset" {
+    const nodesrv = @import("../nodesrv.zig");
+    const gpa = std.testing.allocator;
+    var srv = try nodesrv.Server.open(gpa, ":memory:", "tokn");
+    defer srv.close();
+    _ = c.duckdb_query(srv.conn, "CREATE SCHEMA main", null);
+    const lfd = try nodesrv.listen(19507);
+    defer _ = c.close(lfd);
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 15) });
+    defer th.join();
+
+    var n = try Node.open(.{ .name = "c", .uri = "node:127.0.0.1:19507", .token = "tokn" });
+    defer n.close();
+    try n.ensureOffsetTable();
+    try n.exec("CREATE TABLE main.t(id INTEGER PRIMARY KEY, v VARCHAR)");
+    try n.applyPart(&.{"INSERT INTO main.t VALUES (1, 'a')"}, &.{}, true, false, 0, "");
+    var r: ResultT = .{};
+    try std.testing.expectError(error.QueryFailed, n.run("SELECT count(*) FROM main.t", &r));
+    try n.applyPart(&.{"INSERT INTO main.t VALUES (2, 'b')"}, &.{}, false, true, 77, "9-9");
+    const off = try n.readOffset();
+    try std.testing.expectEqual(@as(u64, 77), off.lsn);
     var r2: ResultT = .{};
     try n.run("SELECT count(*)::VARCHAR FROM main.t", &r2);
     const cnt = r2.text(0, 0).?;
