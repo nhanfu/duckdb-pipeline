@@ -77,7 +77,7 @@ pub const RelayDriver = struct {
                 .ended => return error.StreamEnded,
             }
         }
-        try self.r.flushBus();
+        if (!got or self.r.pending >= self.r.flush_every) try self.r.flushBus();
         if (self.r.safePoint()) |sp| {
             if (sp > self.last_safe and now_ms - self.last_safe_ms >= 50) {
                 self.bus.setSafe(sp);
@@ -283,6 +283,7 @@ const E2E = struct {
         while (i < rounds and idle < 6) : (i += 1) {
             self.t += 1100;
             const a = try self.rd.pump(self.t, 1000);
+            try self.rd.r.flushBus();
             const b = self.runner.tick(&self.rd.bus, self.t);
             var pfd = c.struct_pollfd{ .fd = self.rd.socket(), .events = c.POLLIN, .revents = 0 };
             _ = c.poll(&pfd, 1, 20);
@@ -422,6 +423,7 @@ test "end-to-end: hàng đợi parquet, thư mục bị mất giữa chừng: re
     while (i < 20) : (i += 1) {
         e.t += 1100;
         _ = try e.rd.pump(e.t, 1000);
+        try e.rd.r.flushBus();
         var pfd = c.struct_pollfd{ .fd = e.rd.socket(), .events = c.POLLIN, .revents = 0 };
         _ = c.poll(&pfd, 1, 20);
     }
@@ -458,6 +460,7 @@ test "end-to-end: hàng đợi RAM, node ngừng thì relay dừng đọc (backp
     while (i < 30) : (i += 1) {
         e.t += 1100;
         _ = try e.rd.pump(e.t, 1000);
+        try e.rd.r.flushBus();
         var pfd = c.struct_pollfd{ .fd = e.rd.socket(), .events = c.POLLIN, .revents = 0 };
         _ = c.poll(&pfd, 1, 20);
     }
