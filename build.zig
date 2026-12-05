@@ -52,6 +52,17 @@ pub fn build(b: *std.Build) void {
     const node_exe = b.addExecutable(.{ .name = "duck-node", .root_module = node_mod });
     b.installArtifact(node_exe);
 
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("bench/bootstrap_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    bench_mod.addImport("core", core);
+    bench_mod.addImport("c", c_mod);
+    const bench_exe = b.addExecutable(.{ .name = "bootstrap-bench", .root_module = bench_mod });
+    b.installArtifact(bench_exe);
+
     const tests = b.addTest(.{ .root_module = core });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Chạy unit test");

@@ -136,17 +136,19 @@ fn flushRun(self: *Assembler, ta: Allocator) Error!void {
         try self.stmts.append(ta, self.run.items);
         const rel = self.run_rel.?;
         const cells = try ta.alloc([]const ?[]const u8, self.run_tuples.items.len);
+        const kinds = try ta.alloc(u8, rel.columns.len);
+        for (rel.columns, kinds) |col, *k| k.* = if (col.type_oid == 1009 or col.type_oid == 1015) append_mod.kind_text_array else append_mod.kind_scalar;
         for (self.run_tuples.items, cells) |row, *out| {
             const line = try ta.alloc(?[]const u8, row.len);
-            for (row, rel.columns, line) |v, col, *cell| cell.* = switch (v) {
+            for (row, rel.columns, kinds, line) |v, col, kind, *cell| cell.* = switch (v) {
                 .null => null,
-                .text => |t| if (typemap.kindOf(col.type_oid) == .array) try typemap.arrayCell(ta, t) else t,
+                .text => |t| if (kind == append_mod.kind_text_array) t else if (typemap.kindOf(col.type_oid) == .array) try typemap.arrayCell(ta, t) else t,
                 .unchanged, .binary => return error.BinaryUnsupported,
             };
             out.* = line;
         }
         if (appendable(rel)) {
-            try self.apps.append(ta, .{ .at = at, .schema = rel.namespace, .table = rel.name, .ncols = rel.columns.len, .cells = cells, .upsert = rel.replica_identity == 'd' });
+            try self.apps.append(ta, .{ .at = at, .schema = rel.namespace, .table = rel.name, .ncols = rel.columns.len, .cells = cells, .kinds = kinds, .upsert = rel.replica_identity == 'd' });
         }
         self.run = .empty;
         self.run_head = "";
@@ -457,8 +459,8 @@ test "lô INSERT có cột mảng: appender nhận chuỗi list DuckDB" {
     defer freeMsgs(a, &msgs);
     const tx = (try feedAll(&asm_, a, &msgs)).?;
     try std.testing.expectEqual(@as(usize, 1), tx.apps.len);
-    try std.testing.expectEqualStrings("['a', 'b c']", tx.apps[0].cells[0][1].?);
-    try std.testing.expectEqualStrings("['x', NULL]", tx.apps[0].cells[1][1].?);
+    try std.testing.expectEqualStrings("{a,\"b c\"}", tx.apps[0].cells[0][1].?);
+    try std.testing.expectEqualStrings("{x,NULL}", tx.apps[0].cells[1][1].?);
     try std.testing.expectEqualStrings("1", tx.apps[0].cells[0][0].?);
 }
 
@@ -478,6 +480,6 @@ test "run INSERT giữ giá trị khi buffer thông điệp bị ghi đè trư�
     const commit = try tu.commit(a, 120);
     defer a.free(commit);
     const tx = (try asm_.feed(commit)).?;
-    try std.testing.expectEqualStrings("['p', 'q']", tx.apps[0].cells[0][1].?);
+    try std.testing.expectEqualStrings("{p,q}", tx.apps[0].cells[0][1].?);
     try std.testing.expectEqualStrings("1", tx.apps[0].cells[0][0].?);
 }

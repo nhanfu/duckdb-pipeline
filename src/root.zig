@@ -2,6 +2,7 @@ pub const lsn = @import("lsn.zig");
 pub const pgoutput = @import("pgoutput.zig");
 pub const sqlgen = @import("sqlgen.zig");
 pub const typemap = @import("typemap.zig");
+pub const pgarray = @import("pgarray.zig");
 pub const ddl = @import("ddl.zig");
 pub const txbatch = @import("txbatch.zig");
 pub const node = @import("client/node.zig");

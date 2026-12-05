@@ -1,6 +1,8 @@
 const std = @import("std");
 const c = @import("c");
 const wire = @import("client/wire.zig");
+const append_mod = @import("append.zig");
+const pgarray = @import("pgarray.zig");
 const Allocator = std.mem.Allocator;
 
 pub const queue_cap: usize = 256;
@@ -238,14 +240,38 @@ pub const Server = struct {
         if (rows.ncols != @as(usize, @intCast(c.duckdb_appender_column_count(app)))) {
             return appendFail(fd, &app, "số cột không khớp với bảng");
         }
+        var list_type: c.duckdb_logical_type = c.duckdb_create_logical_type(c.DUCKDB_TYPE_VARCHAR);
+        defer c.duckdb_destroy_logical_type(&list_type);
+        var dvals: std.ArrayList(c.duckdb_value) = .empty;
+        defer dvals.deinit(self.gpa);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
         for (0..rows.nrows) |r| {
             if (c.duckdb_appender_begin_row(app) != c.DuckDBSuccess) return appendFail(fd, &app, "append");
             for (0..rows.ncols) |col| {
-                const ok = if (rows.at(col, r)) |text|
-                    c.duckdb_append_varchar_length(app, text.ptr, text.len) == c.DuckDBSuccess
-                else
-                    c.duckdb_append_null(app) == c.DuckDBSuccess;
-                if (!ok) return appendFail(fd, &app, "append");
+                const cell = rows.at(col, r);
+                if (cell == null) {
+                    if (c.duckdb_append_null(app) != c.DuckDBSuccess) return appendFail(fd, &app, "append");
+                    continue;
+                }
+                if (rows.kinds[col] == append_mod.kind_text_array) {
+                    _ = arena.reset(.retain_capacity);
+                    var elems: std.ArrayList(?[]const u8) = .empty;
+                    pgarray.parseText(arena.allocator(), cell.?, &elems) catch return sendStreamErr(fd, "mảng không hợp lệ");
+                    dvals.clearRetainingCapacity();
+                    for (elems.items) |e| {
+                        const v: c.duckdb_value = if (e) |t| c.duckdb_create_varchar_length(t.ptr, t.len) else c.duckdb_create_null_value();
+                        dvals.append(self.gpa, v) catch return;
+                    }
+                    const lv = c.duckdb_create_list_value(list_type, dvals.items.ptr, @intCast(dvals.items.len));
+                    for (dvals.items) |*v| c.duckdb_destroy_value(v);
+                    var lv_mut = lv;
+                    const ok = c.duckdb_append_value(app, lv) == c.DuckDBSuccess;
+                    c.duckdb_destroy_value(&lv_mut);
+                    if (!ok) return appendFail(fd, &app, "append");
+                } else {
+                    if (c.duckdb_append_varchar_length(app, cell.?.ptr, cell.?.len) != c.DuckDBSuccess) return appendFail(fd, &app, "append");
+                }
             }
             if (c.duckdb_appender_end_row(app) != c.DuckDBSuccess) return appendFail(fd, &app, "append");
         }
@@ -515,7 +541,7 @@ test "append: trong transaction, ép kiểu từ text, rollback xóa sạch" {
 
     var app: std.ArrayList(u8) = .empty;
     defer app.deinit(gpa);
-    try wire.encodeAppendRequest(gpa, &app, "tok", "s", "t", 5, &rows, false);
+    try wire.encodeAppendRequest(gpa, &app, "tok", "s", "t", 5, &rows, false, &.{ 0, 0, 0, 0, 0 });
     const a_fds = try oneRequest(&srv, app.items);
     var f = try wire.readFrame(gpa, a_fds[0]);
     defer f.deinit();
@@ -554,7 +580,7 @@ test "append upsert: khóa trùng được thay bằng staging, bảng tạm b�
     try execSql(&srv, gpa, "BEGIN");
     var app: std.ArrayList(u8) = .empty;
     defer app.deinit(gpa);
-    try wire.encodeAppendRequest(gpa, &app, "tok", "s", "t", 2, &rows, true);
+    try wire.encodeAppendRequest(gpa, &app, "tok", "s", "t", 2, &rows, true, &.{ 0, 0 });
     const fds = try oneRequest(&srv, app.items);
     var f = try wire.readFrame(gpa, fds[0]);
     defer f.deinit();

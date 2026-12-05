@@ -10,6 +10,7 @@ const ddl = @import("ddl.zig");
 const sqlgen = @import("sqlgen.zig");
 const typemap = @import("typemap.zig");
 const copy_text = @import("copy_text.zig");
+const append_mod = @import("append.zig");
 const node_mod = @import("client/node.zig");
 const Allocator = std.mem.Allocator;
 
@@ -152,11 +153,15 @@ const AppendBatch = struct {
     spans: std.ArrayList(Span) = .empty,
     flat: []?[]const u8,
     views: [][]const ?[]const u8,
+    kinds: []u8,
 
-    fn init(a: Allocator, ncols: usize, max_rows: usize) Allocator.Error!AppendBatch {
+    fn init(a: Allocator, oids: []const u32, max_rows: usize) Allocator.Error!AppendBatch {
+        const ncols = oids.len;
         const flat = try a.alloc(?[]const u8, ncols * max_rows);
         const views = try a.alloc([]const ?[]const u8, max_rows);
-        return .{ .a = a, .ncols = ncols, .max_rows = max_rows, .bytes = std.Io.Writer.Allocating.init(a), .flat = flat, .views = views };
+        const kinds = try a.alloc(u8, ncols);
+        for (oids, kinds) |oid, *k| k.* = if (isTextArray(oid)) append_mod.kind_text_array else append_mod.kind_scalar;
+        return .{ .a = a, .ncols = ncols, .max_rows = max_rows, .bytes = std.Io.Writer.Allocating.init(a), .flat = flat, .views = views, .kinds = kinds };
     }
 
     fn deinit(self: *AppendBatch) void {
@@ -164,6 +169,7 @@ const AppendBatch = struct {
         self.spans.deinit(self.a);
         self.a.free(self.flat);
         self.a.free(self.views);
+        self.a.free(self.kinds);
     }
 
     fn flush(self: *AppendBatch, nd: *node_mod.Node, spec: ddl.Spec, hb: Heartbeat) Error!void {
@@ -171,13 +177,17 @@ const AppendBatch = struct {
         const bytes = self.bytes.written();
         for (self.spans.items, 0..) |sp, i| self.flat[i] = if (sp.is_null) null else bytes[sp.start..sp.end];
         for (0..self.rows) |r| self.views[r] = self.flat[r * self.ncols .. (r + 1) * self.ncols];
-        _ = try nd.appendRows(spec.schema, spec.name, self.ncols, self.views[0..self.rows], false);
+        _ = try nd.appendRows(spec.schema, spec.name, self.ncols, self.views[0..self.rows], false, self.kinds);
         hb.call();
         self.bytes.clearRetainingCapacity();
         self.spans.clearRetainingCapacity();
         self.rows = 0;
     }
 };
+
+fn isTextArray(oid: u32) bool {
+    return oid == 1009 or oid == 1015;
+}
 
 /// Đọc từng dòng COPY text (đã bỏ `\n`), giải mã và đưa vào lô appender hoặc câu INSERT.
 const CopySink = struct {
@@ -208,7 +218,7 @@ const CopySink = struct {
             .head = std.Io.Writer.Allocating.init(a),
             .sql = std.Io.Writer.Allocating.init(a),
         };
-        if (mode == .copy_append) s.batch = try AppendBatch.init(a, spec.columns.len, opts.append_rows);
+        if (mode == .copy_append) s.batch = try AppendBatch.init(a, oids, opts.append_rows);
         if (mode == .copy_sql) try writeInsertHead(&s.head.writer, nd, spec);
         return s;
     }
@@ -261,7 +271,15 @@ const CopySink = struct {
                     const start = self.batch.bytes.written().len;
                     const plain = std.mem.indexOfScalar(u8, raw, '\\') == null;
                     const kind = typemap.kindOf(oid);
-                    if (plain and (kind == .text or kind == .boolean)) {
+                    if (isTextArray(oid)) {
+                        if (plain) {
+                            try self.batch.bytes.writer.writeAll(raw);
+                        } else {
+                            self.scratch.clearRetainingCapacity();
+                            try copy_text.unescapeTo(&self.scratch.writer, raw);
+                            try self.batch.bytes.writer.writeAll(self.scratch.written());
+                        }
+                    } else if (plain and (kind == .text or kind == .boolean)) {
                         try self.batch.bytes.writer.writeAll(raw);
                     } else {
                         self.scratch.clearRetainingCapacity();

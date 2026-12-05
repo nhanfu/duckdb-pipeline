@@ -226,7 +226,7 @@ pub const Node = struct {
     }
 
     /// Gửi một khối dòng qua appender của node từ xa. Trả số dòng đã ghi.
-    pub fn appendRows(self: *Node, schema: []const u8, table: []const u8, ncols: usize, cells: []const []const ?[]const u8, upsert: bool) Error!u64 {
+    pub fn appendRows(self: *Node, schema: []const u8, table: []const u8, ncols: usize, cells: []const []const ?[]const u8, upsert: bool, kinds: []const u8) Error!u64 {
         if (!self.remote) return error.QueryFailed;
         const fd = wire.connectTcp(self.host, self.port) catch {
             self.setErr("không kết nối được node");
@@ -235,7 +235,7 @@ pub const Node = struct {
         defer _ = c.close(fd);
         var req: std.ArrayList(u8) = .empty;
         defer req.deinit(heap);
-        wire.encodeAppendRequest(heap, &req, self.token orelse "", schema, table, ncols, cells, upsert) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.QueryFailed;
+        wire.encodeAppendRequest(heap, &req, self.token orelse "", schema, table, ncols, cells, upsert, kinds) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.QueryFailed;
         wire.writeAll(fd, req.items) catch {
             self.setErr("không gửi được dòng tới node");
             return error.QueryFailed;
@@ -271,7 +271,7 @@ pub const Node = struct {
         for (apps) |ap| {
             if (ap.at > i) try self.execSegment(stmts[i..ap.at], null);
             i = ap.at + 1;
-            _ = self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells, ap.upsert) catch |e| {
+            _ = self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells, ap.upsert, ap.kinds) catch |e| {
                 if (e == error.OutOfMemory) return e;
                 try self.execNode(stmts[ap.at]);
             };
@@ -655,7 +655,7 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
 
     const cells = [_][]const ?[]const u8{ &.{ "1", "x" }, &.{ "2", null } };
     const stmts = [_][]const u8{"INSERT OR REPLACE INTO main.t VALUES (1, 'x')"};
-    const apps = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 2, .cells = &cells, .upsert = true }};
+    const apps = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 2, .cells = &cells, .kinds = &.{ 0, 0 }, .upsert = true }};
     try n.applyBatch(&stmts, &apps, 50, "7-1");
     const off = try n.readOffset();
     try std.testing.expectEqual(@as(u64, 50), off.lsn);
@@ -667,7 +667,7 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
     r.deinit();
 
     const bad_cells = [_][]const ?[]const u8{&.{ "3", "z", "thua" }};
-    const bad = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 3, .cells = &bad_cells, .upsert = false }};
+    const bad = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 3, .cells = &bad_cells, .kinds = &.{ 0, 0, 0 }, .upsert = false }};
     const bad_stmts = [_][]const u8{"INSERT INTO main.khong_co VALUES (3, 'z', 'thua')"};
     try std.testing.expectError(error.QueryFailed, n.applyBatch(&bad_stmts, &bad, 60, "7-2"));
     const off2 = try n.readOffset();

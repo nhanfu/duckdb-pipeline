@@ -90,8 +90,9 @@ pub fn encodeStreamRequest(gpa: Allocator, list: *std.ArrayList(u8), token: []co
     }
 }
 
-pub fn encodeAppendRequest(gpa: Allocator, list: *std.ArrayList(u8), token: []const u8, schema: []const u8, table: []const u8, ncols: usize, rows: []const []const ?[]const u8, upsert: bool) Error!void {
+pub fn encodeAppendRequest(gpa: Allocator, list: *std.ArrayList(u8), token: []const u8, schema: []const u8, table: []const u8, ncols: usize, rows: []const []const ?[]const u8, upsert: bool, kinds: []const u8) Error!void {
     if (token.len > std.math.maxInt(u16) or ncols > std.math.maxInt(u16) or rows.len > std.math.maxInt(u32)) return error.Protocol;
+    if (kinds.len != ncols) return error.Protocol;
     const target_len = schema.len + 1 + table.len;
     if (target_len > max_frame) return error.Protocol;
     try list.append(gpa, version);
@@ -103,6 +104,7 @@ pub fn encodeAppendRequest(gpa: Allocator, list: *std.ArrayList(u8), token: []co
     try list.append(gpa, 0);
     try list.appendSlice(gpa, table);
     try putU16(list, gpa, @intCast(ncols));
+    try list.appendSlice(gpa, kinds);
     try putU32(list, gpa, @intCast(rows.len));
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
@@ -127,12 +129,14 @@ pub const Block = struct {
     gpa: Allocator,
     ncols: usize,
     nrows: usize,
+    kinds: []u8,
     data: []u8,
     cells: []?[]const u8,
 
     pub fn deinit(self: *Block) void {
         self.gpa.free(self.cells);
         self.gpa.free(self.data);
+        self.gpa.free(self.kinds);
     }
 
     pub fn at(self: *const Block, col: usize, row: usize) ?[]const u8 {
@@ -179,6 +183,9 @@ pub fn readRequest(gpa: Allocator, fd: c_int) Error!Request {
         var nc_buf: [2]u8 = undefined;
         try readAll(fd, &nc_buf);
         const ncols: usize = std.mem.readInt(u16, &nc_buf, .big);
+        const kinds = try gpa.alloc(u8, ncols);
+        errdefer gpa.free(kinds);
+        try readAll(fd, kinds);
         try readAll(fd, &sl_buf);
         const nrows: usize = std.mem.readInt(u32, &sl_buf, .big);
         const total = ncols * nrows;
@@ -205,7 +212,7 @@ pub fn readRequest(gpa: Allocator, fd: c_int) Error!Request {
             pos += n;
         }
         if (pos != data.len) return error.Protocol;
-        req.block = .{ .gpa = gpa, .ncols = ncols, .nrows = nrows, .data = data, .cells = cells };
+        req.block = .{ .gpa = gpa, .ncols = ncols, .nrows = nrows, .kinds = kinds, .data = data, .cells = cells };
     }
     if (head[1] == op_stream) {
         var n_buf: [2]u8 = undefined;
