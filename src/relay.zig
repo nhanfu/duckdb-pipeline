@@ -56,6 +56,13 @@ pub fn nowMs() i64 {
     return @as(i64, ts.tv_sec) * 1000 + @divTrunc(@as(i64, ts.tv_nsec), 1_000_000);
 }
 
+fn isCtlRelation(payload: []const u8) bool {
+    if (payload.len < 6) return false;
+    const rest = payload[5..];
+    const end = std.mem.indexOfScalar(u8, rest, 0) orelse return false;
+    return std.mem.eql(u8, rest[0..end], "duck_ctl");
+}
+
 pub fn Relay(comptime Bus: type) type {
     return struct {
         const Self = @This();
@@ -66,9 +73,25 @@ pub fn Relay(comptime Bus: type) type {
         confirmed: u64 = 0,
         pending: usize = 0,
         flush_every: usize = 256,
+        ctl_oids: [max_ctl_oids]u32 = undefined,
+        ctl_len: usize = 0,
+
+        const max_ctl_oids = 16;
+        const ctl_schema = "duck_ctl";
 
         pub fn init(bus: *Bus) Self {
             return .{ .bus = bus };
+        }
+
+        fn isCtl(self: *const Self, oid: u32) bool {
+            for (self.ctl_oids[0..self.ctl_len]) |o| if (o == oid) return true;
+            return false;
+        }
+
+        fn addCtl(self: *Self, oid: u32) void {
+            if (self.isCtl(oid) or self.ctl_len == max_ctl_oids) return;
+            self.ctl_oids[self.ctl_len] = oid;
+            self.ctl_len += 1;
         }
 
         pub fn handle(self: *Self, buf: []const u8) !bool {
@@ -82,6 +105,17 @@ pub fn Relay(comptime Bus: type) type {
                     self.wal_end = @max(self.wal_end, x.wal_end);
                     if (x.payload.len == 0) return false;
                     const tag = x.payload[0];
+                    if (x.payload.len >= 5) {
+                        const oid = std.mem.readInt(u32, x.payload[1..5], .big);
+                        if (tag == 'R') {
+                            if (isCtlRelation(x.payload)) {
+                                self.addCtl(oid);
+                                return false;
+                            }
+                        } else if ((tag == 'I' or tag == 'U' or tag == 'D') and self.isCtl(oid)) {
+                            return false;
+                        }
+                    }
                     switch (tag) {
                         'B' => self.in_tx = true,
                         'C' => {
@@ -490,4 +524,12 @@ test "Session: tạo slot, đọc thay đổi thật bằng Relay, xác nhận" 
     var s2 = Session.connect(pg_conninfo) catch return;
     defer s2.close();
     try s2.dropSlot(slot);
+}
+
+test "isCtlRelation nhận diện quan hệ thuộc duck_ctl" {
+    const ctl = "R\x00\x00\x00\x07duck_ctl\x00node_flag\x00";
+    const usr = "R\x00\x00\x00\x08rw\x00big1\x00";
+    try std.testing.expect(isCtlRelation(ctl));
+    try std.testing.expect(!isCtlRelation(usr));
+    try std.testing.expect(!isCtlRelation("R\x00\x00\x00\x07duck_ctl"));
 }
