@@ -120,6 +120,7 @@ pub const Report = struct { bus: *bus_mod.Bus, name: []const u8, now: *const fn 
 fn beat(ctx: ?*anyopaque) void {
     const rp: *Report = @ptrCast(@alignCast(ctx.?));
     rp.bus.report(rp.name, 0, "0-0", rp.now()) catch {};
+    rp.bus.touchAll(rp.now());
 }
 
 pub const NodeRunner = struct {

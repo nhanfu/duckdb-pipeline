@@ -158,6 +158,12 @@ pub const Bus = struct {
         return list.toOwnedSlice(a);
     }
 
+    pub fn touchAll(self: *Bus, now_ms: i64) void {
+        for (self.nodes.items) |*n| {
+            if (!n.removed) n.seen_ms = now_ms;
+        }
+    }
+
     pub fn freeNodes(a: Allocator, nodes: []ack.NodeState) void {
         for (nodes) |n| a.free(n.name);
     }
