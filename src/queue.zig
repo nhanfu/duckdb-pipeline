@@ -326,13 +326,29 @@ pub const Queue = struct {
         try self.compact();
     }
 
+    fn mergeWindow(self: *Queue) usize {
+        var best: usize = 0;
+        var best_rows: u64 = std.math.maxInt(u64);
+        var start: usize = 0;
+        while (start + merge_count <= self.segs.items.len) : (start += 1) {
+            var rows: u64 = 0;
+            for (self.segs.items[start .. start + merge_count]) |sg| rows += sg.last - sg.first + 1;
+            if (rows < best_rows) {
+                best_rows = rows;
+                best = start;
+            }
+        }
+        return best;
+    }
+
     fn compact(self: *Queue) Error!void {
         if (self.segs.items.len <= max_segments) return;
+        const start = self.mergeWindow();
         const n = merge_count;
         var list: std.ArrayList(u8) = .empty;
         defer list.deinit(self.gpa);
         list.append(self.gpa, '[') catch return error.OutOfMemory;
-        for (self.segs.items[0..n], 0..) |sg, i| {
+        for (self.segs.items[start .. start + n], 0..) |sg, i| {
             const p = try self.join(sg.name);
             defer self.gpa.free(p);
             const q = sqlQuote(self.gpa, p) catch return error.OutOfMemory;
@@ -341,14 +357,14 @@ pub const Queue = struct {
             list.appendSlice(self.gpa, q) catch return error.OutOfMemory;
         }
         list.append(self.gpa, ']') catch return error.OutOfMemory;
-        const first = self.segs.items[0].first;
-        const last = self.segs.items[n - 1].last;
+        const first = self.segs.items[start].first;
+        const last = self.segs.items[start + n - 1].last;
         const name = std.fmt.allocPrint(self.gpa, "seg-{d:0>20}-{d:0>20}.parquet", .{ first, last }) catch return error.OutOfMemory;
         defer self.gpa.free(name);
         const sel = std.fmt.allocPrint(self.gpa, "SELECT seq, lsn, msg FROM read_parquet({s}) ORDER BY seq", .{list.items}) catch return error.OutOfMemory;
         defer self.gpa.free(sel);
         try self.writeParquet(sel, name);
-        for (self.segs.items[0..n]) |sg| {
+        for (self.segs.items[start .. start + n]) |sg| {
             if (std.mem.eql(u8, sg.name, name)) continue;
             const p = try self.join(sg.name);
             defer self.gpa.free(p);
@@ -356,7 +372,7 @@ pub const Queue = struct {
             self.gpa.free(sg.name);
         }
         const merged = Seg{ .first = first, .last = last, .name = self.gpa.dupeSentinel(u8, name, 0) catch return error.OutOfMemory };
-        self.segs.replaceRange(self.gpa, 0, n, &.{merged}) catch return error.OutOfMemory;
+        self.segs.replaceRange(self.gpa, start, n, &.{merged}) catch return error.OutOfMemory;
     }
 
     pub fn backlog(self: *const Queue) usize {
