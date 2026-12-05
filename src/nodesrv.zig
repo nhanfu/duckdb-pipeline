@@ -209,7 +209,7 @@ pub const Server = struct {
     }
 
     fn append(self: *Server, fd: c_int, req: *wire.Request) void {
-        const rows = req.rows orelse return sendStreamErr(fd, "thiếu dòng để append");
+        const rows = &(req.block orelse return sendStreamErr(fd, "thiếu dòng để append"));
         const sep = std.mem.indexOfScalar(u8, req.sql, 0) orelse return sendStreamErr(fd, "tên bảng không hợp lệ");
         const schema = self.gpa.dupeSentinel(u8, req.sql[0..sep], 0) catch return;
         defer self.gpa.free(schema);
