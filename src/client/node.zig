@@ -146,6 +146,10 @@ pub const Node = struct {
         res.deinit();
     }
 
+    pub fn canSpanTxn(self: *const Node) bool {
+        return !self.remote;
+    }
+
     pub fn execNode(self: *Node, sql: []const u8) Error!void {
         try self.exec(sql);
     }
@@ -250,7 +254,7 @@ pub const Node = struct {
         return std.mem.readInt(u64, f.payload[0..8], .big);
     }
 
-    fn rollbackKeepError(self: *Node) void {
+    pub fn rollbackKeepError(self: *Node) void {
         var saved: [512]u8 = undefined;
         const msg = self.lastError();
         const n = msg.len;
