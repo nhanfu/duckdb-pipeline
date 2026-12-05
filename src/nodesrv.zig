@@ -242,8 +242,6 @@ pub const Server = struct {
         }
         var list_type: c.duckdb_logical_type = c.duckdb_create_logical_type(c.DUCKDB_TYPE_VARCHAR);
         defer c.duckdb_destroy_logical_type(&list_type);
-        var dvals: std.ArrayList(c.duckdb_value) = .empty;
-        defer dvals.deinit(self.gpa);
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         for (0..rows.nrows) |r| {
@@ -256,15 +254,15 @@ pub const Server = struct {
                 }
                 if (rows.kinds[col] == append_mod.kind_text_array) {
                     _ = arena.reset(.retain_capacity);
+                    const aa = arena.allocator();
                     var elems: std.ArrayList(?[]const u8) = .empty;
-                    pgarray.parseText(arena.allocator(), cell.?, &elems) catch return sendStreamErr(fd, "mảng không hợp lệ");
-                    dvals.clearRetainingCapacity();
-                    for (elems.items) |e| {
-                        const v: c.duckdb_value = if (e) |t| c.duckdb_create_varchar_length(t.ptr, t.len) else c.duckdb_create_null_value();
-                        dvals.append(self.gpa, v) catch return;
+                    pgarray.parseText(aa, cell.?, &elems) catch return sendStreamErr(fd, "mảng không hợp lệ");
+                    const dvals = aa.alloc(c.duckdb_value, elems.items.len) catch return;
+                    for (elems.items, dvals) |e, *d| {
+                        d.* = if (e) |t| c.duckdb_create_varchar_length(t.ptr, t.len) else c.duckdb_create_null_value();
                     }
-                    const lv = c.duckdb_create_list_value(list_type, dvals.items.ptr, @intCast(dvals.items.len));
-                    for (dvals.items) |*v| c.duckdb_destroy_value(v);
+                    const lv = c.duckdb_create_list_value(list_type, dvals.ptr, @intCast(dvals.len));
+                    for (dvals) |*v| c.duckdb_destroy_value(v);
                     var lv_mut = lv;
                     const ok = c.duckdb_append_value(app, lv) == c.DuckDBSuccess;
                     c.duckdb_destroy_value(&lv_mut);

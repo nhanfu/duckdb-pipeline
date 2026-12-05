@@ -46,7 +46,7 @@ write_cfg() {
     printf '%b\n' "$1"
   } > $CFG
 }
-start_node() { nohup "$DNODE" serve /tmp/duck_node$1.duckdb "$(port $1)" "tok$1" >/dev/null 2>&1 & }
+start_node() { nohup "$DNODE" serve /tmp/duck_node$1.duckdb "$(port $1)" "tok$1" >$DIR/node_$1.log 2>&1 & }
 fail=0
 want() { [ -z "$ONLY" ] || [[ " $ONLY " == *" $1 "* ]]; }
 ok()   { echo "  ok   $1"; }
