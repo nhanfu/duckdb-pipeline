@@ -48,7 +48,7 @@ pub fn main(init: std.process.Init) !u8 {
             try err.flush();
             return 1;
         };
-        srv.serve(lfd, null);
+        try srv.serve(lfd, null);
         return 0;
     }
     if (std.mem.eql(u8, cmd, "query") and list.items.len == 4) {

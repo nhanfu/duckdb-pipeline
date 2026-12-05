@@ -249,6 +249,82 @@ pub const Node = struct {
     }
 };
 
+pub const Stream = struct {
+    gpa: Allocator,
+    fd: c_int,
+    batch: ?wire.Frame = null,
+    rows: u64 = 0,
+    done: bool = false,
+    err: []u8 = &.{},
+
+    pub fn next(self: *Stream) Error!?[]const u8 {
+        if (self.batch) |*b| {
+            b.deinit();
+            self.batch = null;
+        }
+        if (self.done) return null;
+        var f = wire.readFrame(self.gpa, self.fd) catch {
+            self.done = true;
+            return error.QueryFailed;
+        };
+        switch (f.kind) {
+            wire.frame_batch => {
+                self.batch = f;
+                return f.payload;
+            },
+            wire.frame_end => {
+                defer f.deinit();
+                self.done = true;
+                if (f.payload.len != 8) return error.QueryFailed;
+                self.rows = std.mem.readInt(u64, f.payload[0..8], .big);
+                return null;
+            },
+            wire.frame_err => {
+                self.done = true;
+                self.err = f.payload;
+                return error.QueryFailed;
+            },
+            else => {
+                f.deinit();
+                self.done = true;
+                return error.QueryFailed;
+            },
+        }
+    }
+
+    pub fn errorText(self: *const Stream) []const u8 {
+        return self.err;
+    }
+
+    pub fn deinit(self: *Stream) void {
+        if (self.batch) |*b| b.deinit();
+        if (self.err.len > 0) self.gpa.free(self.err);
+        _ = c.close(self.fd);
+    }
+};
+
+pub fn openStream(self: *Node, sql: []const u8, oids: []const u32, typmods: []const i32) Error!Stream {
+    if (!self.remote) return error.QueryFailed;
+    const full = std.fmt.allocPrint(heap, "SET search_path = 'public,main'; {s}", .{sql}) catch return error.OutOfMemory;
+    defer heap.free(full);
+    const fd = wire.connectTcp(self.host, self.port) catch {
+        self.setErr("không kết nối được node");
+        return error.QueryFailed;
+    };
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(heap);
+    wire.encodeStreamRequest(heap, &req, self.token orelse "", full, oids, typmods) catch {
+        _ = c.close(fd);
+        return error.OutOfMemory;
+    };
+    wire.writeAll(fd, req.items) catch {
+        _ = c.close(fd);
+        self.setErr("không gửi được truy vấn tới node");
+        return error.QueryFailed;
+    };
+    return .{ .gpa = heap, .fd = fd };
+}
+
 const HostPort = struct { host: [4]u8, port: u16 };
 
 fn parseHostPort(uri: []const u8) ?HostPort {
@@ -350,6 +426,78 @@ test "setOffset và sqlCatalog" {
     try std.testing.expectEqualStrings("node", n.sqlCatalog());
 }
 
+test "stream từ node: batch DataRow đúng, bool thành t/f, NULL là -1" {
+    const nodesrv = @import("../nodesrv.zig");
+    const gpa = std.testing.allocator;
+    var srv = try nodesrv.Server.open(gpa, ":memory:", "tokn");
+    defer srv.close();
+    _ = c.duckdb_query(srv.conn, "CREATE SCHEMA public", null);
+    const lfd = try nodesrv.listen(19504);
+    defer _ = c.close(lfd);
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 2) });
+    defer th.join();
+
+    var n = try Node.open(.{ .name = "s", .uri = "node:127.0.0.1:19504", .token = "tokn" });
+    defer n.close();
+    var st = try openStream(&n, "SELECT 7::INTEGER AS a, true AS b, NULL::VARCHAR AS c UNION ALL SELECT 8, false, 'xin'", &.{ 23, wire.oid_bool, 25 }, &.{ -1, -1, -1 });
+    defer st.deinit();
+    const batch = (try st.next()).?;
+    var off: usize = 0;
+    var rows: usize = 0;
+    while (off < batch.len) : (rows += 1) {
+        const n_body = std.mem.readInt(u32, batch[off..][0..4], .big);
+        const body = batch[off + 4 ..][0..n_body];
+        off += 4 + n_body;
+        try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, body[0..2], .big));
+        var p: usize = 2;
+        var cells: [3]?[]const u8 = undefined;
+        for (&cells) |*cell| {
+            const l = std.mem.readInt(u32, body[p..][0..4], .big);
+            p += 4;
+            if (l == std.math.maxInt(u32)) {
+                cell.* = null;
+            } else {
+                cell.* = body[p .. p + l];
+                p += l;
+            }
+        }
+        if (rows == 0) {
+            try std.testing.expectEqualStrings("7", cells[0].?);
+            try std.testing.expectEqualStrings("t", cells[1].?);
+            try std.testing.expect(cells[2] == null);
+        } else {
+            try std.testing.expectEqualStrings("8", cells[0].?);
+            try std.testing.expectEqualStrings("f", cells[1].?);
+            try std.testing.expectEqualStrings("xin", cells[2].?);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), rows);
+    try std.testing.expect((try st.next()) == null);
+    try std.testing.expectEqual(@as(u64, 2), st.rows);
+}
+
+test "stream từ node: lỗi SQL và lệch số cột đều báo lỗi" {
+    const nodesrv = @import("../nodesrv.zig");
+    const gpa = std.testing.allocator;
+    var srv = try nodesrv.Server.open(gpa, ":memory:", "tokn");
+    defer srv.close();
+    _ = c.duckdb_query(srv.conn, "CREATE SCHEMA public", null);
+    const lfd = try nodesrv.listen(19505);
+    defer _ = c.close(lfd);
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 3) });
+    defer th.join();
+    var n = try Node.open(.{ .name = "s", .uri = "node:127.0.0.1:19505", .token = "tokn" });
+    defer n.close();
+    var bad = try openStream(&n, "SELEKT 1", &.{23}, &.{-1});
+    defer bad.deinit();
+    try std.testing.expectError(error.QueryFailed, bad.next());
+    try std.testing.expect(std.mem.indexOf(u8, bad.errorText(), "syntax") != null);
+    var mism = try openStream(&n, "SELECT 1, 2", &.{23}, &.{-1});
+    defer mism.deinit();
+    try std.testing.expectError(error.QueryFailed, mism.next());
+    try std.testing.expect(std.mem.indexOf(u8, mism.errorText(), "số cột") != null);
+}
+
 test "phân tích địa chỉ node từ xa" {
     const hp = parseHostPort("node:127.0.0.1:9494").?;
     try std.testing.expectEqual(@as(u16, 9494), hp.port);
@@ -361,7 +509,7 @@ test "phân tích địa chỉ node từ xa" {
 
 const Served = struct {
     fn run(srv: *@import("../nodesrv.zig").Server, lfd: c_int, n: usize) void {
-        srv.serve(lfd, n);
+        srv.serve(lfd, n) catch {};
     }
 };
 

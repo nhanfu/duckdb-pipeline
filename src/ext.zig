@@ -4,6 +4,7 @@ const config = core.config;
 const pipeline = core.pipeline;
 const relay = core.relay;
 const route = core.route;
+const node_mod = core.node;
 const appconfig = core.appconfig;
 const scope = core.scope;
 
@@ -27,6 +28,7 @@ const Guc = struct {
     const wait_ms = 1;
     const config_gen = 2;
     const enabled = 3;
+    const tunnel = 4;
 };
 
 const LOG = 0;
@@ -407,3 +409,75 @@ export fn duck_zig_route(sql: [*:0]const u8, min_lsn: u64, out: *?*route.Rows, e
     out.* = h;
     return 0;
 }
+
+export fn duck_zig_tunnel_enabled() c_int {
+    refreshSettings();
+    if (configPath().len > 0) return if (cfg_app) |a| (if (a.tunnel) 1 else 0) else 0;
+    return if (duck_c_guc_int(Guc.tunnel) != 0) 1 else 0;
+}
+
+const StreamHandle = struct {
+    st: node_mod.Stream,
+};
+
+export fn duck_zig_stream_open(sql: [*:0]const u8, oids: [*]const u32, typmods: [*]const i32, ncols: usize, min_lsn: u64, out: *?*StreamHandle, err: [*]u8, errlen: usize) c_int {
+    const text = std.mem.span(sql);
+    if (!route.singleStatement(text) or !route.startsWithSelect(text) or route.looksVolatile(text)) return 1;
+    const p = getPool() catch return 1;
+    const pick = p.next() catch return 1;
+    if (!pick.nd.remote) return 1;
+    if (min_lsn > 0) {
+        const r = route.waitLsn(pick.nd, min_lsn, duck_c_guc_int(Guc.wait_ms), null, sleepFn, relay.nowMs) catch {
+            p.invalidate(pick.idx);
+            return 1;
+        };
+        switch (r) {
+            .reached => {},
+            .timeout => {
+                setErr(err, errlen, "node chưa áp tới LSN của giao dịch vừa commit");
+                return 3;
+            },
+            .interrupted => return 4,
+        }
+    }
+    const st = node_mod.openStream(pick.nd, text, oids[0..ncols], typmods[0..ncols]) catch {
+        const msg = pick.nd.lastError();
+        if (route.classify(msg) == .hard_error) {
+            setErr(err, errlen, msg);
+            return 2;
+        }
+        return 1;
+    };
+    const h = gpa.create(StreamHandle) catch {
+        var s = st;
+        s.deinit();
+        return 1;
+    };
+    h.* = .{ .st = st };
+    out.* = h;
+    return 0;
+}
+
+export fn duck_zig_stream_next(h: *StreamHandle, buf: *[*]const u8, len: *usize, err: [*]u8, errlen: usize) c_int {
+    const got = h.st.next() catch {
+        const msg = h.st.errorText();
+        setErr(err, errlen, msg);
+        return if (route.classify(msg) == .hard_error) 2 else 3;
+    };
+    if (got) |b| {
+        buf.* = b.ptr;
+        len.* = b.len;
+        return 1;
+    }
+    return 0;
+}
+
+export fn duck_zig_stream_rows(h: *StreamHandle) u64 {
+    return h.st.rows;
+}
+
+export fn duck_zig_stream_free(h: *StreamHandle) void {
+    h.st.deinit();
+    gpa.destroy(h);
+}
+

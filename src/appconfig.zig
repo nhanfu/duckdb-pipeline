@@ -29,6 +29,7 @@ pub const App = struct {
     queue_path: ?[]const u8 = null,
     nodes: []config.Node = &.{},
     node_timeout_s: u32 = 30,
+    tunnel: bool = false,
     database: []const u8 = "",
     schemas: []Schema = &.{},
 
@@ -282,6 +283,14 @@ fn intOf(comptime T: type, v: yaml.Value, what: []const u8, d: *Diag) Error!T {
     };
 }
 
+fn boolOf(v: yaml.Value, what: []const u8, d: *Diag) Error!bool {
+    const s = try scalarOf(v, what, d);
+    if (std.mem.eql(u8, s, "true")) return true;
+    if (std.mem.eql(u8, s, "false")) return false;
+    d.set("'{s}' phải là true hoặc false, nhận '{s}'", .{ what, s });
+    return error.Invalid;
+}
+
 const Secret = struct { ref: SecretRef, inline_value: ?[]const u8 };
 
 /// Đọc cặp khóa `base` / `base_file` / `base_env` (chỉ được dùng một).
@@ -337,7 +346,7 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
-    try checkKeys(root, &.{ "postgres", "queue", "nodes", "node_timeout_s", "replicate" }, "(gốc)", d);
+    try checkKeys(root, &.{ "postgres", "queue", "nodes", "node_timeout_s", "tunnel", "replicate" }, "(gốc)", d);
 
     if (root.get("postgres")) |pg| {
         try checkKeys(pg, &.{ "host", "port", "user", "password", "password_file", "password_env" }, "postgres", d);
@@ -360,6 +369,8 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
             return error.Invalid;
         }
     }
+
+    if (root.get("tunnel")) |v| app.tunnel = try boolOf(v, "tunnel", d);
 
     if (root.get("nodes")) |nv| {
         const items = switch (nv) {

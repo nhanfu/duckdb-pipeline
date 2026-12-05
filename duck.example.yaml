@@ -25,6 +25,7 @@ nodes:                            # node DuckDB nhận dữ liệu
     # token_env: DUCK_N1_TOKEN      # biến môi trường của tiến trình Postgres
     # token: secret                 # viết thẳng: kém an toàn nhất
 
+tunnel: false                  # true: node stream kết quả SELECT dạng DataRow Postgres thẳng vào phiên (giảm tải extension). Chỉ áp dụng node từ xa, kiểu bool/int/text/date/varchar không typmod.
 node_timeout_s: 30                # node im lặng quá thời gian này bị loại, sau đó dựng lại từ snapshot
 
 replicate:

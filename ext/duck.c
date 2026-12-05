@@ -26,6 +26,8 @@
 #include "utils/pg_lsn.h"
 #include "utils/rel.h"
 #include "utils/tuplestore.h"
+#include "libpq/libpq.h"
+#include "port/pg_bswap.h"
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
 #include "varatt.h"
@@ -42,6 +44,11 @@ extern const char *duck_zig_cell(void *h, size_t row, size_t col);
 extern void duck_zig_free(void *h);
 extern int duck_zig_wait_lsn(const char *node, uint64_t lsn, int timeout_ms, char *err, size_t errlen);
 extern int duck_zig_route(const char *sql, uint64_t min_lsn, void **out, char *err, size_t errlen);
+extern int duck_zig_tunnel_enabled(void);
+extern int duck_zig_stream_open(const char *sql, const uint32_t *oids, const int32_t *typmods, size_t ncols, uint64_t min_lsn, void **out, char *err, size_t errlen);
+extern int duck_zig_stream_next(void *h, const char **buf, size_t *len, char *err, size_t errlen);
+extern uint64_t duck_zig_stream_rows(void *h);
+extern void duck_zig_stream_free(void *h);
 
 extern void duck_zig_shutdown(void);
 extern int duck_zig_routing_ready(void);
@@ -69,6 +76,7 @@ static bool g_autostart = true;
 static int g_node_timeout_s = 30;
 static int g_wait_ms = 5000;
 static bool g_route_reads = true;
+static bool g_tunnel = false;
 
 const char *duck_c_guc_str(int id)
 {
@@ -90,6 +98,7 @@ int duck_c_guc_int(int id)
 	case 1: return g_wait_ms;
 	case 2: return g_config_gen;
 	case 3: return g_enabled ? 1 : 0;
+	case 4: return g_tunnel ? 1 : 0;
 	}
 	return 0;
 }
@@ -271,6 +280,106 @@ static bool route_eligible(QueryDesc *qd)
 	return base > 0;
 }
 
+static bool type_tunnelable(Oid t, int32 typmod)
+{
+	switch (t) {
+	case BOOLOID: case INT2OID: case INT4OID: case INT8OID: case TEXTOID: case DATEOID:
+		return true;
+	case VARCHAROID:
+		return typmod == -1;
+	}
+	return false;
+}
+
+static bool tunnel_eligible(TupleDesc td)
+{
+	int i;
+
+	for (i = 0; i < td->natts; i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(td, i);
+		if (a->attisdropped || !type_tunnelable(a->atttypid, a->atttypmod))
+			return false;
+	}
+	return true;
+}
+
+static void tunnel_put_batch(const char *buf, size_t len)
+{
+	size_t off = 0;
+
+	while (off < len)
+	{
+		uint32 n;
+
+		memcpy(&n, buf + off, sizeof(uint32));
+		n = pg_ntoh32(n);
+		pq_putmessage('D', buf + off + 4, n);
+		off += 4 + n;
+	}
+}
+
+static bool tunnel_send(QueryDesc *qd)
+{
+	TupleDesc td = qd->tupDesc;
+	int natts = td->natts;
+	uint32 *oids = palloc(sizeof(uint32) * (natts ? natts : 1));
+	int32 *typmods = palloc(sizeof(int32) * (natts ? natts : 1));
+	void *h = NULL;
+	char err[512] = "";
+	const char *buf = NULL;
+	size_t len = 0;
+	int rc, nrc;
+	int i;
+
+	for (i = 0; i < natts; i++)
+	{
+		oids[i] = TupleDescAttr(td, i)->atttypid;
+		typmods[i] = TupleDescAttr(td, i)->atttypmod;
+	}
+	ensure_exit_cb();
+	rc = duck_zig_stream_open(qd->sourceText, oids, typmods, natts, (uint64_t) XactLastCommitEnd, &h, err, sizeof err);
+	pfree(oids);
+	pfree(typmods);
+	if (rc != 0)
+	{
+		if (rc == 2 || rc == 3)
+			ereport(ERROR, (errmsg("duck: %s", err)));
+		if (rc == 4)
+			CHECK_FOR_INTERRUPTS();
+		return false;
+	}
+	nrc = duck_zig_stream_next(h, &buf, &len, err, sizeof err);
+	if (nrc != 1 && nrc != 0)
+	{
+		duck_zig_stream_free(h);
+		if (nrc == 2)
+			ereport(ERROR, (errmsg("duck: %s", err)));
+		return false;
+	}
+	PG_TRY();
+	{
+		qd->dest->rStartup(qd->dest, CMD_SELECT, td);
+		while (nrc == 1)
+		{
+			tunnel_put_batch(buf, len);
+			nrc = duck_zig_stream_next(h, &buf, &len, err, sizeof err);
+			if (nrc == 2 || nrc == 3)
+				ereport(ERROR, (errmsg("duck: %s", err)));
+		}
+		qd->dest->rShutdown(qd->dest);
+		qd->estate->es_processed = duck_zig_stream_rows(h);
+	}
+	PG_CATCH();
+	{
+		duck_zig_stream_free(h);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	duck_zig_stream_free(h);
+	return true;
+}
+
 static bool route_send(QueryDesc *qd, void *h)
 {
 	TupleDesc td = qd->tupDesc;
@@ -348,6 +457,11 @@ static bool route_send(QueryDesc *qd, void *h)
 
 static void duck_ExecutorRun(QueryDesc *qd, ScanDirection direction, uint64 count)
 {
+	if (direction == ForwardScanDirection && count == 0 && route_eligible(qd) && duck_zig_tunnel_enabled() && tunnel_eligible(qd->tupDesc))
+	{
+		if (tunnel_send(qd))
+			return;
+	}
 	if (direction == ForwardScanDirection && count == 0 && route_eligible(qd))
 	{
 		char err[512] = "";
@@ -489,6 +603,7 @@ void _PG_init(void)
 	DefineCustomIntVariable("duck.config_generation", "Tăng khi nạp lại cấu hình (duckctl reload)", NULL, &g_config_gen, 0, 0, INT_MAX, PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("duck.enabled", "Bật/tắt relay, dispatcher và định tuyến đọc (duckctl start/stop)", NULL, &g_enabled, true, PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("duck.autostart", "Tự đăng ký worker khi Postgres khởi động", NULL, &g_autostart, true, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("duck.tunnel", "Node stream kết quả SELECT dạng DataRow Postgres thẳng vào phiên (giảm tải extension)", NULL, &g_tunnel, false, PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("duck.route_reads", "Định tuyến SELECT tới node DuckDB", NULL, &g_route_reads, true, PGC_USERSET, 0, NULL, NULL, NULL);
 
 	prev_ExecutorRun = ExecutorRun_hook;

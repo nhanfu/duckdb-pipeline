@@ -352,4 +352,23 @@ waitnode "đồng bộ lại ở chế độ GUC" "SELECT name FROM e_users WHER
 
 fi
 
+if want 13; then
+echo "== 13. Tunnel (duck.tunnel=on): DataRow Postgres thẳng từ node khớp kết quả Postgres"
+$PSQL -c "ALTER SYSTEM SET duck.tunnel = on" -c "SELECT pg_reload_conf()" >/dev/null
+waitfor "tunnel đã bật" "$PSQL -c \"SHOW duck.tunnel\"" "on" 50
+tq() {
+  local pg nd
+  pg=$($PSQL -c "SET duck.route_reads=off" -c "$1" 2>&1)
+  nd=$($PSQL -c "$1" 2>&1)
+  expect "tunnel: $2" "$pg" "$nd"
+}
+tq "SELECT count(*) FROM e_read WHERE status='open'" "đếm"
+tq "SELECT id, flag, qty, name, region FROM e_read WHERE id IN (1,2,11,13,20) ORDER BY id" "bool, NULL, unicode"
+tq "SELECT id, tags, j FROM e_read WHERE id <= 3 ORDER BY id" "cột không đẩy tunnel (fallback)"
+tq "SELECT max(id), min(id) FROM e_read" "tổng hợp"
+tq "SELECT id, ts::date FROM e_read WHERE id IN (5,24) ORDER BY id" "date"
+$PSQL -c "ALTER SYSTEM RESET duck.tunnel" -c "SELECT pg_reload_conf()" >/dev/null
+waitfor "tunnel đã tắt" "$PSQL -c \"SHOW duck.tunnel\"" "off" 50
+fi
+
 echo; [ $fail = 0 ] && echo "TẤT CẢ ĐẠT ($N node)" || echo "CÓ LỖI ($N node)"; exit $fail

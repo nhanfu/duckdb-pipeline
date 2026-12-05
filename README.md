@@ -47,7 +47,7 @@ Không đặt `duck.config_file` thì extension dùng các GUC `duck.*` như tr�
 ## Cấu hình
 `shared_preload_libraries='duck'`, `wal_level=logical`, rồi `CREATE EXTENSION duck`. GUC:
 `config_file`, `config_generation`, `enabled`, `autostart` (do `duckctl` quản lý), `slot`, `publication`, `wait_timeout_ms`, `route_reads`;
-khi không dùng YAML: `queue_path` (bắt buộc khi có nhiều node), `conninfo`, `nodes` (`name=uri#token,...`), `node_timeout_s`.
+khi không dùng YAML: `queue_path` (bắt buộc khi có nhiều node), `conninfo`, `nodes` (`name=uri#token,...`), `node_timeout_s`, `tunnel` (GUC `duck.tunnel`, mặc định false).
 YAML: `queue: { path: ... }`, bắt buộc khi có nhiều node; một node thì hàng đợi nằm trong RAM.
 
 Môi trường: Zig 0.17.1 (`/opt/zig`), Postgres 18, libduckdb v2.0.1 (`/opt/duckdb`).

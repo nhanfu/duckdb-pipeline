@@ -4,6 +4,12 @@ const Allocator = std.mem.Allocator;
 
 pub const version: u8 = 1;
 pub const op_query: u8 = 1;
+pub const op_stream: u8 = 2;
+pub const frame_batch: u8 = 'B';
+pub const frame_end: u8 = 'C';
+pub const frame_err: u8 = 'E';
+pub const oid_bool: u32 = 16;
+pub const stream_batch_bytes: usize = 64 << 10;
 pub const status_ok: u8 = 0;
 pub const status_err: u8 = 1;
 pub const max_frame: usize = 512 << 20;
@@ -67,21 +73,41 @@ pub fn encodeRequest(gpa: Allocator, list: *std.ArrayList(u8), token: []const u8
     try list.appendSlice(gpa, sql);
 }
 
+pub fn encodeStreamRequest(gpa: Allocator, list: *std.ArrayList(u8), token: []const u8, sql: []const u8, oids: []const u32, typmods: []const i32) Error!void {
+    if (token.len > std.math.maxInt(u16) or sql.len > max_frame or oids.len != typmods.len or oids.len > std.math.maxInt(u16)) return error.Protocol;
+    try list.append(gpa, version);
+    try list.append(gpa, op_stream);
+    try putU16(list, gpa, @intCast(token.len));
+    try list.appendSlice(gpa, token);
+    try putU32(list, gpa, @intCast(sql.len));
+    try list.appendSlice(gpa, sql);
+    try putU16(list, gpa, @intCast(oids.len));
+    for (oids, typmods) |o, t| {
+        try putU32(list, gpa, o);
+        try putU32(list, gpa, @bitCast(t));
+    }
+}
+
 pub const Request = struct {
     gpa: Allocator,
+    op: u8,
     token: []u8,
     sql: []u8,
+    oids: []u32,
+    typmods: []i32,
 
     pub fn deinit(self: *Request) void {
         self.gpa.free(self.token);
         self.gpa.free(self.sql);
+        self.gpa.free(self.oids);
+        self.gpa.free(self.typmods);
     }
 };
 
 pub fn readRequest(gpa: Allocator, fd: c_int) Error!Request {
     var head: [4]u8 = undefined;
     try readAll(fd, &head);
-    if (head[0] != version or head[1] != op_query) return error.Protocol;
+    if (head[0] != version or (head[1] != op_query and head[1] != op_stream)) return error.Protocol;
     const tl = std.mem.readInt(u16, head[2..4], .big);
     const token = try gpa.alloc(u8, tl);
     errdefer gpa.free(token);
@@ -93,7 +119,59 @@ pub fn readRequest(gpa: Allocator, fd: c_int) Error!Request {
     const sql = try gpa.alloc(u8, sl);
     errdefer gpa.free(sql);
     try readAll(fd, sql);
-    return .{ .gpa = gpa, .token = token, .sql = sql };
+    var req = Request{ .gpa = gpa, .op = head[1], .token = token, .sql = sql, .oids = &.{}, .typmods = &.{} };
+    errdefer req.deinit();
+    if (head[1] == op_stream) {
+        var n_buf: [2]u8 = undefined;
+        try readAll(fd, &n_buf);
+        const n = std.mem.readInt(u16, &n_buf, .big);
+        req.oids = try gpa.alloc(u32, n);
+        req.typmods = try gpa.alloc(i32, n);
+        for (req.oids, req.typmods) |*o, *t| {
+            try readAll(fd, &sl_buf);
+            o.* = std.mem.readInt(u32, &sl_buf, .big);
+            try readAll(fd, &sl_buf);
+            t.* = @bitCast(std.mem.readInt(u32, &sl_buf, .big));
+        }
+    }
+    return req;
+}
+
+pub const Frame = struct {
+    gpa: Allocator,
+    kind: u8,
+    payload: []u8,
+
+    pub fn deinit(self: *Frame) void {
+        self.gpa.free(self.payload);
+    }
+};
+
+pub fn writeFrame(fd: c_int, kind: u8, payload: []const u8) Error!void {
+    var head: [5]u8 = undefined;
+    head[0] = kind;
+    std.mem.writeInt(u32, head[1..5], @intCast(payload.len), .big);
+    try writeAll(fd, &head);
+    try writeAll(fd, payload);
+}
+
+pub fn readFrame(gpa: Allocator, fd: c_int) Error!Frame {
+    var head: [5]u8 = undefined;
+    try readAll(fd, &head);
+    const n = std.mem.readInt(u32, head[1..5], .big);
+    if (n > max_frame) return error.Protocol;
+    const payload = try gpa.alloc(u8, n);
+    errdefer gpa.free(payload);
+    try readAll(fd, payload);
+    return .{ .gpa = gpa, .kind = head[0], .payload = payload };
+}
+
+pub fn appendU32(list: *std.ArrayList(u8), gpa: Allocator, v: u32) Error!void {
+    try putU32(list, gpa, v);
+}
+
+pub fn appendU16(list: *std.ArrayList(u8), gpa: Allocator, v: u16) Error!void {
+    try putU16(list, gpa, v);
 }
 
 pub fn encodeOk(gpa: Allocator, list: *std.ArrayList(u8), ncols: usize, nrows: usize, cells: anytype) Error!void {
@@ -217,6 +295,28 @@ test "khung request/response đi qua socket thật" {
     try std.testing.expect(rows.at(1, 0) == null);
     try std.testing.expectEqualStrings("xyz", rows.at(0, 1).?);
     try std.testing.expectEqualStrings("", rows.at(1, 1).?);
+}
+
+test "yêu cầu stream mang OID và typmod, khung batch đọc đúng" {
+    const gpa = std.testing.allocator;
+    var fds: [2]c_int = undefined;
+    try std.testing.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds) == 0);
+    defer _ = c.close(fds[0]);
+    defer _ = c.close(fds[1]);
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(gpa);
+    try encodeStreamRequest(gpa, &req, "tok", "SELECT 1, 2", &.{ oid_bool, 23 }, &.{ -1, -1 });
+    try writeAll(fds[0], req.items);
+    var got = try readRequest(gpa, fds[1]);
+    defer got.deinit();
+    try std.testing.expectEqual(op_stream, got.op);
+    try std.testing.expectEqualSlices(u32, &.{ oid_bool, 23 }, got.oids);
+    try std.testing.expectEqualSlices(i32, &.{ -1, -1 }, got.typmods);
+    try writeFrame(fds[1], frame_batch, "abc");
+    var f = try readFrame(gpa, fds[0]);
+    defer f.deinit();
+    try std.testing.expectEqual(frame_batch, f.kind);
+    try std.testing.expectEqualStrings("abc", f.payload);
 }
 
 test "phản hồi lỗi được giữ nguyên nội dung" {
