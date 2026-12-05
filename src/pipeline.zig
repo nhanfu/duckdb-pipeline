@@ -171,8 +171,10 @@ pub const NodeRunner = struct {
 
     fn fail(self: *NodeRunner, now_ms: i64, e: anyerror, what: []const u8, detail: []const u8) void {
         self.bus_down = isBusError(e);
-        const msg = std.fmt.bufPrint(&self.last_error, "{s}: {s}", .{ what, detail }) catch self.last_error[0..0];
-        self.last_error_len = msg.len;
+        const head = std.fmt.bufPrint(&self.last_error, "{s}: ", .{what}) catch self.last_error[0..0];
+        const d = detail[0..@min(detail.len, self.last_error.len - head.len)];
+        @memcpy(self.last_error[head.len..][0..d.len], d);
+        self.last_error_len = head.len + d.len;
         self.teardown();
         self.failures +|= 1;
         const shift: u5 = @intCast(@min(self.failures, 6));

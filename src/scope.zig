@@ -22,7 +22,9 @@ pub const Pg = struct {
             c.PQfinish(conn);
             return error.PgConnectFailed;
         }
-        return .{ .conn = conn };
+        const pg: Pg = .{ .conn = conn };
+        try pg.exec("SELECT set_config('duck.route_reads', 'off', false)");
+        return pg;
     }
 
     pub fn close(self: Pg) void {

@@ -35,6 +35,8 @@ pub const Bus = struct {
     timeout_ms: i64 = 30_000,
     cap: usize = 256,
     ctl: ?*c.PGconn = null,
+    ctl_err: [256]u8 = undefined,
+    ctl_err_len: usize = 0,
 
     pub fn init(gpa: Allocator, queue_path: ?[:0]const u8) Error!Bus {
         return .{ .gpa = gpa, .q = queue.Queue.open(gpa, queue_path) catch return error.OpenFailed };
@@ -48,28 +50,46 @@ pub const Bus = struct {
         self.q.deinit();
     }
 
+    fn setCtlErr(self: *Bus, msg: [*c]const u8) void {
+        const s = std.mem.trim(u8, std.mem.span(msg), " \n");
+        const k = @min(s.len, self.ctl_err.len);
+        @memcpy(self.ctl_err[0..k], s[0..k]);
+        self.ctl_err_len = k;
+    }
+
+    fn ctlFail(self: *Bus, conn: *c.PGconn, r: ?*c.PGresult) Error {
+        if (r) |res| self.setCtlErr(c.PQresultErrorMessage(res)) else self.setCtlErr(c.PQerrorMessage(conn));
+        return error.ControlDown;
+    }
+
     pub fn attachControl(self: *Bus, conninfo: [:0]const u8) Error!void {
+        self.ctl_err_len = 0;
         const conn = c.PQconnectdb(conninfo.ptr) orelse return error.ControlDown;
         if (c.PQstatus(conn) != c.CONNECTION_OK) {
+            self.setCtlErr(c.PQerrorMessage(conn));
             c.PQfinish(conn);
             return error.ControlDown;
         }
         self.ctl = conn;
+        try self.ctlExec("SELECT set_config('duck.route_reads', 'off', false)", &.{});
         try self.ctlExec(control_sql, &.{});
     }
 
     pub fn errorMessage(self: *const Bus) []const u8 {
+        if (self.ctl_err_len > 0) return self.ctl_err[0..self.ctl_err_len];
         return self.q.errorMessage();
     }
 
     fn ctlExec(self: *Bus, sql: [:0]const u8, params: []const []const u8) Error!void {
         const conn = self.ctl orelse return;
+        self.ctl_err_len = 0;
         if (params.len == 0) {
-            const r = c.PQexec(conn, sql.ptr) orelse return error.ControlDown;
-            defer c.PQclear(r);
-            switch (c.PQresultStatus(r)) {
+            const r = c.PQexec(conn, sql.ptr);
+            defer if (r) |res| c.PQclear(res);
+            if (r == null) return self.ctlFail(conn, null);
+            switch (c.PQresultStatus(r.?)) {
                 c.PGRES_COMMAND_OK, c.PGRES_TUPLES_OK => return,
-                else => return error.ControlDown,
+                else => return self.ctlFail(conn, r),
             }
         }
         var zs: [8][:0]u8 = undefined;
@@ -81,11 +101,12 @@ pub const Bus = struct {
             vals[i] = zs[i].ptr;
             made += 1;
         }
-        const r = c.PQexecParams(conn, sql.ptr, @intCast(params.len), null, if (params.len > 0) &vals else null, null, null, 0) orelse return error.ControlDown;
-        defer c.PQclear(r);
-        switch (c.PQresultStatus(r)) {
+        const r = c.PQexecParams(conn, sql.ptr, @intCast(params.len), null, if (params.len > 0) &vals else null, null, null, 0);
+        defer if (r) |res| c.PQclear(res);
+        if (r == null) return self.ctlFail(conn, null);
+        switch (c.PQresultStatus(r.?)) {
             c.PGRES_COMMAND_OK, c.PGRES_TUPLES_OK => {},
-            else => return error.ControlDown,
+            else => return self.ctlFail(conn, r),
         }
     }
 
@@ -168,11 +189,13 @@ pub const Bus = struct {
             , &.{ n.name, av, sv, pv });
         }
         const conn = self.ctl orelse return;
-        const r = c.PQexec(conn, "SELECT name FROM duck_ctl.node_flag WHERE removed") orelse return error.ControlDown;
-        defer c.PQclear(r);
-        if (c.PQresultStatus(r) != c.PGRES_TUPLES_OK) return error.ControlDown;
-        for (0..@intCast(c.PQntuples(r))) |i| {
-            const name = std.mem.span(c.PQgetvalue(r, @intCast(i), 0));
+        self.ctl_err_len = 0;
+        const r = c.PQexec(conn, "SELECT name FROM duck_ctl.node_flag WHERE removed");
+        defer if (r) |res| c.PQclear(res);
+        if (r == null) return self.ctlFail(conn, null);
+        if (c.PQresultStatus(r.?) != c.PGRES_TUPLES_OK) return self.ctlFail(conn, r);
+        for (0..@intCast(c.PQntuples(r.?))) |i| {
+            const name = std.mem.span(c.PQgetvalue(r.?, @intCast(i), 0));
             if (self.findNode(name)) |n| n.removed = true;
         }
     }

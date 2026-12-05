@@ -236,7 +236,7 @@ fn relayLoop() !void {
     while (true) {
         const now = relay.nowMs();
         var any = drv.pump(now, 1000) catch |e| {
-            logf(WARNING, "duck relay: {s} (pg: {s})", .{ @errorName(e), drv.sess.errorMessage() });
+            logf(WARNING, "duck relay: {s} (bus: {s}; pg: {s})", .{ @errorName(e), drv.bus.errorMessage(), drv.sess.errorMessage() });
             return e;
         };
         for (runners) |*r| {
