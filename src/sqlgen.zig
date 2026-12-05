@@ -42,7 +42,7 @@ fn value(w: *std.Io.Writer, col: pg.Column, v: pg.Value) Error!void {
     }
 }
 
-fn checkValues(rel: pg.Relation, t: pg.Tuple) Error!void {
+pub fn checkValues(rel: pg.Relation, t: pg.Tuple) Error!void {
     if (t.len != rel.columns.len) return error.ArityMismatch;
     for (t) |v| if (v == .binary) return error.BinaryUnsupported;
 }
@@ -74,7 +74,53 @@ fn where(w: *std.Io.Writer, rel: pg.Relation, src: pg.Tuple) Error!void {
 
 pub const StmtList = std.ArrayList([]u8);
 
-fn insertStmt(a: Allocator, ctx: Ctx, rel: pg.Relation, new: pg.Tuple, plain: bool) Error![]u8 {
+/// `DELETE` các khóa của những dòng sắp append, để append (không upsert) không đụng khóa trùng.
+pub fn keyDelete(a: Allocator, ctx: Ctx, rel: pg.Relation, rows: []const pg.Tuple) Error!?[]u8 {
+    var any = false;
+    for (rel.columns) |c| any = any or c.is_key;
+    if (!any or rows.len == 0) return null;
+    var aw = std.Io.Writer.Allocating.init(a);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("DELETE FROM ");
+    try table(w, ctx, rel);
+    try w.writeAll(" USING (VALUES ");
+    for (rows, 0..) |row, r| {
+        if (r > 0) try w.writeAll(", ");
+        try w.writeByte('(');
+        var first = true;
+        for (rel.columns, 0..) |c, i| {
+            if (!c.is_key) continue;
+            if (!first) try w.writeAll(", ");
+            first = false;
+            try value(w, c, row[i]);
+        }
+        try w.writeByte(')');
+    }
+    try w.writeAll(") AS k(");
+    var first = true;
+    for (rel.columns) |c| {
+        if (!c.is_key) continue;
+        if (!first) try w.writeAll(", ");
+        first = false;
+        try ident(w, c.name);
+    }
+    try w.writeAll(") WHERE ");
+    first = true;
+    for (rel.columns) |c| {
+        if (!c.is_key) continue;
+        if (!first) try w.writeAll(" AND ");
+        first = false;
+        try table(w, ctx, rel);
+        try w.writeByte('.');
+        try ident(w, c.name);
+        try w.writeAll(" = k.");
+        try ident(w, c.name);
+    }
+    return try aw.toOwnedSlice();
+}
+
+pub fn insertHead(a: Allocator, ctx: Ctx, rel: pg.Relation, plain: bool) Error![]u8 {
     var aw = std.Io.Writer.Allocating.init(a);
     errdefer aw.deinit();
     const w = &aw.writer;
@@ -85,13 +131,29 @@ fn insertStmt(a: Allocator, ctx: Ctx, rel: pg.Relation, new: pg.Tuple, plain: bo
         if (i > 0) try w.writeAll(", ");
         try ident(w, c.name);
     }
-    try w.writeAll(") VALUES (");
+    try w.writeAll(") VALUES ");
+    return aw.toOwnedSlice();
+}
+
+pub fn insertTuple(a: Allocator, rel: pg.Relation, new: pg.Tuple) Error![]u8 {
+    var aw = std.Io.Writer.Allocating.init(a);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeByte('(');
     for (new, 0..) |v, i| {
         if (i > 0) try w.writeAll(", ");
         try value(w, rel.columns[i], v);
     }
     try w.writeByte(')');
     return aw.toOwnedSlice();
+}
+
+fn insertStmt(a: Allocator, ctx: Ctx, rel: pg.Relation, new: pg.Tuple, plain: bool) Error![]u8 {
+    const head = try insertHead(a, ctx, rel, plain);
+    defer a.free(head);
+    const tuple = try insertTuple(a, rel, new);
+    defer a.free(tuple);
+    return std.mem.concat(a, u8, &.{ head, tuple });
 }
 
 /// Bảng REPLICA IDENTITY FULL (không khóa chính): xóa dòng trùng rồi INSERT để replay idempotent.
@@ -137,7 +199,7 @@ pub fn update(a: Allocator, ctx: Ctx, rel: pg.Relation, old: ?pg.Tuple, new: pg.
     try out.append(a, try aw.toOwnedSlice());
 }
 
-fn deleteStmt(a: Allocator, ctx: Ctx, rel: pg.Relation, old: pg.Tuple) Error![]u8 {
+pub fn deleteStmt(a: Allocator, ctx: Ctx, rel: pg.Relation, old: pg.Tuple) Error![]u8 {
     var aw = std.Io.Writer.Allocating.init(a);
     errdefer aw.deinit();
     const w = &aw.writer;

@@ -2,6 +2,7 @@ const std = @import("std");
 const queue = @import("queue.zig");
 const bus_mod = @import("bus.zig");
 const txbatch = @import("txbatch.zig");
+const append_mod = @import("append.zig");
 const sqlgen = @import("sqlgen.zig");
 const node_mod = @import("client/node.zig");
 const Allocator = std.mem.Allocator;
@@ -91,6 +92,7 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
             defer arena.deinit();
             const aa = arena.allocator();
             var stmts: std.ArrayList([]const u8) = .empty;
+            var apps: std.ArrayList(append_mod.Append) = .empty;
             var new_lsn = self.lsn;
             var last_commit: ?[]const u8 = null;
             for (entries) |e| {
@@ -100,7 +102,18 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
                 };
                 if (maybe) |tx| {
                     if (tx.end_lsn > new_lsn) {
+                        const base = stmts.items.len;
                         for (tx.stmts) |s| try stmts.append(aa, try aa.dupe(u8, s));
+                        for (tx.apps) |ap| {
+                            const cells = try aa.alloc([]const ?[]const u8, ap.cells.len);
+                            for (ap.cells, cells) |row, *out| {
+                                const line = try aa.alloc(?[]const u8, row.len);
+                                for (row, line) |cell, *dst| dst.* = if (cell) |t| try aa.dupe(u8, t) else null;
+                                out.* = line;
+                            }
+                            const pre: ?[]const u8 = if (ap.pre) |p| try aa.dupe(u8, p) else null;
+                            try apps.append(aa, .{ .at = ap.at + base, .schema = ap.schema, .table = ap.table, .ncols = ap.ncols, .cells = cells, .pre = pre });
+                        }
                         new_lsn = tx.end_lsn;
                     }
                     last_commit = e.id;
@@ -108,7 +121,7 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
             }
             const last_read = entries[entries.len - 1].id;
             if (last_commit) |id| {
-                self.sink.applyBatch(stmts.items, new_lsn, id) catch |err| {
+                self.sink.applyBatch(stmts.items, apps.items, new_lsn, id) catch |err| {
                     self.discard();
                     return err;
                 };
@@ -192,8 +205,8 @@ const MemSink = struct {
     pub fn setOffset(self: *MemSink, lsn: u64, id: []const u8) !void {
         return self.n.setOffset(lsn, id);
     }
-    pub fn applyBatch(self: *MemSink, stmts: []const []const u8, lsn: u64, id: []const u8) !void {
-        return self.n.applyBatch(stmts, lsn, id);
+    pub fn applyBatch(self: *MemSink, stmts: []const []const u8, apps: []const append_mod.Append, lsn: u64, id: []const u8) !void {
+        return self.n.applyBatch(stmts, apps, lsn, id);
     }
     fn count(self: *MemSink) !u64 {
         var r: node_mod.Node.Result = undefined;

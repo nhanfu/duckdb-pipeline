@@ -12,4 +12,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <dirent.h>
+#include <stdio.h>
 #include <sys/stat.h>

@@ -5,6 +5,7 @@ const config = @import("config.zig");
 const relay = @import("relay.zig");
 const dispatcher = @import("dispatcher.zig");
 const bootstrap = @import("bootstrap.zig");
+const queue_mod = @import("queue.zig");
 const node_mod = @import("client/node.zig");
 const bus_mod = @import("bus.zig");
 const Allocator = std.mem.Allocator;
@@ -406,8 +407,8 @@ test "end-to-end: bootstrap, DML, DDL, xác nhận slot (hàng đợi RAM)" {
     try std.testing.expect(applied > 0);
 }
 
-test "end-to-end: hàng đợi DuckDB, file bị mất giữa chừng: relay đọc lại từ slot, không mất, không trùng" {
-    const qpath: [:0]const u8 = "/tmp/duck_e2e_queue.duckdb";
+test "end-to-end: hàng đợi parquet, thư mục bị mất giữa chừng: relay đọc lại từ slot, không mất, không trùng" {
+    const qpath: [:0]const u8 = "/tmp/duck_e2e_queue";
     const env = try Env.init(std.testing.allocator, ":memory:", 60_000, qpath);
     defer env.deinit();
     const e = &env.e;
@@ -427,10 +428,7 @@ test "end-to-end: hàng đợi DuckDB, file bị mất giữa chừng: relay đ�
     const confirmed_before = try env.slotConfirmed();
 
     e.rd.close();
-    _ = c.unlink(qpath.ptr);
-    var w: [300]u8 = undefined;
-    _ = std.fmt.bufPrint(&w, "{s}.wal\x00", .{qpath}) catch unreachable;
-    _ = c.unlink(&w);
+    queue_mod.removeTree(std.testing.allocator, qpath);
     e.rd = try RelayDriver.open(env.a, env.cfg, "dbname=duck_test replication=database");
     if (e.runner.worker) |*old| old.deinit();
     e.runner.worker = NodeRunner.W.init(env.a, "e2e", &e.rd.bus, e.runner.nd.?, e.runner.nd.?.sqlCatalog());

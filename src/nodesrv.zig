@@ -92,6 +92,7 @@ pub const Server = struct {
             return self.respond(fd, &out);
         }
         if (req.op == wire.op_stream) return self.stream(fd, &req);
+        if (req.op == wire.op_append) return self.append(fd, &req);
         const z = self.gpa.dupeSentinel(u8, req.sql, 0) catch return;
         defer self.gpa.free(z);
         var r: c.duckdb_result = std.mem.zeroes(c.duckdb_result);
@@ -170,6 +171,48 @@ pub const Server = struct {
         if (batch.items.len > 0) wire.writeFrame(fd, wire.frame_batch, batch.items) catch return;
         var total: [8]u8 = undefined;
         std.mem.writeInt(u64, &total, @intCast(nrows), .big);
+        wire.writeFrame(fd, wire.frame_end, &total) catch {};
+    }
+
+    fn appendFail(fd: c_int, app: *c.duckdb_appender, fallback: []const u8) void {
+        var buf: [4096]u8 = undefined;
+        const m = c.duckdb_appender_error(app.*);
+        const src = if (m != null) std.mem.span(m) else fallback;
+        const n = @min(src.len, buf.len);
+        @memcpy(buf[0..n], src[0..n]);
+        _ = c.duckdb_appender_destroy(app);
+        sendStreamErr(fd, buf[0..n]);
+    }
+
+    fn append(self: *Server, fd: c_int, req: *wire.Request) void {
+        const rows = req.rows orelse return sendStreamErr(fd, "thiếu dòng để append");
+        const sep = std.mem.indexOfScalar(u8, req.sql, 0) orelse return sendStreamErr(fd, "tên bảng không hợp lệ");
+        const schema = self.gpa.dupeSentinel(u8, req.sql[0..sep], 0) catch return;
+        defer self.gpa.free(schema);
+        const table = self.gpa.dupeSentinel(u8, req.sql[sep + 1 ..], 0) catch return;
+        defer self.gpa.free(table);
+        var app: c.duckdb_appender = null;
+        if (c.duckdb_appender_create(self.conn, schema.ptr, table.ptr, &app) != c.DuckDBSuccess) {
+            return appendFail(fd, &app, "không mở được appender");
+        }
+        if (rows.ncols != @as(usize, @intCast(c.duckdb_appender_column_count(app)))) {
+            return appendFail(fd, &app, "số cột không khớp với bảng");
+        }
+        for (0..rows.nrows) |r| {
+            if (c.duckdb_appender_begin_row(app) != c.DuckDBSuccess) return appendFail(fd, &app, "append");
+            for (0..rows.ncols) |col| {
+                const ok = if (rows.at(col, r)) |text|
+                    c.duckdb_append_varchar_length(app, text.ptr, text.len) == c.DuckDBSuccess
+                else
+                    c.duckdb_append_null(app) == c.DuckDBSuccess;
+                if (!ok) return appendFail(fd, &app, "append");
+            }
+            if (c.duckdb_appender_end_row(app) != c.DuckDBSuccess) return appendFail(fd, &app, "append");
+        }
+        if (c.duckdb_appender_flush(app) != c.DuckDBSuccess) return appendFail(fd, &app, "flush");
+        _ = c.duckdb_appender_destroy(&app);
+        var total: [8]u8 = undefined;
+        std.mem.writeInt(u64, &total, @intCast(rows.nrows), .big);
         wire.writeFrame(fd, wire.frame_end, &total) catch {};
     }
 
@@ -366,4 +409,90 @@ test "nhiều client đồng thời, mọi request đều được thực thi qu
     const cnt = c.duckdb_value_varchar(&r, 0, 0);
     defer c.duckdb_free(cnt);
     try std.testing.expectEqualStrings("23", std.mem.span(cnt));
+}
+
+fn oneRequest(srv: *Server, bytes: []const u8) ![2]c_int {
+    var fds: [2]c_int = undefined;
+    if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds) != 0) return error.IoFailed;
+    try wire.writeAll(fds[0], bytes);
+    srv.handle(fds[1]);
+    _ = c.close(fds[1]);
+    return fds;
+}
+
+fn sqlCount(srv: *Server, gpa: Allocator, sql: []const u8) ![]u8 {
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(gpa);
+    try wire.encodeRequest(gpa, &req, "tok", sql);
+    const fds = try oneRequest(srv, req.items);
+    defer _ = c.close(fds[0]);
+    var resp = try wire.readResponse(gpa, fds[0]);
+    switch (resp) {
+        .rows => |*r| {
+            defer r.deinit();
+            return gpa.dupe(u8, r.at(0, 0) orelse "NULL");
+        },
+        .err => |m| {
+            defer gpa.free(m);
+            return error.RemoteFailed;
+        },
+    }
+}
+
+fn execSql(srv: *Server, gpa: Allocator, sql: []const u8) !void {
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(gpa);
+    try wire.encodeRequest(gpa, &req, "tok", sql);
+    const fds = try oneRequest(srv, req.items);
+    defer _ = c.close(fds[0]);
+    var resp = try wire.readResponse(gpa, fds[0]);
+    switch (resp) {
+        .rows => |*r| r.deinit(),
+        .err => |m| {
+            defer gpa.free(m);
+            return error.RemoteFailed;
+        },
+    }
+}
+
+test "append: trong transaction, ép kiểu từ text, rollback xóa sạch" {
+    const gpa = std.testing.allocator;
+    var srv = try Server.open(gpa, ":memory:", "tok");
+    defer srv.close();
+    _ = c.duckdb_query(srv.conn, "CREATE SCHEMA s", null);
+    _ = c.duckdb_query(srv.conn, "CREATE TABLE s.t(id BIGINT PRIMARY KEY, ts TIMESTAMP, b BOOLEAN, v DOUBLE, name VARCHAR)", null);
+    const rows = [_][]const ?[]const u8{
+        &.{ "1", "2024-01-02 03:04:05", "t", "1.5", null },
+        &.{ "2", null, "false", "2", "x" },
+    };
+    try execSql(&srv, gpa, "BEGIN");
+
+    var app: std.ArrayList(u8) = .empty;
+    defer app.deinit(gpa);
+    try wire.encodeAppendRequest(gpa, &app, "tok", "s", "t", 5, &rows);
+    const a_fds = try oneRequest(&srv, app.items);
+    var f = try wire.readFrame(gpa, a_fds[0]);
+    defer f.deinit();
+    _ = c.close(a_fds[0]);
+    try std.testing.expectEqual(wire.frame_end, f.kind);
+    try std.testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, f.payload[0..8], .big));
+
+    const inside = try sqlCount(&srv, gpa, "SELECT count(*) FROM s.t");
+    defer gpa.free(inside);
+    try std.testing.expectEqualStrings("2", inside);
+    try execSql(&srv, gpa, "ROLLBACK");
+    const after = try sqlCount(&srv, gpa, "SELECT count(*) FROM s.t");
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings("0", after);
+
+    try execSql(&srv, gpa, "BEGIN");
+    const a2 = try oneRequest(&srv, app.items);
+    _ = c.close(a2[0]);
+    try execSql(&srv, gpa, "COMMIT");
+    const ts = try sqlCount(&srv, gpa, "SELECT ts::VARCHAR FROM s.t WHERE id = 1");
+    defer gpa.free(ts);
+    try std.testing.expectEqualStrings("2024-01-02 03:04:05", ts);
+    const nul = try sqlCount(&srv, gpa, "SELECT coalesce(ts::VARCHAR, 'NULL') FROM s.t WHERE id = 2");
+    defer gpa.free(nul);
+    try std.testing.expectEqualStrings("NULL", nul);
 }

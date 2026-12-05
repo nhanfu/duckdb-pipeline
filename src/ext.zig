@@ -144,6 +144,9 @@ const LoopCfg = struct {
             self.app = copy;
             self.nodes_text = try a.dupe(u8, try copy.nodesText(a));
             self.nodes = try config.parseNodes(a, self.nodes_text);
+            for (self.nodes) |*nd| for (copy.nodes) |an| if (std.mem.eql(u8, an.name, nd.name)) {
+                nd.appender = an.appender;
+            };
             self.cfg = .{
                 .pg_conninfo = try copy.conninfo(a),
                 .slot = try a.dupe(u8, gucStr(Guc.slot, "duck_slot")),

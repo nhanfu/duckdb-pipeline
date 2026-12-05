@@ -16,9 +16,10 @@ done
 
 DIR=/tmp/duck_e2e
 CFG=$DIR/duck_e2e.yaml
-QUEUE=$DIR/queue.duckdb
+QUEUE=$DIR/queue
 VICTIM=$N
 PSQL="sudo -n -u postgres psql -d postgres -Atq"
+CTL="$ROOT/zig-out/bin/duckctl"
 port() { echo $((BASE + $1 - 1)); }
 NODEX() { local i=$1 sql=${2//\'\'/\'}; "$DNODE" query "$(port $i)" "tok$i" "$sql" 2>&1 | tail -n 1; }
 NODE() { NODEX "$1" "SET search_path = 'public,main'; $2"; }
@@ -30,6 +31,7 @@ nodes_block() {
   local i o
   for i in $(seq 1 $N); do
     if [ "$1" = inline ]; then o="token: tok$i"; else o="token_file: $DIR/n$i.token"; fi
+    [ "${APPENDER:-0}" = 1 ] && o="$o, appender: true"
     printf '  - { name: n%s, uri: "node:localhost:%s", %s }\n' "$i" "$(port $i)" "$o"
   done
 }
@@ -91,7 +93,7 @@ for t in $(seq 1 100); do [ "$(workers)" = 0 ] && break; sleep 0.2; done
 $PSQL -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name='duck_slot'" >/dev/null
 $PSQL -c "DELETE FROM duck_ctl.node_status" -c "DELETE FROM duck_ctl.relay_status" -c "DELETE FROM duck_ctl.node_flag" -c "DELETE FROM duck_ctl.scope" >/dev/null
 enable_relay
-rm -f $QUEUE
+rm -rf $QUEUE
 for i in $(seq 1 $N); do
   rm -f /tmp/duck_node$i.duckdb /tmp/duck_node$i.duckdb.wal
   printf 'tok%s\n' "$i" > $DIR/n$i.token; sudo -n chgrp postgres $DIR/n$i.token; chmod 640 $DIR/n$i.token
@@ -102,6 +104,10 @@ for i in $(seq 1 $N); do
   expect "node n$i nghe tại cổng $(port $i)" "1" "$(NODEX $i 'SELECT 1')"
 done
 $PSQL -c "ALTER SYSTEM SET duck.nodes = '$(NODES_GUC)'" -c "ALTER SYSTEM SET duck.queue_path = '$([ $N -gt 1 ] && echo $QUEUE)'" -c "SELECT pg_reload_conf()" >/dev/null
+if [ "${APPENDER:-0}" = 1 ]; then
+  write_cfg "    - public"
+  $CTL -c $CFG load >/dev/null && echo "  (APPENDER=1: nạp cấu hình YAML có appender: true cho mọi node)"
+fi
 
 if want 1; then
 echo "== 1. DML đi tới các node"

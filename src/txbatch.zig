@@ -4,9 +4,14 @@ const std = @import("std");
 const pg = @import("pgoutput.zig");
 const sqlgen = @import("sqlgen.zig");
 const ddl = @import("ddl.zig");
+const append_mod = @import("append.zig");
+const typemap = @import("typemap.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ddl_log_table = "_ddl_log";
+
+pub const max_run_rows: usize = 1000;
+pub const max_run_bytes: usize = 1 << 20;
 
 pub const Error = error{ UnknownRelation, NotInTransaction, BadRelationMessage, BadDdlRow } ||
     pg.DecodeError || sqlgen.Error || ddl.Error;
@@ -20,6 +25,8 @@ pub const RelLoader = struct {
 pub const Tx = struct {
     /// Câu lệnh theo thứ tự áp dụng. Bộ nhớ thuộc về assembler, hợp lệ đến lần `feed` kế tiếp.
     stmts: []const []u8,
+    /// Các lô INSERT có thể thay bằng appender: `at` là chỉ số trong `stmts` mà lô thay thế.
+    apps: []const append_mod.Append = &.{},
     end_lsn: u64,
 };
 
@@ -31,6 +38,12 @@ pub const Assembler = struct {
     tx_arena: std.heap.ArenaAllocator,
     rels: std.AutoHashMapUnmanaged(u32, pg.Relation) = .empty,
     stmts: sqlgen.StmtList = .empty,
+    run: std.ArrayList(u8) = .empty,
+    run_head: []const u8 = "",
+    run_rows: usize = 0,
+    run_rel: ?pg.Relation = null,
+    run_tuples: std.ArrayList(pg.Tuple) = .empty,
+    apps: std.ArrayList(append_mod.Append) = .empty,
     in_tx: bool = false,
     done: bool = false, // `stmts` thuộc về Tx đã trả, cần dọn ở lần feed sau
     /// Số thông điệp dữ liệu bị bỏ qua vì nằm ngoài transaction (phần đầu stream bị XTRIM cắt giữa chừng).
@@ -54,6 +67,12 @@ pub const Assembler = struct {
 
     fn resetTx(self: *Assembler) void {
         self.stmts = .empty;
+        self.run = .empty;
+        self.run_head = "";
+        self.run_rows = 0;
+        self.run_rel = null;
+        self.run_tuples = .empty;
+        self.apps = .empty;
         _ = self.tx_arena.reset(.retain_capacity);
         self.done = false;
     }
@@ -101,6 +120,69 @@ pub const Assembler = struct {
         return error.BadDdlRow;
     }
 
+    /// Appender chỉ nhận cột text và boolean: mảng và bytea cần câu lệnh SQL có kiểu rõ ràng.
+fn appendable(rel: pg.Relation) bool {
+    for (rel.columns) |col| switch (typemap.kindOf(col.type_oid)) {
+        .text, .boolean => {},
+        .bytea, .array => return false,
+    };
+    return true;
+}
+
+fn flushRun(self: *Assembler, ta: Allocator) Error!void {
+        if (self.run_rows == 0) return;
+        const at = self.stmts.items.len;
+        try self.stmts.append(ta, self.run.items);
+        const rel = self.run_rel.?;
+        const cells = try ta.alloc([]const ?[]const u8, self.run_tuples.items.len);
+        for (self.run_tuples.items, cells) |row, *out| {
+            const line = try ta.alloc(?[]const u8, row.len);
+            for (row, line) |v, *cell| cell.* = switch (v) {
+                .null => null,
+                .text => |t| t,
+                .unchanged, .binary => return error.BinaryUnsupported,
+            };
+            out.* = line;
+        }
+        if (appendable(rel)) {
+            const pre = if (rel.replica_identity == 'd') try sqlgen.keyDelete(ta, self.ctx, rel, self.run_tuples.items) else null;
+            try self.apps.append(ta, .{ .at = at, .schema = rel.namespace, .table = rel.name, .ncols = rel.columns.len, .cells = cells, .pre = pre });
+        }
+        self.run = .empty;
+        self.run_head = "";
+        self.run_rows = 0;
+        self.run_rel = null;
+        self.run_tuples = .empty;
+    }
+
+    fn appendRow(self: *Assembler, ta: Allocator, rel: pg.Relation, new: pg.Tuple, plain: bool) Error!void {
+        try sqlgen.checkValues(rel, new);
+        const head = try sqlgen.insertHead(ta, self.ctx, rel, plain);
+        const tuple = try sqlgen.insertTuple(ta, rel, new);
+        const same = self.run_rows > 0 and std.mem.eql(u8, head, self.run_head);
+        if (!same or self.run_rows >= max_run_rows or self.run.items.len >= max_run_bytes) {
+            try self.flushRun(ta);
+            self.run_head = head;
+            try self.run.appendSlice(ta, head);
+        } else {
+            try self.run.appendSlice(ta, ", ");
+        }
+        try self.run.appendSlice(ta, tuple);
+        self.run_rows += 1;
+        self.run_rel = rel;
+        try self.run_tuples.append(ta, new);
+    }
+
+    fn addInsert(self: *Assembler, ta: Allocator, rel: pg.Relation, new: pg.Tuple) Error!void {
+        if (rel.replica_identity == 'f') {
+            try self.flushRun(ta);
+            try self.stmts.append(ta, try sqlgen.deleteStmt(ta, self.ctx, rel, new));
+            try self.appendRow(ta, rel, new, true);
+        } else {
+            try self.appendRow(ta, rel, new, false);
+        }
+    }
+
     /// Đưa một thông điệp thô vào. Trả về `Tx` khi gặp Commit.
     pub fn feed(self: *Assembler, raw: []const u8) Error!?Tx {
         if (self.done) self.resetTx();
@@ -118,13 +200,19 @@ pub const Assembler = struct {
                     return null;
                 }
                 const rel = try self.relation(m.rel_oid);
-                if (std.mem.eql(u8, rel.name, ddl_log_table)) try self.addDdlRow(rel, m.new) else try sqlgen.insert(ta, self.ctx, rel, m.new, &self.stmts);
+                if (std.mem.eql(u8, rel.name, ddl_log_table)) {
+                    try self.flushRun(ta);
+                    try self.addDdlRow(rel, m.new);
+                } else {
+                    try self.addInsert(ta, rel, m.new);
+                }
             },
             .update => |m| {
                 if (!self.in_tx) {
                     self.skipped_outside_tx += 1;
                     return null;
                 }
+                try self.flushRun(ta);
                 const rel = try self.relation(m.rel_oid);
                 if (!std.mem.eql(u8, rel.name, ddl_log_table)) try sqlgen.update(ta, self.ctx, rel, m.old, m.new, &self.stmts);
             },
@@ -133,6 +221,7 @@ pub const Assembler = struct {
                     self.skipped_outside_tx += 1;
                     return null;
                 }
+                try self.flushRun(ta);
                 const rel = try self.relation(m.rel_oid);
                 if (!std.mem.eql(u8, rel.name, ddl_log_table)) try sqlgen.delete(ta, self.ctx, rel, m.old, &self.stmts);
             },
@@ -141,6 +230,7 @@ pub const Assembler = struct {
                     self.skipped_outside_tx += 1;
                     return null;
                 }
+                try self.flushRun(ta);
                 for (m.rel_oids) |oid| {
                     const rel = try self.relation(oid);
                     if (!std.mem.eql(u8, rel.name, ddl_log_table)) try sqlgen.truncate(ta, self.ctx, rel, &self.stmts);
@@ -151,9 +241,10 @@ pub const Assembler = struct {
                     self.skipped_outside_tx += 1;
                     return null;
                 }
+                try self.flushRun(ta);
                 self.in_tx = false;
                 self.done = true;
-                return .{ .stmts = self.stmts.items, .end_lsn = c.end_lsn };
+                return .{ .stmts = self.stmts.items, .apps = self.apps.items, .end_lsn = c.end_lsn };
             },
             .ignored => {},
         }
@@ -320,4 +411,26 @@ test "Begin giữa chừng loại bỏ transaction dở dang" {
     const tx = (try feedAll(&asm_, a, &msgs)).?;
     try std.testing.expectEqual(@as(usize, 1), tx.stmts.len);
     try std.testing.expect(std.mem.indexOf(u8, tx.stmts[0], "dở") == null);
+}
+
+test "INSERT liên tiếp cùng bảng được gom thành một lệnh nhiều dòng, update chặn việc gom" {
+    const a = std.testing.allocator;
+    var asm_ = Assembler.init(a, .{}, null);
+    defer asm_.deinit();
+    const msgs = [_][]u8{
+        try tu.begin(a, 100),
+        try tu.relation(a, 7, "public", "users", 'd', &user_cols),
+        try tu.insert(a, 7, &.{ .{ .text = "1" }, .{ .text = "an" } }),
+        try tu.insert(a, 7, &.{ .{ .text = "2" }, .{ .text = "binh" } }),
+        try tu.insert(a, 7, &.{ .{ .text = "3" }, .{ .null_ = {} } }),
+        try tu.update(a, 7, null, &.{ .{ .text = "1" }, .{ .text = "x" } }),
+        try tu.insert(a, 7, &.{ .{ .text = "4" }, .{ .text = "dong" } }),
+        try tu.commit(a, 120),
+    };
+    defer freeMsgs(a, &msgs);
+    const tx = (try feedAll(&asm_, a, &msgs)).?;
+    try std.testing.expectEqual(@as(usize, 3), tx.stmts.len);
+    try std.testing.expect(std.mem.indexOf(u8, tx.stmts[0], "VALUES ('1', 'an'), ('2', 'binh'), ('3', NULL)") != null);
+    try std.testing.expect(std.mem.startsWith(u8, tx.stmts[1], "UPDATE"));
+    try std.testing.expect(std.mem.indexOf(u8, tx.stmts[2], "VALUES ('4', 'dong')") != null);
 }

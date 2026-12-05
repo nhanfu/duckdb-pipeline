@@ -15,11 +15,12 @@ postgres:                         # kết nối của duckctl và relay (role c�
   #   password: ...                           # viết thẳng: kém an toàn nhất
 
 queue:                            # hàng đợi giữa relay và dispatcher (ADR 0005)
-  path: /var/lib/duck/queue.duckdb  # bắt buộc khi có nhiều node (file DuckDB); với một node thì không dùng, hàng đợi nằm trong RAM
+  path: /var/lib/duck/queue        # bắt buộc khi có nhiều node: thư mục chứa segment Parquet; với một node thì không dùng, hàng đợi nằm trong RAM
 
 nodes:                            # node DuckDB nhận dữ liệu
   - name: n1
     uri: "node:localhost:9494"    # tiến trình duck-node từ xa (zig-out/bin/duck-node serve); hoặc đường dẫn file .duckdb (cục bộ)
+    appender: false               # true: lô INSERT liên tiếp ghi bằng native appender của DuckDB (IoT, time series; nhanh hơn nhiều). Bảng có cột mảng/bytea luôn dùng SQL
     # Token của duck-node (>= 4 ký tự, không chứa ',' hoặc '#'). Chọn MỘT trong ba:
     token_file: /etc/duck/n1.token  # khuyên dùng: file chỉ chứa token, owner postgres, mode 600/640
     # token_env: DUCK_N1_TOKEN      # biến môi trường của tiến trình Postgres

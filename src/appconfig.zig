@@ -383,7 +383,7 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
         var list: std.ArrayList(config.Node) = .empty;
         var refs: std.ArrayList(SecretRef) = .empty;
         for (items) |it| {
-            try checkKeys(it, &.{ "name", "uri", "token", "token_file", "token_env" }, "nodes[]", d);
+            try checkKeys(it, &.{ "name", "uri", "token", "token_file", "token_env", "appender" }, "nodes[]", d);
             const name = try scalarOf(it.get("name") orelse {
                 d.set("node thiếu 'name'", .{});
                 return error.Invalid;
@@ -414,7 +414,9 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
                 d.set("node trùng tên: '{s}'", .{name});
                 return error.Invalid;
             };
-            try list.append(a, .{ .name = name, .uri = uri, .token = token });
+            var appender = false;
+            if (it.get("appender")) |av| appender = try boolOf(av, "nodes[].appender", d);
+            try list.append(a, .{ .name = name, .uri = uri, .token = token, .appender = appender });
             try refs.append(a, sec.ref);
         }
         app.nodes = try list.toOwnedSlice(a);

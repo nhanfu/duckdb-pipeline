@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 pub const version: u8 = 1;
 pub const op_query: u8 = 1;
 pub const op_stream: u8 = 2;
+pub const op_append: u8 = 3;
 pub const frame_batch: u8 = 'B';
 pub const frame_end: u8 = 'C';
 pub const frame_err: u8 = 'E';
@@ -88,6 +89,34 @@ pub fn encodeStreamRequest(gpa: Allocator, list: *std.ArrayList(u8), token: []co
     }
 }
 
+pub fn encodeAppendRequest(gpa: Allocator, list: *std.ArrayList(u8), token: []const u8, schema: []const u8, table: []const u8, ncols: usize, rows: []const []const ?[]const u8) Error!void {
+    if (token.len > std.math.maxInt(u16) or ncols > std.math.maxInt(u16) or rows.len > std.math.maxInt(u32)) return error.Protocol;
+    const target_len = schema.len + 1 + table.len;
+    if (target_len > max_frame) return error.Protocol;
+    try list.append(gpa, version);
+    try list.append(gpa, op_append);
+    try putU16(list, gpa, @intCast(token.len));
+    try list.appendSlice(gpa, token);
+    try putU32(list, gpa, @intCast(target_len));
+    try list.appendSlice(gpa, schema);
+    try list.append(gpa, 0);
+    try list.appendSlice(gpa, table);
+    try putU16(list, gpa, @intCast(ncols));
+    try putU32(list, gpa, @intCast(rows.len));
+    for (rows) |row| {
+        if (row.len != ncols) return error.Protocol;
+        for (row) |cell| {
+            if (cell) |s| {
+                if (s.len > max_frame) return error.Protocol;
+                try putU32(list, gpa, @intCast(s.len));
+                try list.appendSlice(gpa, s);
+            } else {
+                try putU32(list, gpa, std.math.maxInt(u32));
+            }
+        }
+    }
+}
+
 pub const Request = struct {
     gpa: Allocator,
     op: u8,
@@ -95,19 +124,21 @@ pub const Request = struct {
     sql: []u8,
     oids: []u32,
     typmods: []i32,
+    rows: ?Rows = null,
 
     pub fn deinit(self: *Request) void {
         self.gpa.free(self.token);
         self.gpa.free(self.sql);
         self.gpa.free(self.oids);
         self.gpa.free(self.typmods);
+        if (self.rows) |*r| r.deinit();
     }
 };
 
 pub fn readRequest(gpa: Allocator, fd: c_int) Error!Request {
     var head: [4]u8 = undefined;
     try readAll(fd, &head);
-    if (head[0] != version or (head[1] != op_query and head[1] != op_stream)) return error.Protocol;
+    if (head[0] != version or (head[1] != op_query and head[1] != op_stream and head[1] != op_append)) return error.Protocol;
     const tl = std.mem.readInt(u16, head[2..4], .big);
     const token = try gpa.alloc(u8, tl);
     errdefer gpa.free(token);
@@ -121,6 +152,30 @@ pub fn readRequest(gpa: Allocator, fd: c_int) Error!Request {
     try readAll(fd, sql);
     var req = Request{ .gpa = gpa, .op = head[1], .token = token, .sql = sql, .oids = &.{}, .typmods = &.{} };
     errdefer req.deinit();
+    if (head[1] == op_append) {
+        var nc_buf: [2]u8 = undefined;
+        try readAll(fd, &nc_buf);
+        const ncols: usize = std.mem.readInt(u16, &nc_buf, .big);
+        try readAll(fd, &sl_buf);
+        const nrows: usize = std.mem.readInt(u32, &sl_buf, .big);
+        const total = ncols * nrows;
+        if (total > max_frame) return error.Protocol;
+        var rows = Rows{ .gpa = gpa, .ncols = ncols, .nrows = nrows };
+        errdefer rows.deinit();
+        rows.cells = try gpa.alloc(?[]u8, total);
+        @memset(rows.cells, null);
+        for (rows.cells) |*slot| {
+            try readAll(fd, &sl_buf);
+            const n = std.mem.readInt(u32, &sl_buf, .big);
+            if (n == std.math.maxInt(u32)) continue;
+            if (n > max_frame) return error.Protocol;
+            const s = try gpa.alloc(u8, n);
+            errdefer gpa.free(s);
+            try readAll(fd, s);
+            slot.* = s;
+        }
+        req.rows = rows;
+    }
     if (head[1] == op_stream) {
         var n_buf: [2]u8 = undefined;
         try readAll(fd, &n_buf);

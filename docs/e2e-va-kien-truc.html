@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>duck: kịch bản e2e và kiến trúc</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --bg: #fbfbfa; --muted: #6b6b6b; --line: #d9d9d6; --ok: #1f7a3d; --bad: #b42318; --hi: #2563eb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #e8e8e6; --bg: #1b1b1a; --muted: #a0a09c; --line: #3a3a38; --ok: #5fd28a; --bad: #ff8a80; --hi: #7aa7ff; }
+  }
+  body { font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--fg); background: var(--bg); margin: 0; }
+  main { max-width: 1040px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  h2 { font-size: 19px; margin: 40px 0 10px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+  p.lead { color: var(--muted); margin: 0 0 18px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; color: var(--muted); }
+  td.num { width: 56px; font-variant-numeric: tabular-nums; }
+  .st { font-weight: 600; white-space: nowrap; }
+  .st.ok { color: var(--ok); }
+  .st.bad { color: var(--bad); }
+  .st.part { color: var(--bad); }
+  code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  figure { margin: 18px 0 28px; }
+  figure svg { display: block; width: 100%; height: auto; max-width: 960px; color: var(--fg); }
+  figcaption { color: var(--muted); font-size: 14px; margin-top: 8px; }
+  .summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 14px 0 6px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .card b { display: block; font-size: 22px; }
+  .card span { color: var(--muted); font-size: 13px; }
+  ul { padding-left: 20px; }
+  @media (max-width: 640px) { .summary { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+<h1>duck: kịch bản e2e và kiến trúc</h1>
+<p class="lead">Cập nhật theo commit <code>a313a57</code> (nhánh <code>feat/duckdb-queue</code>). Kết quả lần chạy đầy đủ gần nhất: <code>-n 1</code>, 88 bước đạt; mọi FAIL nằm ở section 12 (xem mục "Đang mở").</p>
+
+<div class="summary">
+  <div class="card"><b>88</b><span>bước đạt trong lần chạy đầy đủ gần nhất (1 node)</span></div>
+  <div class="card"><b>14</b><span>so sánh truy vấn trực tiếp tới node đang lỗi (section 12)</span></div>
+  <div class="card"><b>105</b><span>unit test Zig đạt</span></div>
+</div>
+
+<h2>1. Kiến trúc</h2>
+<figure>
+<svg viewBox="0 0 960 500" role="img" aria-label="Postgres là gateway duy nhất. Extension trong Postgres gồm hook ExecutorRun định tuyến SELECT, relay đọc WAL vào hàng đợi, và dispatcher gửi lô tới từng duck-node. App chỉ nói với Postgres.">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+
+  <rect x="20" y="200" width="150" height="64" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="95" y="226" text-anchor="middle" font-size="14" font-weight="600" fill="currentColor">App</text>
+  <text x="95" y="246" text-anchor="middle" font-size="12" fill="currentColor">chỉ nói với Postgres</text>
+
+  <rect x="200" y="30" width="400" height="440" rx="10" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="216" y="54" font-size="13" font-weight="600" fill="currentColor">Postgres (gateway duy nhất)</text>
+
+  <rect x="220" y="70" width="360" height="80" rx="6" fill="none" stroke="currentColor"/>
+  <text x="240" y="96" font-size="14" font-weight="600" fill="currentColor">Hook ExecutorRun</text>
+  <text x="240" y="118" font-size="12" fill="currentColor">SELECT: route hoặc tunnel (duck.route_reads, duck.tunnel)</text>
+
+  <rect x="220" y="180" width="360" height="80" rx="6" fill="none" stroke="currentColor"/>
+  <text x="240" y="206" font-size="14" font-weight="600" fill="currentColor">Relay bgworker</text>
+  <text x="240" y="228" font-size="12" fill="currentColor">slot duck_slot, pgoutput, xác nhận LSN = min(applied)</text>
+
+  <rect x="220" y="290" width="360" height="60" rx="6" fill="none" stroke="currentColor"/>
+  <text x="240" y="316" font-size="14" font-weight="600" fill="currentColor">Schema duck_ctl</text>
+  <text x="240" y="336" font-size="12" fill="currentColor">node_status, relay_status, node_flag, scope</text>
+
+  <rect x="220" y="380" width="360" height="60" rx="6" fill="none" stroke="currentColor"/>
+  <text x="240" y="406" font-size="14" font-weight="600" fill="currentColor">YAML config + duckctl</text>
+  <text x="240" y="426" font-size="12" fill="currentColor">nodes, tunnel, queue, replicate</text>
+
+  <rect x="640" y="180" width="130" height="80" rx="6" fill="none" stroke="currentColor"/>
+  <text x="705" y="212" text-anchor="middle" font-size="14" font-weight="600" fill="currentColor">Hàng đợi</text>
+  <text x="705" y="234" text-anchor="middle" font-size="11" fill="currentColor">RAM (1 node)</text>
+  <text x="705" y="250" text-anchor="middle" font-size="11" fill="currentColor">file DuckDB (nhiều)</text>
+
+  <rect x="640" y="290" width="130" height="60" rx="6" fill="none" stroke="currentColor"/>
+  <text x="705" y="316" text-anchor="middle" font-size="14" font-weight="600" fill="currentColor">Dispatcher</text>
+  <text x="705" y="336" text-anchor="middle" font-size="11" fill="currentColor">1 luồng cho mỗi node</text>
+
+  <rect x="800" y="70" width="140" height="130" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="870" y="96" text-anchor="middle" font-size="14" font-weight="600" fill="currentColor">duck-node n1</text>
+  <text x="870" y="118" text-anchor="middle" font-size="11" fill="currentColor">hàng đợi request</text>
+  <text x="870" y="136" text-anchor="middle" font-size="11" fill="currentColor">1 luồng thực thi</text>
+  <text x="870" y="154" text-anchor="middle" font-size="11" fill="currentColor">DuckDB file</text>
+  <text x="870" y="180" text-anchor="middle" font-size="11" fill="currentColor">wire: op_query / op_stream</text>
+
+  <rect x="800" y="230" width="140" height="110" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  <text x="870" y="256" text-anchor="middle" font-size="14" font-weight="600" fill="currentColor">duck-node n2</text>
+  <text x="870" y="278" text-anchor="middle" font-size="11" fill="currentColor">cùng cấu trúc</text>
+  <text x="870" y="310" text-anchor="middle" font-size="18" fill="currentColor">…</text>
+
+  <path d="M170 232 H200 V110 H220" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="96" y="186" text-anchor="middle" font-size="12" fill="currentColor">SQL và kết quả</text>
+
+  <path d="M580 110 L800 125" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arr)"/>
+  <text x="690" y="98" text-anchor="middle" font-size="11" fill="currentColor">đọc: tới một node</text>
+
+  <path d="M580 220 H640" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="610" y="206" text-anchor="middle" font-size="11" fill="currentColor">event</text>
+
+  <path d="M705 260 V290" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="714" y="278" font-size="11" fill="currentColor">đọc theo vị trí</text>
+
+  <path d="M770 318 L800 300" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="640" y="372" font-size="11" fill="currentColor">ghi: một transaction gồm dữ liệu và _sync_offset</text>
+
+  <path d="M400 260 V290" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="408" y="278" font-size="11" fill="currentColor">trạng thái</text>
+
+  <line x1="20" y1="478" x2="60" y2="478" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="68" y="482" font-size="12" fill="currentColor">ghi: replication và dispatch</text>
+  <line x1="300" y1="478" x2="340" y2="478" stroke="currentColor" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arr)"/>
+  <text x="348" y="482" font-size="12" fill="currentColor">đọc: định tuyến tới node</text>
+</svg>
+<figcaption>Postgres là điểm vào duy nhất của app. Ghi đi qua relay, hàng đợi và dispatcher để tới các node. Đọc đi qua hook ExecutorRun và được gửi tới một node. App không bao giờ nói trực tiếp với duck-node.</figcaption>
+</figure>
+
+<h2>2. Đường đọc: route và tunnel</h2>
+<figure>
+<svg viewBox="0 0 960 290" role="img" aria-label="Đường route: node trả text từng ô, extension dựng tuple rồi mới gửi DataRow. Đường tunnel: node trả sẵn DataRow theo lô, extension chỉ chuyển byte.">
+  <defs>
+    <marker id="arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <text x="20" y="24" font-size="14" font-weight="600" fill="currentColor">Route (mặc định, duck.tunnel=off)</text>
+  <rect x="20" y="36" width="200" height="60" rx="6" fill="none" stroke="currentColor"/>
+  <text x="120" y="62" text-anchor="middle" font-size="13" fill="currentColor">node</text>
+  <text x="120" y="82" text-anchor="middle" font-size="11" fill="currentColor">trả text từng ô</text>
+  <rect x="380" y="36" width="200" height="60" rx="6" fill="none" stroke="currentColor"/>
+  <text x="480" y="62" text-anchor="middle" font-size="13" fill="currentColor">extension</text>
+  <text x="480" y="82" text-anchor="middle" font-size="11" fill="currentColor">input function, dựng tuple</text>
+  <rect x="740" y="36" width="200" height="60" rx="6" fill="none" stroke="currentColor"/>
+  <text x="840" y="62" text-anchor="middle" font-size="13" fill="currentColor">app</text>
+  <text x="840" y="82" text-anchor="middle" font-size="11" fill="currentColor">nhận DataRow</text>
+  <path d="M220 66 H380" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr2)"/>
+  <text x="300" y="58" text-anchor="middle" font-size="11" fill="currentColor">rows text, cả kết quả trong RAM</text>
+  <path d="M580 66 H740" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr2)"/>
+  <text x="660" y="58" text-anchor="middle" font-size="11" fill="currentColor">tuple, printtup</text>
+
+  <text x="20" y="150" font-size="14" font-weight="600" fill="currentColor">Tunnel (duck.tunnel=on)</text>
+  <rect x="20" y="162" width="200" height="60" rx="6" fill="none" stroke="currentColor"/>
+  <text x="120" y="188" text-anchor="middle" font-size="13" fill="currentColor">node</text>
+  <text x="120" y="208" text-anchor="middle" font-size="11" fill="currentColor">sinh DataRow theo lô</text>
+  <rect x="380" y="162" width="200" height="60" rx="6" fill="none" stroke="currentColor"/>
+  <text x="480" y="188" text-anchor="middle" font-size="13" fill="currentColor">extension</text>
+  <text x="480" y="208" text-anchor="middle" font-size="11" fill="currentColor">pq_putmessage, không decode</text>
+  <rect x="740" y="162" width="200" height="60" rx="6" fill="none" stroke="currentColor"/>
+  <text x="840" y="188" text-anchor="middle" font-size="13" fill="currentColor">app</text>
+  <text x="840" y="208" text-anchor="middle" font-size="11" fill="currentColor">nhận DataRow</text>
+  <path d="M220 192 H380" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr2)"/>
+  <text x="300" y="184" text-anchor="middle" font-size="11" fill="currentColor">lô byte DataRow</text>
+  <path d="M580 192 H740" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr2)"/>
+  <text x="660" y="184" text-anchor="middle" font-size="11" fill="currentColor">byte giữ nguyên</text>
+
+  <text x="20" y="262" font-size="12" fill="currentColor">Tunnel chỉ dùng cho node từ xa và các kiểu bool, int2/4/8, text, date, varchar không typmod. Lỗi ở batch đầu tiên sẽ rơi về route.</text>
+</svg>
+<figcaption>Hai cách trả kết quả SELECT. Tunnel bỏ bước dựng tuple trong extension, nên extension chỉ còn chuyển byte mà không giữ rows.</figcaption>
+</figure>
+
+<h2>3. Kịch bản e2e</h2>
+<p class="lead">Script <code>test/e2e.sh</code> chạy trên <code>-n N</code> node. <code>-q</code> chạy smoke (mục 1, 2, 5, 10), <code>-s "12 13"</code> chạy các section chọn.</p>
+<table>
+  <thead>
+    <tr><th>Mục</th><th>Kịch bản</th><th>Kiểm tra</th><th>Trạng thái</th></tr>
+  </thead>
+  <tbody>
+    <tr><td class="num">0</td><td>Chuẩn bị</td><td>Khởi động N node <code>duck-node</code>, token riêng từng node, file token quyền 640, hàng đợi ghi được bởi postgres.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">1</td><td>DML tới các node</td><td>insert, update và delete đều tới đủ node.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">2</td><td>DDL tới các node</td><td>thêm cột, bảng không khóa chính (REPLICA IDENTITY FULL), drop table.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">3</td><td>Đọc được định tuyến</td><td>SELECT trên bảng đã replicate đọc từ node khi <code>route_reads=on</code>, từ Postgres khi <code>off</code>.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">4</td><td>Quy tắc không định tuyến</td><td>Trong transaction đã ghi, FOR UPDATE, bảng pg_catalog đều đọc Postgres.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">5</td><td>Read-after-write</td><td>truncate lan tới node; 60 lần ghi rồi đọc đều thấy ngay.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">5b</td><td>Commit ngoài publication</td><td>Commit trên sequence không làm read-after-write treo.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">6</td><td>Rơi về Postgres</td><td>Hàm chỉ có ở Postgres và cast kiểu Postgres được chạy trên Postgres.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">7</td><td>duck_query, duck_wait_lsn</td><td>duck_query trả jsonb; duck_wait_lsn đạt với LSN đã áp và hết hạn với LSN xa.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">8</td><td>Slot tiến lên</td><td>Slot tiến lên khi mọi node đã áp.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">9</td><td>Relay dừng rồi chạy lại</td><td>Tắt <code>duck.enabled</code>: ghi vẫn thành công, bật lại thì node bắt kịp, slot tiếp tục tiến.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">10</td><td>Node chết quá hạn</td><td>Node bị giết bị đánh dấu removed; khi quay lại thì bootstrap từ snapshot Postgres, bản ghi đã xóa không còn, event tiếp tục.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">11</td><td>duckctl</td><td>Kiểm tra YAML (thiếu schema, bảng không tồn tại, file hỏng); phạm vi replicate; start, stop, restart, reload; file token cho người khác đọc bị từ chối; chế độ GUC.</td><td class="st ok">đạt</td></tr>
+    <tr><td class="num">12</td><td>Đọc: định tuyến và truy vấn thực tế</td><td>Định tuyến đúng (đếm, dòng chỉ có trên node, aggregate, khôi phục). Sau đó 14 truy vấn thực tế (BETWEEN, GROUP BY, JOIN, window, NULL, Unicode, mảng, jsonb, numeric, avg...) chạy trực tiếp trên node và so với Postgres.</td><td class="st part">đọc đạt, 14 so sánh lỗi</td></tr>
+    <tr><td class="num">13</td><td>Tunnel</td><td>Bật <code>duck.tunnel</code>: đếm, bool/NULL/unicode, tổng hợp, date khớp Postgres; cột không đủ điều kiện đi đường route.</td><td class="st ok">đạt</td></tr>
+  </tbody>
+</table>
+
+<h2>4. Đang mở</h2>
+<ul>
+  <li><b>Section 12: 14 so sánh trực tiếp tới node lỗi.</b> Node trả số liệu chưa đầy đủ (ví dụ 1000 hoặc 324 thay vì 20000) trong lúc đang áp dữ liệu. Đo timeline cho thấy <code>_sync_offset</code> đã đạt LSN commit trong khi bảng <code>e_read</code> vẫn đang được nạp lại theo bước 3000 dòng. Nghi ngờ bootstrap từ snapshot chạy chồng với luồng dispatch; chưa xác nhận. Đây là vấn đề thật của đồng bộ, có thể làm đọc qua node thấy dữ liệu chưa đầy đủ.</li>
+  <li><b>Node vẫn gom toàn bộ kết quả vào RAM</b> trước khi stream (<code>duckdb_query</code>). Chưa dùng <code>duckdb_fetch_chunk</code>.</li>
+  <li><b>Hàng đợi request</b> của node có một luồng thực thi, nên thông lượng vẫn giới hạn bởi một kết nối DuckDB.</li>
+</ul>
+</main>
+</body>
+</html>

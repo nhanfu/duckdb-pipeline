@@ -1,6 +1,7 @@
 const std = @import("std");
 const c = @import("c");
 const config = @import("../config.zig");
+const append_mod = @import("../append.zig");
 const wire = @import("wire.zig");
 const Allocator = std.mem.Allocator;
 
@@ -67,6 +68,7 @@ pub const Node = struct {
     db: c.duckdb_database = null,
     conn: c.duckdb_connection = null,
     remote: bool = false,
+    appender: bool = false,
     uri: []const u8 = "",
     token: ?[]const u8 = null,
     host: [4]u8 = .{ 0, 0, 0, 0 },
@@ -166,6 +168,7 @@ pub const Node = struct {
             n.remote = true;
             n.uri = cfg.uri;
             n.token = cfg.token;
+            n.appender = cfg.appender;
             const hp = parseHostPort(cfg.uri) orelse return error.OpenFailed;
             n.host = hp.host;
             n.port = hp.port;
@@ -222,9 +225,84 @@ pub const Node = struct {
         try self.execNode(std.fmt.bufPrint(&b, "UPDATE {s} SET lsn = {d}, stream_id = '{s}'", .{ self.offsetTable(), lsn, stream_id }) catch return error.QueryFailed);
     }
 
-    pub fn applyBatch(self: *Node, stmts: []const []const u8, lsn: u64, stream_id: []const u8) Error!void {
+    /// Gửi một khối dòng qua appender của node từ xa. Trả số dòng đã ghi.
+    pub fn appendRows(self: *Node, schema: []const u8, table: []const u8, ncols: usize, cells: []const []const ?[]const u8) Error!u64 {
+        if (!self.remote) return error.QueryFailed;
+        const fd = wire.connectTcp(self.host, self.port) catch {
+            self.setErr("không kết nối được node");
+            return error.QueryFailed;
+        };
+        defer _ = c.close(fd);
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(heap);
+        wire.encodeAppendRequest(heap, &req, self.token orelse "", schema, table, ncols, cells) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.QueryFailed;
+        wire.writeAll(fd, req.items) catch {
+            self.setErr("không gửi được dòng tới node");
+            return error.QueryFailed;
+        };
+        var f = wire.readFrame(heap, fd) catch {
+            self.setErr("không đọc được phản hồi append của node");
+            return error.QueryFailed;
+        };
+        defer f.deinit();
+        if (f.kind == wire.frame_err) {
+            self.setErr(f.payload);
+            return error.QueryFailed;
+        }
+        if (f.kind != wire.frame_end or f.payload.len != 8) return error.QueryFailed;
+        return std.mem.readInt(u64, f.payload[0..8], .big);
+    }
+
+    fn rollbackKeepError(self: *Node) void {
+        var saved: [512]u8 = undefined;
+        const msg = self.lastError();
+        const n = msg.len;
+        @memcpy(saved[0..n], msg);
+        self.exec("ROLLBACK") catch {};
+        @memcpy(self.err[0..n], saved[0..n]);
+        self.err_len = n;
+    }
+
+    fn applyAppendSegments(self: *Node, stmts: []const []const u8, apps: []const append_mod.Append, upd: []const u8) Error!void {
+        _ = self.exec("ROLLBACK") catch {};
+        try self.exec("BEGIN");
+        errdefer self.rollbackKeepError();
+        var i: usize = 0;
+        for (apps) |ap| {
+            if (ap.at > i) try self.execSegment(stmts[i..ap.at], null);
+            i = ap.at + 1;
+            if (ap.pre) |p| try self.execNode(p);
+            _ = try self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells);
+        }
+        try self.execSegment(stmts[i..], upd);
+    }
+
+    fn execSegment(self: *Node, stmts: []const []const u8, tail: ?[]const u8) Error!void {
+        var aw = std.Io.Writer.Allocating.init(heap);
+        defer aw.deinit();
+        const w = &aw.writer;
+        for (stmts) |s| {
+            w.writeAll(s) catch return error.OutOfMemory;
+            w.writeAll(";\n") catch return error.OutOfMemory;
+        }
+        if (tail) |t| {
+            w.writeAll(t) catch return error.OutOfMemory;
+            w.writeAll(";\nCOMMIT") catch return error.OutOfMemory;
+        }
+        if (aw.written().len == 0) return;
+        try self.execNode(aw.written());
+    }
+
+    pub fn applyBatch(self: *Node, stmts: []const []const u8, apps: []const append_mod.Append, lsn: u64, stream_id: []const u8) Error!void {
         var b: [300]u8 = undefined;
         const upd = std.fmt.bufPrint(&b, "UPDATE {s} SET lsn = {d}, stream_id = '{s}'", .{ self.offsetTable(), lsn, stream_id }) catch return error.QueryFailed;
+        if (self.remote and self.appender and apps.len > 0) {
+            self.applyAppendSegments(stmts, apps, upd) catch |e| {
+                self.rollbackKeepError();
+                return e;
+            };
+            return;
+        }
         if (self.remote) {
             var aw = std.Io.Writer.Allocating.init(heap);
             defer aw.deinit();
@@ -372,7 +450,7 @@ test "applyBatch commit cập nhật dữ liệu và offset cùng lúc" {
     try n.applyBatch(&.{
         "INSERT OR REPLACE INTO node.main.t VALUES (1, 'a')",
         "INSERT OR REPLACE INTO node.main.t VALUES (1, 'b')",
-    }, 99, "5-1");
+    }, &.{}, 99, "5-1");
     const off = try n.readOffset();
     try std.testing.expectEqual(@as(u64, 99), off.lsn);
     try std.testing.expectEqualStrings("5-1", off.streamId());
@@ -392,7 +470,7 @@ test "applyBatch lỗi giữa chừng rollback toàn bộ, kể cả offset" {
     try std.testing.expectError(error.QueryFailed, n.applyBatch(&.{
         "INSERT INTO node.main.t VALUES (1, 'a')",
         "INSERT INTO node.main.nonexistent VALUES (1)",
-    }, 99, "5-1"));
+    }, &.{}, 99, "5-1"));
     try std.testing.expect(n.lastError().len > 0);
     const off = try n.readOffset();
     try std.testing.expectEqual(@as(u64, 0), off.lsn);
@@ -402,7 +480,7 @@ test "applyBatch lỗi giữa chừng rollback toàn bộ, kể cả offset" {
     const t = r.text(0, 0).?;
     defer r.freeText(t);
     try std.testing.expectEqualStrings("0", t);
-    try n.applyBatch(&.{"INSERT INTO node.main.t VALUES (2, 'x')"}, 100, "6-0");
+    try n.applyBatch(&.{"INSERT INTO node.main.t VALUES (2, 'x')"}, &.{}, 100, "6-0");
 }
 
 test "NULL và lỗi cú pháp" {
@@ -528,8 +606,8 @@ test "node từ xa: UPDATE/DELETE/DDL, lô nguyên tử, offset" {
     try n.exec("CREATE SCHEMA public");
     try n.ensureOffsetTable();
     try n.exec("CREATE TABLE main.t(id INTEGER PRIMARY KEY, v VARCHAR)");
-    try n.applyBatch(&.{"INSERT INTO main.t VALUES (1, 'a'), (2, 'b')"}, 10, "1-1");
-    try n.applyBatch(&.{"UPDATE main.t SET v = 'sua' WHERE id = 1"}, 11, "1-2");
+    try n.applyBatch(&.{"INSERT INTO main.t VALUES (1, 'a'), (2, 'b')"}, &.{}, 10, "1-1");
+    try n.applyBatch(&.{"UPDATE main.t SET v = 'sua' WHERE id = 1"}, &.{}, 11, "1-2");
     var r: ResultT = .{};
     try n.query("SELECT v FROM main.t WHERE id = 1", &r);
     const t = r.text(0, 0).?;
@@ -538,7 +616,7 @@ test "node từ xa: UPDATE/DELETE/DDL, lô nguyên tử, offset" {
     try std.testing.expectError(error.QueryFailed, n.applyBatch(&.{
         "DELETE FROM main.t WHERE id = 2",
         "INSERT INTO main.khong_co VALUES (1)",
-    }, 12, "1-3"));
+    }, &.{}, 12, "1-3"));
     const off = try n.readOffset();
     try std.testing.expectEqual(@as(u64, 11), off.lsn);
     try std.testing.expectEqualStrings("1-2", off.streamId());
@@ -554,4 +632,49 @@ test "node từ xa: token sai bị từ chối ngay khi mở" {
     const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 1) });
     defer th.join();
     try std.testing.expectError(error.QueryFailed, Node.open(.{ .name = "x", .uri = "node:127.0.0.1:19502", .token = "sai" }));
+}
+
+test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì rollback và offset giữ nguyên" {
+    const nodesrv = @import("../nodesrv.zig");
+    const gpa = std.testing.allocator;
+    var srv = try nodesrv.Server.open(gpa, ":memory:", "tokn");
+    defer srv.close();
+    _ = c.duckdb_query(srv.conn, "CREATE SCHEMA main", null);
+    const lfd = try nodesrv.listen(19506);
+    defer _ = c.close(lfd);
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 20) });
+    defer th.join();
+
+    var n = try Node.open(.{ .name = "a", .uri = "node:127.0.0.1:19506", .token = "tokn", .appender = true });
+    defer n.close();
+    try n.ensureOffsetTable();
+    try n.exec("CREATE TABLE main.t(id BIGINT PRIMARY KEY, v VARCHAR)");
+    try n.exec("INSERT INTO main.t VALUES (1, 'cu')");
+
+    const cells = [_][]const ?[]const u8{ &.{ "1", "x" }, &.{ "2", null } };
+    const pre = "DELETE FROM main.t USING (VALUES (1), (2)) AS k(id) WHERE main.t.id = k.id";
+    const stmts = [_][]const u8{"INSERT OR REPLACE INTO main.t VALUES (1, 'x')"};
+    const apps = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 2, .cells = &cells, .pre = pre }};
+    try n.applyBatch(&stmts, &apps, 50, "7-1");
+    const off = try n.readOffset();
+    try std.testing.expectEqual(@as(u64, 50), off.lsn);
+    var r: ResultT = .{};
+    try n.run("SELECT count(*)::VARCHAR || ':' || (SELECT v FROM main.t WHERE id = 1) FROM main.t", &r);
+    const t = r.text(0, 0).?;
+    try std.testing.expectEqualStrings("2:x", t);
+    r.freeText(t);
+    r.deinit();
+
+    const bad_cells = [_][]const ?[]const u8{&.{ "3", "z", "thua" }};
+    const bad = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 3, .cells = &bad_cells, .pre = null }};
+    try std.testing.expectError(error.QueryFailed, n.applyBatch(&stmts, &bad, 60, "7-2"));
+    try std.testing.expect(std.mem.indexOf(u8, n.lastError(), "số cột") != null);
+    const off2 = try n.readOffset();
+    try std.testing.expectEqual(@as(u64, 50), off2.lsn);
+    var r2: ResultT = .{};
+    try n.run("SELECT count(*)::VARCHAR FROM main.t", &r2);
+    const cnt = r2.text(0, 0).?;
+    try std.testing.expectEqualStrings("2", cnt);
+    r2.freeText(cnt);
+    r2.deinit();
 }

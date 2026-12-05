@@ -7,6 +7,7 @@ pub const Node = struct {
     name: []const u8,
     uri: []const u8,
     token: ?[]const u8,
+    appender: bool = false,
 };
 
 pub const ParseError = error{ BadNode, DuplicateNode, InvalidName } || Allocator.Error;
