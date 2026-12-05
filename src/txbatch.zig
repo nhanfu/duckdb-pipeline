@@ -120,11 +120,12 @@ pub const Assembler = struct {
         return error.BadDdlRow;
     }
 
-    /// Appender chỉ nhận cột text và boolean: mảng và bytea cần câu lệnh SQL có kiểu rõ ràng.
+    /// Appender chỉ nhận các kiểu mà chuỗi text ép kiểu y hệt literal SQL: bool, int, text, varchar và mảng text.
+/// Timestamp, numeric, jsonb, bpchar... đi đường SQL để giữ đúng ngữ nghĩa.
 fn appendable(rel: pg.Relation) bool {
-    for (rel.columns) |col| switch (typemap.kindOf(col.type_oid)) {
-        .text, .boolean => {},
-        .bytea, .array => return false,
+    for (rel.columns) |col| switch (col.type_oid) {
+        16, 20, 21, 23, 25, 1043, 1009, 1015 => {},
+        else => return false,
     };
     return true;
 }
@@ -137,9 +138,9 @@ fn flushRun(self: *Assembler, ta: Allocator) Error!void {
         const cells = try ta.alloc([]const ?[]const u8, self.run_tuples.items.len);
         for (self.run_tuples.items, cells) |row, *out| {
             const line = try ta.alloc(?[]const u8, row.len);
-            for (row, line) |v, *cell| cell.* = switch (v) {
+            for (row, rel.columns, line) |v, col, *cell| cell.* = switch (v) {
                 .null => null,
-                .text => |t| t,
+                .text => |t| if (typemap.kindOf(col.type_oid) == .array) try typemap.arrayCell(ta, t) else t,
                 .unchanged, .binary => return error.BinaryUnsupported,
             };
             out.* = line;
@@ -169,7 +170,14 @@ fn flushRun(self: *Assembler, ta: Allocator) Error!void {
         try self.run.appendSlice(ta, tuple);
         self.run_rows += 1;
         self.run_rel = rel;
-        try self.run_tuples.append(ta, new);
+        const kept = try ta.alloc(pg.Value, new.len);
+        for (new, kept) |v, *dst| dst.* = switch (v) {
+            .text => |t| .{ .text = try ta.dupe(u8, t) },
+            .null => .null,
+            .unchanged => .unchanged,
+            .binary => |b| .{ .binary = try ta.dupe(u8, b) },
+        };
+        try self.run_tuples.append(ta, kept);
     }
 
     fn addInsert(self: *Assembler, ta: Allocator, rel: pg.Relation, new: pg.Tuple) Error!void {
@@ -432,4 +440,44 @@ test "INSERT liên tiếp cùng bảng được gom thành một lệnh nhiều 
     try std.testing.expect(std.mem.indexOf(u8, tx.stmts[0], "VALUES ('1', 'an'), ('2', 'binh'), ('3', NULL)") != null);
     try std.testing.expect(std.mem.startsWith(u8, tx.stmts[1], "UPDATE"));
     try std.testing.expect(std.mem.indexOf(u8, tx.stmts[2], "VALUES ('4', 'dong')") != null);
+}
+
+test "lô INSERT có cột mảng: appender nhận chuỗi list DuckDB" {
+    const a = std.testing.allocator;
+    var asm_ = Assembler.init(a, .{}, null);
+    defer asm_.deinit();
+    const arr_cols = [_]tu.Col{ .{ .name = "id", .oid = 23, .key = true }, .{ .name = "tags", .oid = 1009, .key = false } };
+    const msgs = [_][]u8{
+        try tu.begin(a, 100),
+        try tu.relation(a, 9, "public", "t", 'd', &arr_cols),
+        try tu.insert(a, 9, &.{ .{ .text = "1" }, .{ .text = "{a,\"b c\"}" } }),
+        try tu.insert(a, 9, &.{ .{ .text = "2" }, .{ .text = "{x,NULL}" } }),
+        try tu.commit(a, 120),
+    };
+    defer freeMsgs(a, &msgs);
+    const tx = (try feedAll(&asm_, a, &msgs)).?;
+    try std.testing.expectEqual(@as(usize, 1), tx.apps.len);
+    try std.testing.expectEqualStrings("['a', 'b c']", tx.apps[0].cells[0][1].?);
+    try std.testing.expectEqualStrings("['x', NULL]", tx.apps[0].cells[1][1].?);
+    try std.testing.expectEqualStrings("1", tx.apps[0].cells[0][0].?);
+}
+
+test "run INSERT giữ giá trị khi buffer thông điệp bị ghi đè trước commit" {
+    const a = std.testing.allocator;
+    var asm_ = Assembler.init(a, .{}, null);
+    defer asm_.deinit();
+    const arr_cols = [_]tu.Col{ .{ .name = "id", .oid = 23, .key = true }, .{ .name = "tags", .oid = 1009, .key = false } };
+    const msgs = [_][]u8{
+        try tu.begin(a, 100),
+        try tu.relation(a, 9, "public", "t", 'd', &arr_cols),
+        try tu.insert(a, 9, &.{ .{ .text = "1" }, .{ .text = "{p,q}" } }),
+    };
+    defer freeMsgs(a, &msgs);
+    for (msgs) |m| _ = try asm_.feed(m);
+    @memset(msgs[2], 0xAA);
+    const commit = try tu.commit(a, 120);
+    defer a.free(commit);
+    const tx = (try asm_.feed(commit)).?;
+    try std.testing.expectEqualStrings("['p', 'q']", tx.apps[0].cells[0][1].?);
+    try std.testing.expectEqualStrings("1", tx.apps[0].cells[0][0].?);
 }

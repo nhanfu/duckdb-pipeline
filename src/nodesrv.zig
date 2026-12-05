@@ -571,3 +571,27 @@ test "append upsert: khóa trùng được thay bằng staging, bảng tạm b�
     defer gpa.free(left);
     try std.testing.expectEqualStrings("0", left);
 }
+
+test "append: cột LIST nhận chuỗi list DuckDB như varchar" {
+    const gpa = std.testing.allocator;
+    var srv = try Server.open(gpa, ":memory:", "tok");
+    defer srv.close();
+    _ = c.duckdb_query(srv.conn, "CREATE TABLE l(id BIGINT, tags VARCHAR[])", null);
+    var app: c.duckdb_appender = null;
+    _ = c.duckdb_appender_create(srv.conn, null, "l", &app);
+    const cells = [_][]const u8{ "['a', 'b']", "[]", "['x', NULL]" };
+    for (cells, 0..) |cell, i| {
+        _ = c.duckdb_appender_begin_row(app);
+        var idb: [8]u8 = undefined;
+        const id = std.fmt.bufPrint(&idb, "{d}", .{i}) catch unreachable;
+        _ = c.duckdb_append_varchar_length(app, id.ptr, id.len);
+        _ = c.duckdb_append_varchar_length(app, cell.ptr, cell.len);
+        _ = c.duckdb_appender_end_row(app);
+    }
+    const st = c.duckdb_appender_flush(app);
+    _ = c.duckdb_appender_destroy(&app);
+    try std.testing.expect(st == c.DuckDBSuccess);
+    const v = try sqlCount(&srv, gpa, "SELECT array_to_string(tags, '|') FROM l ORDER BY id");
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("a|b", v[0..3]);
+}

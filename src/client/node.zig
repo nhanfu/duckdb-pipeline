@@ -271,7 +271,10 @@ pub const Node = struct {
         for (apps) |ap| {
             if (ap.at > i) try self.execSegment(stmts[i..ap.at], null);
             i = ap.at + 1;
-            _ = try self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells, ap.upsert);
+            _ = self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells, ap.upsert) catch |e| {
+                if (e == error.OutOfMemory) return e;
+                try self.execNode(stmts[ap.at]);
+            };
         }
         try self.execSegment(stmts[i..], upd);
     }
@@ -641,7 +644,7 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
     _ = c.duckdb_query(srv.conn, "CREATE SCHEMA main", null);
     const lfd = try nodesrv.listen(19506);
     defer _ = c.close(lfd);
-    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 19) });
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 20) });
     defer th.join();
 
     var n = try Node.open(.{ .name = "a", .uri = "node:127.0.0.1:19506", .token = "tokn", .appender = true });
@@ -665,8 +668,8 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
 
     const bad_cells = [_][]const ?[]const u8{&.{ "3", "z", "thua" }};
     const bad = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 3, .cells = &bad_cells, .upsert = false }};
-    try std.testing.expectError(error.QueryFailed, n.applyBatch(&stmts, &bad, 60, "7-2"));
-    try std.testing.expect(std.mem.indexOf(u8, n.lastError(), "số cột") != null);
+    const bad_stmts = [_][]const u8{"INSERT INTO main.khong_co VALUES (3, 'z', 'thua')"};
+    try std.testing.expectError(error.QueryFailed, n.applyBatch(&bad_stmts, &bad, 60, "7-2"));
     const off2 = try n.readOffset();
     try std.testing.expectEqual(@as(u64, 50), off2.lsn);
     var r2: ResultT = .{};

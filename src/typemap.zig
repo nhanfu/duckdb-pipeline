@@ -125,6 +125,15 @@ fn arrayLiteral(w: *std.Io.Writer, s: []const u8, pos: *usize) !void {
 
 pub const LiteralError = error{ InvalidArray, WriteFailed, InvalidBytea };
 
+/// Chuỗi list DuckDB (không kèm SQL) cho một mảng text của Postgres; dùng làm giá trị varchar cho appender.
+pub fn arrayCell(a: Allocator, text: []const u8) (LiteralError || Allocator.Error)![]u8 {
+    var aw = std.Io.Writer.Allocating.init(a);
+    errdefer aw.deinit();
+    var pos: usize = 0;
+    try arrayLiteral(&aw.writer, text, &pos);
+    return aw.toOwnedSlice();
+}
+
 /// Ghi literal DuckDB cho giá trị text của Postgres, theo OID kiểu cột.
 pub fn writeLiteral(w: *std.Io.Writer, oid: u32, text: []const u8) LiteralError!void {
     switch (kindOf(oid)) {
