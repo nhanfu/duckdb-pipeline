@@ -111,8 +111,7 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
                                 for (row, line) |cell, *dst| dst.* = if (cell) |t| try aa.dupe(u8, t) else null;
                                 out.* = line;
                             }
-                            const pre: ?[]const u8 = if (ap.pre) |p| try aa.dupe(u8, p) else null;
-                            try apps.append(aa, .{ .at = ap.at + base, .schema = ap.schema, .table = ap.table, .ncols = ap.ncols, .cells = cells, .pre = pre });
+                            try apps.append(aa, .{ .at = ap.at + base, .schema = ap.schema, .table = ap.table, .ncols = ap.ncols, .cells = cells, .upsert = ap.upsert });
                         }
                         new_lsn = tx.end_lsn;
                     }

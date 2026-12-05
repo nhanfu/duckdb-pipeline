@@ -145,8 +145,7 @@ fn flushRun(self: *Assembler, ta: Allocator) Error!void {
             out.* = line;
         }
         if (appendable(rel)) {
-            const pre = if (rel.replica_identity == 'd') try sqlgen.keyDelete(ta, self.ctx, rel, self.run_tuples.items) else null;
-            try self.apps.append(ta, .{ .at = at, .schema = rel.namespace, .table = rel.name, .ncols = rel.columns.len, .cells = cells, .pre = pre });
+            try self.apps.append(ta, .{ .at = at, .schema = rel.namespace, .table = rel.name, .ncols = rel.columns.len, .cells = cells, .upsert = rel.replica_identity == 'd' });
         }
         self.run = .empty;
         self.run_head = "";

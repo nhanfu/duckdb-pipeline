@@ -226,7 +226,7 @@ pub const Node = struct {
     }
 
     /// Gửi một khối dòng qua appender của node từ xa. Trả số dòng đã ghi.
-    pub fn appendRows(self: *Node, schema: []const u8, table: []const u8, ncols: usize, cells: []const []const ?[]const u8) Error!u64 {
+    pub fn appendRows(self: *Node, schema: []const u8, table: []const u8, ncols: usize, cells: []const []const ?[]const u8, upsert: bool) Error!u64 {
         if (!self.remote) return error.QueryFailed;
         const fd = wire.connectTcp(self.host, self.port) catch {
             self.setErr("không kết nối được node");
@@ -235,7 +235,7 @@ pub const Node = struct {
         defer _ = c.close(fd);
         var req: std.ArrayList(u8) = .empty;
         defer req.deinit(heap);
-        wire.encodeAppendRequest(heap, &req, self.token orelse "", schema, table, ncols, cells) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.QueryFailed;
+        wire.encodeAppendRequest(heap, &req, self.token orelse "", schema, table, ncols, cells, upsert) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.QueryFailed;
         wire.writeAll(fd, req.items) catch {
             self.setErr("không gửi được dòng tới node");
             return error.QueryFailed;
@@ -271,8 +271,7 @@ pub const Node = struct {
         for (apps) |ap| {
             if (ap.at > i) try self.execSegment(stmts[i..ap.at], null);
             i = ap.at + 1;
-            if (ap.pre) |p| try self.execNode(p);
-            _ = try self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells);
+            _ = try self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells, ap.upsert);
         }
         try self.execSegment(stmts[i..], upd);
     }
@@ -642,7 +641,7 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
     _ = c.duckdb_query(srv.conn, "CREATE SCHEMA main", null);
     const lfd = try nodesrv.listen(19506);
     defer _ = c.close(lfd);
-    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 20) });
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 19) });
     defer th.join();
 
     var n = try Node.open(.{ .name = "a", .uri = "node:127.0.0.1:19506", .token = "tokn", .appender = true });
@@ -652,9 +651,8 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
     try n.exec("INSERT INTO main.t VALUES (1, 'cu')");
 
     const cells = [_][]const ?[]const u8{ &.{ "1", "x" }, &.{ "2", null } };
-    const pre = "DELETE FROM main.t USING (VALUES (1), (2)) AS k(id) WHERE main.t.id = k.id";
     const stmts = [_][]const u8{"INSERT OR REPLACE INTO main.t VALUES (1, 'x')"};
-    const apps = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 2, .cells = &cells, .pre = pre }};
+    const apps = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 2, .cells = &cells, .upsert = true }};
     try n.applyBatch(&stmts, &apps, 50, "7-1");
     const off = try n.readOffset();
     try std.testing.expectEqual(@as(u64, 50), off.lsn);
@@ -666,7 +664,7 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
     r.deinit();
 
     const bad_cells = [_][]const ?[]const u8{&.{ "3", "z", "thua" }};
-    const bad = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 3, .cells = &bad_cells, .pre = null }};
+    const bad = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 3, .cells = &bad_cells, .upsert = false }};
     try std.testing.expectError(error.QueryFailed, n.applyBatch(&stmts, &bad, 60, "7-2"));
     try std.testing.expect(std.mem.indexOf(u8, n.lastError(), "số cột") != null);
     const off2 = try n.readOffset();

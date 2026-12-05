@@ -4,5 +4,5 @@ pub const Append = struct {
     table: []const u8,
     ncols: usize,
     cells: []const []const ?[]const u8,
-    pre: ?[]const u8 = null,
+    upsert: bool = false,
 };
