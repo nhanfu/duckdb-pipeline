@@ -1,5 +1,3 @@
--- Đối tượng SQL của hệ thống đồng bộ. Nguồn duy nhất: ext/install.sh ghép vào script extension,
--- test Zig chạy trực tiếp file này.
 
 CREATE TABLE IF NOT EXISTS public._ddl_log (
     id   bigserial PRIMARY KEY,
@@ -7,7 +5,6 @@ CREATE TABLE IF NOT EXISTS public._ddl_log (
     spec jsonb NOT NULL
 );
 
--- Mô tả bảng (cột, kiểu, khóa chính) để node DuckDB dựng lại. Bỏ cột generated vì pgoutput không gửi.
 CREATE OR REPLACE FUNCTION duck_table_spec(rel oid) RETURNS jsonb
 LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object(
@@ -26,7 +23,6 @@ LANGUAGE sql STABLE AS $$
   WHERE c.oid = rel
 $$;
 
--- Bảng không có khóa chính cần REPLICA IDENTITY FULL để update/delete có dữ liệu cũ.
 CREATE OR REPLACE FUNCTION duck_fix_replica_identity(rel oid) RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -43,7 +39,6 @@ LANGUAGE sql STABLE AS $$
   ORDER BY 1, 2
 $$;
 
--- Bảng có nằm trong phạm vi replicate (publication duck_pub) không. Event trigger chỉ ghi DDL của bảng trong phạm vi.
 CREATE OR REPLACE FUNCTION duck_in_scope(rel oid) RETURNS boolean
 LANGUAGE sql STABLE AS $$
   SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -64,7 +59,6 @@ BEGIN
     ELSIF r.object_type = 'table' AND r.command_tag = 'ALTER TABLE' AND NOT (r.objid = ANY (seen)) AND duck_in_scope(r.objid) THEN
       seen := seen || r.objid;
       relname := replace(split_part(r.object_identity, '.', 2), '"', '');
-      -- current_query() có thể chứa nhiều câu lệnh: chọn câu ALTER TABLE nhắc tới bảng này
       SELECT s INTO stmt FROM regexp_split_to_table(current_query(), ';') AS s
        WHERE s ~* '^\s*alter\s+table' AND s ~* ('\m"?' || relname || '"?\M') LIMIT 1;
       CONTINUE WHEN stmt IS NULL;
@@ -98,7 +92,6 @@ DO $$ BEGIN
   END IF;
 END $$;
 
--- Publication do phạm vi replicate (YAML) quản lý và tạo lại khi đổi phạm vi: không để nó là thành viên extension.
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
              WHERE d.classid = 'pg_publication'::regclass AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
@@ -107,6 +100,12 @@ DO $$ BEGIN
   END IF;
 END $$;
 
--- Bảng đã có sẵn mà chưa có khóa chính.
 SELECT duck_fix_replica_identity(c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_toast';
+
+CREATE SCHEMA IF NOT EXISTS duck_ctl;
+CREATE UNLOGGED TABLE IF NOT EXISTS duck_ctl.node_status(name text PRIMARY KEY, applied bigint NOT NULL DEFAULT 0,
+  seen_ms bigint NOT NULL DEFAULT 0, pos bigint NOT NULL DEFAULT 0);
+CREATE UNLOGGED TABLE IF NOT EXISTS duck_ctl.relay_status(k text PRIMARY KEY, v text NOT NULL);
+CREATE TABLE IF NOT EXISTS duck_ctl.node_flag(name text PRIMARY KEY, removed boolean NOT NULL DEFAULT false);
+CREATE TABLE IF NOT EXISTS duck_ctl.scope(k text PRIMARY KEY, v text NOT NULL);

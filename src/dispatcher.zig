@@ -1,19 +1,13 @@
-//! Dispatcher: đọc stream theo vị trí riêng của từng node, sinh câu lệnh, áp theo lô trong một
-//! transaction cùng `_sync_offset` (ADR 0002 mục 4). Vị trí chỉ tiến sau khi node commit.
 const std = @import("std");
-const event = @import("event.zig");
+const queue = @import("queue.zig");
+const bus_mod = @import("bus.zig");
 const txbatch = @import("txbatch.zig");
 const sqlgen = @import("sqlgen.zig");
 const node_mod = @import("node.zig");
-const redis_mod = @import("redis.zig");
 const Allocator = std.mem.Allocator;
 
-pub const max_id = 48;
+pub const max_id = 96;
 
-/// Worker cho một node. `Bus` và `Sink` là kiểu cấu trúc (duck typing):
-///   Bus:  readAfter(id, count) ![]event.Entry, loadRel(oid) ?[]const u8,
-///         report(node, lsn, pos, now_ms) !void
-///   Sink: readOffset() !node.Offset, applyBatch(stmts, lsn, id) !void
 pub fn Worker(comptime Bus: type, comptime Sink: type) type {
     return struct {
         const Self = @This();
@@ -25,10 +19,8 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
         asm_: txbatch.Assembler,
         batch_size: usize = 500,
         started: bool = false,
-        // vị trí đã commit trên node
         commit_buf: [max_id]u8 = undefined,
         commit_len: usize = 0,
-        // vị trí đã đọc (có thể đi trước commit khi transaction dở dang)
         read_buf: [max_id]u8 = undefined,
         read_len: usize = 0,
         lsn: u64 = 0,
@@ -42,7 +34,6 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
             return bus.loadRel(oid);
         }
 
-        /// `catalog`: tiền tố catalog của câu lệnh sinh ra (rỗng với node từ xa).
         pub fn init(gpa: Allocator, name: []const u8, bus: *Bus, sink: *Sink, catalog: []const u8) Self {
             return .{
                 .gpa = gpa,
@@ -67,27 +58,22 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
             return self.commit_buf[0..self.commit_len];
         }
 
-        /// Đọc lại trạng thái từ node (lần đầu, hoặc sau lỗi).
         pub fn resync(self: *Self) !void {
             const off = try self.sink.readOffset();
             self.lsn = off.lsn;
             const id = if (off.streamId().len == 0) "0-0" else off.streamId();
             setId(&self.commit_buf, &self.commit_len, id);
             setId(&self.read_buf, &self.read_len, id);
-            // bỏ transaction dở dang
             self.asm_.in_tx = false;
             self.started = true;
         }
 
-        /// Xử lý một lô. Trả về số entry đã đọc. Lỗi áp dụng giữ nguyên vị trí commit.
         pub fn step(self: *Self, now_ms: i64) !usize {
             if (!self.started) try self.resync();
-            // Đọc điểm an toàn TRƯỚC khi đọc stream: nếu stream đã cạn thì mọi commit <= điểm đó đã được áp.
             const safe = self.bus.safeLsn();
             const entries = try self.bus.readAfter(self.read_buf[0..self.read_len], self.batch_size);
             if (entries.len == 0) {
                 if (safe > self.lsn and !self.asm_.in_tx and now_ms - self.last_safe_write_ms >= self.safe_write_every_ms) {
-                    // WAL không thuộc publication (hoặc idle) vẫn cần được tính để read-after-write không chờ vô ích
                     try self.sink.setOffset(safe, self.commitId());
                     self.lsn = safe;
                     self.last_safe_write_ms = now_ms;
@@ -113,7 +99,6 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
                     return err;
                 };
                 if (maybe) |tx| {
-                    // đã áp rồi (replay sau khi relay đọc lại slot): bỏ qua
                     if (tx.end_lsn > new_lsn) {
                         for (tx.stmts) |s| try stmts.append(aa, try aa.dupe(u8, s));
                         new_lsn = tx.end_lsn;
@@ -136,7 +121,6 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
             return entries.len;
         }
 
-        /// Quay về vị trí commit, bỏ trạng thái dở dang: lần step sau đọc lại từ đó.
         fn discard(self: *Self) void {
             self.read_len = self.commit_len;
             @memcpy(self.read_buf[0..self.commit_len], self.commit_buf[0..self.commit_len]);
@@ -145,84 +129,14 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
     };
 }
 
-// ---------------- Bus Redis thật ----------------
-pub const RedisBus = struct {
-    main: redis_mod.Redis,
-    aux: redis_mod.Redis,
-    gpa: Allocator,
-    entries: []event.Entry = &.{},
-
-    pub fn init(gpa: Allocator, host: [:0]const u8, port: u16, timeout_ms: u32, db: u8) !RedisBus {
-        var m = try redis_mod.Redis.connectDb(gpa, host, port, timeout_ms, db);
-        errdefer m.close();
-        const x = try redis_mod.Redis.connectDb(gpa, host, port, timeout_ms, db);
-        return .{ .main = m, .aux = x, .gpa = gpa };
-    }
-
-    pub fn deinit(self: *RedisBus) void {
-        if (self.entries.len > 0) self.gpa.free(self.entries);
-        self.main.close();
-        self.aux.close();
-    }
-
-    pub fn readAfter(self: *RedisBus, id: []const u8, count: usize) ![]event.Entry {
-        if (self.entries.len > 0) self.gpa.free(self.entries);
-        self.entries = &.{};
-        var buf: [16]u8 = undefined;
-        const cnt = std.fmt.bufPrint(&buf, "{d}", .{count}) catch unreachable;
-        const reply = try self.main.command(&.{ "XREAD", "COUNT", cnt, "STREAMS", event.stream_key, id });
-        self.entries = try event.parseXread(self.gpa, reply);
-        return self.entries;
-    }
-
-    pub fn loadRel(self: *RedisBus, oid: u32) ?[]const u8 {
-        var buf: [16]u8 = undefined;
-        const k = std.fmt.bufPrint(&buf, "{d}", .{oid}) catch return null;
-        const reply = self.aux.command(&.{ "HGET", event.rel_hash, k }) catch return null;
-        return switch (reply) {
-            .bulk => |b| b,
-            else => null,
-        };
-    }
-
-    pub fn safeLsn(self: *RedisBus) u64 {
-        const r = self.aux.command(&.{ "GET", event.safe_key }) catch return 0;
-        return switch (r) {
-            .bulk => |b| if (b) |v| std.fmt.parseInt(u64, v, 10) catch 0 else 0,
-            else => 0,
-        };
-    }
-
-    pub fn isRemoved(self: *RedisBus, name: []const u8) bool {
-        const r = self.aux.command(&.{ "SISMEMBER", event.removed_set, name }) catch return false;
-        return r == .int and r.int == 1;
-    }
-
-    pub fn clearRemoved(self: *RedisBus, name: []const u8) !void {
-        _ = try self.aux.command(&.{ "SREM", event.removed_set, name });
-    }
-
-    pub fn report(self: *RedisBus, node: []const u8, lsn: u64, pos: []const u8, now_ms: i64) !void {
-        var l: [24]u8 = undefined;
-        var t: [24]u8 = undefined;
-        const ls = std.fmt.bufPrint(&l, "{d}", .{lsn}) catch unreachable;
-        const ts = std.fmt.bufPrint(&t, "{d}", .{now_ms}) catch unreachable;
-        try self.aux.queue(&.{ "HSET", event.applied_hash, node, ls });
-        try self.aux.queue(&.{ "HSET", event.seen_hash, node, ts });
-        try self.aux.queue(&.{ "HSET", event.pos_hash, node, pos });
-        _ = try self.aux.exec();
-    }
-};
-
-// ---------------- tests ----------------
 const tu = @import("testutil.zig");
 const user_cols = [_]tu.Col{ .{ .name = "id", .oid = 23, .key = true }, .{ .name = "name", .oid = 25, .key = false } };
 
 const FakeBus = struct {
     gpa: Allocator,
-    msgs: std.ArrayList([]u8) = .empty, // entry i có id "{i+1}-0"
+    msgs: std.ArrayList([]u8) = .empty,
     lsns: std.ArrayList(u64) = .empty,
-    out: std.ArrayList(event.Entry) = .empty,
+    out: std.ArrayList(queue.Entry) = .empty,
     ids: std.ArrayList([]u8) = .empty,
     rel_raw: ?[]u8 = null,
     reported_lsn: u64 = 0,
@@ -241,7 +155,7 @@ const FakeBus = struct {
         self.ids.deinit(self.gpa);
         if (self.rel_raw) |r| self.gpa.free(r);
     }
-    pub fn readAfter(self: *FakeBus, id: []const u8, count: usize) ![]event.Entry {
+    pub fn readAfter(self: *FakeBus, id: []const u8, count: usize) ![]queue.Entry {
         self.out.clearRetainingCapacity();
         for (self.ids.items) |m| self.gpa.free(m);
         self.ids.clearRetainingCapacity();
@@ -335,7 +249,6 @@ test "áp transaction, vị trí và offset tiến cùng nhau" {
     const off = try sink.n.readOffset();
     try std.testing.expectEqual(@as(u64, 200), off.lsn);
     try std.testing.expectEqualStrings("7-0", off.streamId());
-    // hết dữ liệu: chỉ heartbeat
     try std.testing.expectEqual(@as(usize, 0), try w.step(2000));
 }
 
@@ -349,9 +262,8 @@ test "replay (relay ghi lại event cũ) bị bỏ qua theo LSN" {
     var w = TestWorker.init(a, "n1", &bus, &sink, "node");
     defer w.deinit();
     _ = try w.step(1);
-    // node sửa tay để thấy replay không ghi đè
     try sink.n.exec("UPDATE node.public.users SET name = 'moi' WHERE id = 1");
-    try pushTx(a, &bus, 100, true, "1", "goc"); // cùng LSN: trùng lặp
+    try pushTx(a, &bus, 100, true, "1", "goc");
     try pushTx(a, &bus, 300, false, "3", "ba");
     _ = try w.step(2);
     var buf: [32]u8 = undefined;
@@ -373,8 +285,8 @@ test "khởi động lại tiếp tục từ _sync_offset, relation nạp qua lo
         _ = try w.step(1);
     }
     bus.rel_raw = try tu.relation(a, 7, "public", "users", 'd', &user_cols);
-    try pushTx(a, &bus, 200, false, "2", "b"); // không có Relation trong stream
-    var w2 = TestWorker.init(a, "n1", &bus, &sink, "node"); // "restart": assembler mới, không có cache
+    try pushTx(a, &bus, 200, false, "2", "b");
+    var w2 = TestWorker.init(a, "n1", &bus, &sink, "node");
     defer w2.deinit();
     _ = try w2.step(2);
     try std.testing.expectEqual(@as(u64, 2), try sink.count());
@@ -390,9 +302,9 @@ test "transaction dở dang qua nhiều lô không mất dữ liệu" {
     try pushTx(a, &bus, 100, true, "1", "a");
     var w = TestWorker.init(a, "n1", &bus, &sink, "node");
     defer w.deinit();
-    w.batch_size = 3; // cắt giữa transaction (B, R, I | C)
+    w.batch_size = 3;
     _ = try w.step(1);
-    try std.testing.expectEqual(@as(u64, 0), try sink.count()); // chưa commit
+    try std.testing.expectEqual(@as(u64, 0), try sink.count());
     try std.testing.expectEqual(@as(u64, 0), w.lsn);
     _ = try w.step(2);
     try std.testing.expectEqual(@as(u64, 1), try sink.count());
@@ -406,7 +318,7 @@ test "lỗi áp dụng: không tiến vị trí, thử lại thành công khi s�
     var sink = try newSink();
     defer sink.n.close();
     try pushTx(a, &bus, 100, true, "1", "a");
-    try sink.n.exec("DROP TABLE node.public.users"); // làm node hỏng
+    try sink.n.exec("DROP TABLE node.public.users");
     var w = TestWorker.init(a, "n1", &bus, &sink, "node");
     defer w.deinit();
     try std.testing.expectError(error.QueryFailed, w.step(1));
@@ -428,60 +340,51 @@ test "điểm an toàn: stream cạn thì offset nhảy tới đó, replay cũ v
     defer w.deinit();
     _ = try w.step(1000);
     try std.testing.expectEqual(@as(u64, 100), w.lsn);
-    // WAL không thuộc publication: relay công bố điểm an toàn 500, stream đã cạn
     bus.safe = 500;
     _ = try w.step(2000);
     try std.testing.expectEqual(@as(u64, 500), w.lsn);
     try std.testing.expectEqual(@as(u64, 500), (try sink.n.readOffset()).lsn);
     try std.testing.expectEqual(@as(u64, 500), bus.reported_lsn);
-    // relay đọc lại slot và ghi trùng một transaction cũ: bị bỏ qua vì LSN <= 500
     try sink.n.exec("UPDATE node.public.users SET name = 'sua_tay' WHERE id = 1");
     try pushTx(a, &bus, 300, true, "1", "a_cu");
     _ = try w.step(3000);
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("sua_tay", try sink.nameOf("1", &buf));
-    // chưa cạn stream (còn entry) thì không nhảy
     bus.safe = 900;
     try pushTx(a, &bus, 400, true, "2", "b");
     _ = try w.step(4000);
     try std.testing.expect(w.lsn < 900);
 }
 
-test "RedisBus: stream thật, relation qua hash, report" {
+test "Bus RAM + worker: áp transaction, báo cáo vị trí, cắt hàng đợi khi node đã áp hết" {
     const a = std.testing.allocator;
-    var bus = RedisBus.init(a, "127.0.0.1", 6379, 2000, 15) catch return error.SkipZigTest;
+    var bus = try bus_mod.Bus.init(a, null);
     defer bus.deinit();
-    var r = try redis_mod.Redis.connectDb(a, "127.0.0.1", 6379, 2000, 15);
-    defer r.close();
-    _ = try r.command(&.{ "DEL", event.stream_key, event.rel_hash, event.applied_hash, event.seen_hash, event.pos_hash });
-    defer _ = r.command(&.{ "DEL", event.stream_key, event.rel_hash, event.applied_hash, event.seen_hash, event.pos_hash }) catch {};
-
     const rel = try tu.relation(a, 7, "public", "users", 'd', &user_cols);
     defer a.free(rel);
-    _ = try r.command(&.{ "HSET", event.rel_hash, "7", rel });
+    try bus.setRel(7, rel);
     const msgs = [_][]u8{
         try tu.begin(a, 100),
-        try tu.insert(a, 7, &.{ .{ .text = "1" }, .{ .text = "redis" } }),
+        try tu.insert(a, 7, &.{ .{ .text = "1" }, .{ .text = "bus" } }),
         try tu.commit(a, 100),
     };
     defer for (msgs) |m| a.free(m);
-    for (msgs) |m| {
-        var aw = std.Io.Writer.Allocating.init(a);
-        defer aw.deinit();
-        try event.encodeXadd(&aw.writer, 100, m);
-        try r.queueRaw(aw.written());
-    }
-    _ = try r.exec();
+    for (msgs) |m| try bus.push(100, m);
+    try bus.flush();
 
     var sink = try newSink();
     defer sink.n.close();
-    const W = Worker(RedisBus, MemSink);
+    const W = Worker(bus_mod.Bus, MemSink);
     var w = W.init(a, "n1", &bus, &sink, "node");
     defer w.deinit();
     try std.testing.expectEqual(@as(usize, 3), try w.step(5000));
     try std.testing.expectEqual(@as(u64, 1), try sink.count());
-    const ap = try r.command(&.{ "HGET", event.applied_hash, "n1" });
-    try std.testing.expectEqualStrings("100", ap.bulk.?);
-    const seen = try r.command(&.{ "HGET", event.seen_hash, "n1" });
-    try std.testing.expectEqualStrings("5000", seen.bulk.?);
+    const nodes = try bus.readNodes(a);
+    defer {
+        bus_mod.Bus.freeNodes(a, nodes);
+        a.free(nodes);
+    }
+    try std.testing.expectEqual(@as(u64, 100), nodes[0].applied);
+    try std.testing.expectEqual(@as(i64, 5000), nodes[0].last_seen_ms);
+    try std.testing.expectEqual(@as(usize, 0), bus.q.backlog());
 }

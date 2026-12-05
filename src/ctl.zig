@@ -1,11 +1,7 @@
-//! Logic của `duckctl`: điều khiển extension (start/stop, nạp/đọc lại cấu hình) qua SQL tới Postgres.
-//! Tách khỏi `cli.zig` để kiểm thử được phần phân tích tham số và dựng câu lệnh.
 const std = @import("std");
 const c = @import("c");
 const appconfig = @import("appconfig.zig");
 const scope = @import("scope.zig");
-const redis_mod = @import("redis.zig");
-const event = @import("event.zig");
 const lsn_mod = @import("lsn.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -15,7 +11,6 @@ pub const Cmd = enum { check, load, reload, start, stop, restart, status, help }
 pub const Options = struct {
     cmd: Cmd,
     config: []const u8 = "duck.yaml",
-    /// Số giây chờ worker dừng/cấu hình được áp.
     wait_s: u32 = 15,
 };
 
@@ -73,7 +68,6 @@ pub fn parseArgs(args: []const []const u8, default_config: ?[]const u8) ArgError
     return o;
 }
 
-/// Dựng literal chuỗi SQL (nhân đôi dấu nháy đơn).
 pub fn sqlLiteral(a: Allocator, s: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -118,7 +112,6 @@ pub const Ctl = struct {
         const ci = try app.conninfo(self.a);
         defer self.a.free(ci);
         const pg = scope.Pg.connect(ci) catch {
-            // lý do thật nằm trong PQerrorMessage của kết nối hỏng
             const conn = c.PQconnectdb(ci.ptr);
             defer if (conn) |cn| c.PQfinish(cn);
             const m = if (conn) |cn| std.mem.trim(u8, std.mem.span(c.PQerrorMessage(cn)), " \n") else "?";
@@ -150,7 +143,6 @@ pub const Ctl = struct {
         if (r) |x| self.a.free(x) else return self.fail("extension duck chưa được tạo trong database '{s}' (CREATE EXTENSION duck)", .{app.database});
     }
 
-    /// Chờ `SHOW name` bằng `want` (so khớp chính xác). Dùng cùng một kết nối: GUC cập nhật sau SIGHUP.
     fn waitGuc(self: Ctl, pg: scope.Pg, name: []const u8, want: []const u8, secs: u32) Error!void {
         var left: u32 = secs * 10 + 1;
         while (left > 0) : (left -= 1) {
@@ -182,12 +174,15 @@ pub const Ctl = struct {
                 try o.writeAll(")\n");
             } else try o.print("  schema   : {s} (tất cả bảng)\n", .{s.name});
         }
-        try o.print("  redis    : {s}:{d} db {d}\n", .{ app.redis_host, app.redis_port, app.redis_db });
+        if (app.nodes.len > 1) {
+            try o.print("  queue    : {s}\n", .{app.queue_path orelse "(thiếu queue.path)"});
+        } else {
+            try o.writeAll("  queue    : trong RAM (một node)\n");
+        }
         for (app.nodes) |n| try o.print("  node     : {s} -> {s}\n", .{ n.name, n.uri });
         if (app.nodes.len == 0) try o.writeAll("  node     : (chưa khai báo)\n");
     }
 
-    // ---------------- lệnh ----------------
     pub fn check(self: Ctl, path: []const u8) Error!void {
         var app = try self.loadApp(path);
         defer app.deinit();
@@ -195,7 +190,6 @@ pub const Ctl = struct {
         self.describe(&app) catch {};
     }
 
-    /// Kiểm tra cú pháp rồi thử áp publication (ROLLBACK) để bắt schema/bảng không tồn tại.
     fn verify(self: Ctl, path: []const u8, app: *const appconfig.App, pg: scope.Pg) Error!void {
         _ = path;
         try self.requireExtension(pg, app);
@@ -326,37 +320,32 @@ pub const Ctl = struct {
             }
         }
         try self.out.writeByte('\n');
-        self.nodeStatus(&app) catch |e| switch (e) {
+        self.nodeStatus(pg) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => try self.out.print("{s:<24} không đọc được từ Redis ({s}:{d})\n", .{ "node", app.redis_host, app.redis_port }),
+            else => try self.out.print("{s:<24} không đọc được bảng duck_ctl\n", .{"node"}),
         };
     }
 
-    fn nodeStatus(self: Ctl, app: *const appconfig.App) !void {
-        const host = try self.a.dupeSentinel(u8, app.redis_host, 0);
-        defer self.a.free(host);
-        var r = try redis_mod.Redis.connectDb(self.a, host, app.redis_port, 3000, app.redis_db);
-        defer r.close();
+    fn nodeStatus(self: Ctl, pg: scope.Pg) !void {
         const now_ms = @import("relay.zig").nowMs();
-        for (app.nodes) |n| {
-            const ap = try r.command(&.{ "HGET", event.applied_hash, n.name });
-            var applied: ?[]const u8 = null;
+        if (try pg.scalar(self.a, "SELECT v FROM duck_ctl.relay_status WHERE k = 'confirmed'")) |cf| {
+            defer self.a.free(cf);
+            try self.out.print("{s:<24} {s}\n", .{ "slot đã xác nhận", cf });
+        }
+        const r = c.PQexec(pg.conn, "SELECT s.name, s.applied, s.seen_ms, coalesce(f.removed, false) FROM duck_ctl.node_status s LEFT JOIN duck_ctl.node_flag f USING (name) ORDER BY s.name") orelse return error.PgQueryFailed;
+        defer c.PQclear(r);
+        if (c.PQresultStatus(r) != c.PGRES_TUPLES_OK) return error.PgQueryFailed;
+        for (0..@intCast(c.PQntuples(r))) |i| {
+            const row: c_int = @intCast(i);
+            const name = std.mem.span(c.PQgetvalue(r, row, 0));
+            const applied = std.fmt.parseInt(u64, std.mem.span(c.PQgetvalue(r, row, 1)), 10) catch 0;
+            const seen = std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(r, row, 2)), 10) catch 0;
+            const removed = std.mem.span(c.PQgetvalue(r, row, 3))[0] == 't';
             var lsnbuf: [32]u8 = undefined;
-            if (ap == .bulk) if (ap.bulk) |b| {
-                const v = std.fmt.parseInt(u64, b, 10) catch 0;
-                applied = lsn_mod.format(&lsnbuf, v);
-            };
-            const sn = try r.command(&.{ "HGET", event.seen_hash, n.name });
-            var age: i64 = -1;
-            if (sn == .bulk) if (sn.bulk) |b| {
-                const t = std.fmt.parseInt(i64, b, 10) catch 0;
-                if (t > 0) age = @divTrunc(now_ms - t, 1000);
-            };
-            const rm = try r.command(&.{ "SISMEMBER", event.removed_set, n.name });
-            const removed = rm == .int and rm.int == 1;
+            const age: i64 = if (seen > 0) @divTrunc(now_ms - seen, 1000) else -1;
             try self.out.print("node {s:<19} applied={s} seen={d}s trước{s}\n", .{
-                n.name,
-                applied orelse "(chưa báo cáo)",
+                name,
+                if (applied > 0) lsn_mod.format(&lsnbuf, applied) else "(chưa báo cáo)",
                 age,
                 if (removed) " ĐÃ BỊ LOẠI (chờ dựng lại)" else "",
             });
@@ -377,7 +366,6 @@ pub fn dispatch(ctl: Ctl, o: Options) Error!void {
     }
 }
 
-// ---------------- tests ----------------
 test "phân tích tham số" {
     const o = try parseArgs(&.{ "-c", "/etc/duck.yaml", "reload" }, null);
     try std.testing.expectEqual(Cmd.reload, o.cmd);

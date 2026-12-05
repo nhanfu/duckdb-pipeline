@@ -1,12 +1,12 @@
 # duck
 
-Đồng bộ Postgres -> DuckDB, viết bằng Zig. Postgres là nguồn sự thật, Redis stream là bus, mỗi node DuckDB (qua Quack) là bản chiếu để đọc.
-Thiết kế: `docs/adr/0002-postgres-source-redis-bus.md`. Phát hiện khi triển khai: `docs/adr/0003-implementation-notes.md`.
+Đồng bộ Postgres -> DuckDB, viết bằng Zig. Postgres là nguồn sự thật, hàng đợi là file DuckDB (hoặc RAM khi chỉ có một node), mỗi node DuckDB (qua Quack) là bản chiếu để đọc.
+Thiết kế: `docs/adr/0002-postgres-source-redis-bus.md`, thay bus Redis bằng hàng đợi DuckDB: `docs/adr/0005-duckdb-queue.md`. Phát hiện khi triển khai: `docs/adr/0003-implementation-notes.md`.
 
 ## Module (`src/`)
-- Lõi: `lsn`, `pgoutput` (giải mã B/C/R/I/U/D/T), `typemap`, `sqlgen`, `ddl`, `txbatch` (ghép giao dịch), `resp`, `redis`, `event`, `ack`, `config`.
-- Chạy: `relay` (slot -> XADD, xác nhận slot = min(applied)), `dispatcher` (stream -> node, một batch + `_sync_offset` một transaction), `node` (DuckDB local hoặc `quack:`), `bootstrap` (snapshot REPEATABLE READ), `pipeline` (vòng chạy + test e2e).
-- Cấu hình và điều khiển: `yaml` (bộ phân tích tối thiểu), `appconfig` (file YAML -> cấu hình, publication), `scope` (áp phạm vi lên Postgres và Redis), `ctl` (lệnh của `duckctl`).
+- Lõi: `lsn`, `pgoutput` (giải mã B/C/R/I/U/D/T), `typemap`, `sqlgen`, `ddl`, `txbatch` (ghép giao dịch), `ack`, `config`.
+- Chạy: `queue` (hàng đợi: file DuckDB hoặc RAM), `bus` (hàng đợi + trạng thái node + bảng `duck_ctl`), `relay` (slot -> hàng đợi, xác nhận slot = min(applied)), `dispatcher` (hàng đợi -> node, một batch + `_sync_offset` một transaction), `node` (DuckDB local hoặc `quack:`), `bootstrap` (snapshot REPEATABLE READ), `pipeline` (vòng chạy + test e2e).
+- Cấu hình và điều khiển: `yaml` (bộ phân tích tối thiểu), `appconfig` (file YAML -> cấu hình, publication), `scope` (áp phạm vi lên Postgres và `duck_ctl`), `ctl` (lệnh của `duckctl`).
 - Đọc: `route` (phân loại câu lệnh, chờ LSN, pool), `ext` (hàm xuất cho C).
 - `duck_objects.sql`: `_ddl_log`, `duck_table_spec`, event trigger, publication. Nguồn duy nhất cho script extension và test.
 - `ext/duck.c`: shim C (GUC, bgworker relay + dispatcher, ExecutorRun hook, `duck_query`, `duck_wait_lsn`, `duck_last_commit_lsn`).
@@ -14,7 +14,7 @@ Thiết kế: `docs/adr/0002-postgres-source-redis-bus.md`. Phát hiện khi tri
 ## Build và test
 ```
 zig build                           # duckctl -> zig-out/bin/duckctl
-zig build test                      # 96 test, cần Postgres (db duck_test), Redis (db 15), libduckdb
+zig build test                      # cần Postgres (db duck_test) cho test e2e, libduckdb; không cần Redis
 ext/install.sh                      # build duck.so, cài script extension 0.2 (và nâng cấp 0.1 -> 0.2)
 test/e2e.sh                         # end-to-end trên hệ thống chạy thật (mục 11 kiểm thử duckctl)
 ```
@@ -47,9 +47,10 @@ Không đặt `duck.config_file` thì extension dùng các GUC `duck.*` như tr�
 ## Cấu hình
 `shared_preload_libraries='duck'`, `wal_level=logical`, rồi `CREATE EXTENSION duck`. GUC:
 `config_file`, `config_generation`, `enabled`, `autostart` (do `duckctl` quản lý), `slot`, `publication`, `wait_timeout_ms`, `route_reads`;
-khi không dùng YAML: `redis_host`, `redis_port`, `redis_db`, `conninfo`, `nodes` (`name=uri#token,...`), `extension_dir`, `node_timeout_s`.
+khi không dùng YAML: `queue_path` (bắt buộc khi có nhiều node), `conninfo`, `nodes` (`name=uri#token,...`), `extension_dir`, `node_timeout_s`.
+YAML: `queue: { path: ... }`, bắt buộc khi có nhiều node; một node thì hàng đợi nằm trong RAM.
 
-Môi trường: Zig 0.17.1 (`/opt/zig`), Postgres 18, Redis 8 (AOF everysec, noeviction), hiredis, libduckdb v2.0.1 (`/opt/duckdb`).
+Môi trường: Zig 0.17.1 (`/opt/zig`), Postgres 18, libduckdb v2.0.1 (`/opt/duckdb`).
 
 ## Giấy phép
 Miễn phí cho nghiên cứu, phát triển, thử nghiệm; dùng cho doanh nghiệp (production, dịch vụ cho bên thứ ba) cần giấy phép thương mại. Xem `LICENSE`.

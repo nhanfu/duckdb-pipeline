@@ -1,6 +1,6 @@
 # ADR 0002: Postgres là nguồn sự thật, Redis là bus sự kiện, relay đưa thay đổi sang các node
 
-- **Trạng thái:** Accepted
+- **Trạng thái:** Accepted; phần Redis làm bus được thay bởi [ADR 0005](0005-duckdb-queue.md) (2026-12-05)
 - **Ngày:** 2026-12-04
 - **Thay thế:** ADR 0001 (Redis là nguồn sự thật, producer ghi qua Lua, hàng đợi retry của producer là đường ghi chính)
 

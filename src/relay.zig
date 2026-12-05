@@ -1,13 +1,8 @@
-//! Relay: nhận thay đổi từ replication slot (pgoutput), đẩy vào stream `events` của Redis,
-//! và chỉ xác nhận LSN về Postgres khi mọi node hoạt động đã áp xong (ADR 0002 mục 2).
 const std = @import("std");
 const c = @import("c");
 const ack = @import("ack.zig");
-const event = @import("event.zig");
-const redis_mod = @import("redis.zig");
 const Allocator = std.mem.Allocator;
 
-// ---------------- giao thức streaming replication ----------------
 pub const Copy = union(enum) {
     xlog: struct { wal_start: u64, wal_end: u64, payload: []const u8 },
     keepalive: struct { wal_end: u64, reply_requested: bool },
@@ -37,7 +32,6 @@ pub fn parseCopy(buf: []const u8) ProtoError!Copy {
     }
 }
 
-/// Standby status update ('r'): written, flushed, applied, thời gian (µs từ 2000-01-01), reply.
 pub fn encodeStatus(out: *[34]u8, written: u64, flushed: u64, applied: u64, pg_now_us: i64, reply: bool) []u8 {
     out[0] = 'r';
     std.mem.writeInt(u64, out[1..9], written, .big);
@@ -62,18 +56,13 @@ pub fn nowMs() i64 {
     return @as(i64, ts.tv_sec) * 1000 + @divTrunc(@as(i64, ts.tv_nsec), 1_000_000);
 }
 
-// ---------------- logic relay ----------------
-/// `Bus` cần: push(lsn, msg) !void, setRel(oid, raw) !void, flush() !void.
 pub fn Relay(comptime Bus: type) type {
     return struct {
         const Self = @This();
         bus: *Bus,
         in_tx: bool = false,
-        /// end_lsn của commit cuối cùng đã đưa vào Redis.
         last_commit: u64 = 0,
-        /// LSN lớn nhất mà server báo đã gửi tới.
         wal_end: u64 = 0,
-        /// LSN đã xác nhận về Postgres (đơn điệu tăng).
         confirmed: u64 = 0,
         pending: usize = 0,
         flush_every: usize = 256,
@@ -82,7 +71,6 @@ pub fn Relay(comptime Bus: type) type {
             return .{ .bus = bus };
         }
 
-        /// Xử lý một CopyData. Trả về true nếu server yêu cầu phản hồi ngay.
         pub fn handle(self: *Self, buf: []const u8) !bool {
             const m = try parseCopy(buf);
             switch (m) {
@@ -104,7 +92,7 @@ pub fn Relay(comptime Bus: type) type {
                             if (x.payload.len >= 5) try self.bus.setRel(std.mem.readInt(u32, x.payload[1..5], .big), x.payload);
                         },
                         'I', 'U', 'D', 'T' => {},
-                        else => return false, // Origin, Type, Message: không cần
+                        else => return false,
                     }
                     const lsn = if (tag == 'C') self.last_commit else x.wal_start;
                     try self.bus.push(lsn, x.payload);
@@ -121,19 +109,15 @@ pub fn Relay(comptime Bus: type) type {
             self.pending = 0;
         }
 
-        /// Điểm an toàn: mọi commit có LSN <= kết quả đã nằm trong Redis (không còn dữ liệu chờ, không giữa transaction).
-        /// Node đã rút cạn stream có thể coi mình đã áp tới đó, kể cả khi phần WAL đó không thuộc publication.
         pub fn safePoint(self: *const Self) ?u64 {
             if (self.pending != 0 or self.in_tx) return null;
             return @max(self.wal_end, self.last_commit);
         }
 
-        /// LSN được phép báo `flushed` cho Postgres. Không xác nhận khi còn dữ liệu chưa vào Redis.
         pub fn confirmable(self: *Self, nodes: []const ack.NodeState, now_ms: i64, timeout_ms: i64) u64 {
             if (self.pending == 0) {
                 if (ack.confirmLsn(nodes, now_ms, timeout_ms, self.last_commit)) |cl| {
                     var v = cl;
-                    // mọi commit đã được áp và không có transaction dở dang: WAL không thuộc publication cũng được bỏ
                     if (cl >= self.last_commit and !self.in_tx) v = @max(cl, self.wal_end);
                     self.confirmed = @max(self.confirmed, v);
                 }
@@ -143,113 +127,6 @@ pub fn Relay(comptime Bus: type) type {
     };
 }
 
-// ---------------- bus Redis ----------------
-pub const RedisRelayBus = struct {
-    r: redis_mod.Redis,
-    gpa: Allocator,
-    trim_margin_ms: i64 = 60_000,
-
-    pub fn init(gpa: Allocator, host: [:0]const u8, port: u16, timeout_ms: u32, db: u8) !RedisRelayBus {
-        return .{ .r = try redis_mod.Redis.connectDb(gpa, host, port, timeout_ms, db), .gpa = gpa };
-    }
-    pub fn deinit(self: *RedisRelayBus) void {
-        self.r.close();
-    }
-
-    pub fn push(self: *RedisRelayBus, lsn: u64, msg: []const u8) !void {
-        var aw = std.Io.Writer.Allocating.init(self.gpa);
-        defer aw.deinit();
-        try event.encodeXadd(&aw.writer, lsn, msg);
-        try self.r.queueRaw(aw.written());
-    }
-
-    pub fn setRel(self: *RedisRelayBus, oid: u32, raw: []const u8) !void {
-        var b: [16]u8 = undefined;
-        const k = std.fmt.bufPrint(&b, "{d}", .{oid}) catch unreachable;
-        try self.r.queue(&.{ "HSET", event.rel_hash, k, raw });
-    }
-
-    pub fn flush(self: *RedisRelayBus) !void {
-        if (self.r.queued == 0) return;
-        _ = try self.r.exec();
-    }
-
-    /// Đọc trạng thái mọi node từ Redis. Giải phóng bằng `freeNodes`.
-    pub fn readNodes(self: *RedisRelayBus, a: Allocator) ![]ack.NodeState {
-        try self.flush();
-        const applied = try self.r.command(&.{ "HGETALL", event.applied_hash });
-        var list: std.ArrayList(ack.NodeState) = .empty;
-        errdefer freeNodes(a, list.items);
-        errdefer list.deinit(a);
-        const items = switch (applied) {
-            .array => |x| x orelse &[_]redis_mod.resp.Reply{},
-            else => return error.RedisError,
-        };
-        var i: usize = 0;
-        while (i + 1 < items.len) : (i += 2) {
-            const name = switch (items[i]) {
-                .bulk => |b| b orelse continue,
-                else => continue,
-            };
-            const lsn = switch (items[i + 1]) {
-                .bulk => |b| std.fmt.parseInt(u64, b orelse "0", 10) catch 0,
-                else => 0,
-            };
-            try list.append(a, .{ .name = try a.dupe(u8, name), .applied = lsn, .last_seen_ms = 0 });
-        }
-        for (list.items) |*n| {
-            const s = try self.r.command(&.{ "HGET", event.seen_hash, n.name });
-            if (s == .bulk) if (s.bulk) |b| {
-                n.last_seen_ms = std.fmt.parseInt(i64, b, 10) catch 0;
-            };
-            const rm = try self.r.command(&.{ "SISMEMBER", event.removed_set, n.name });
-            n.removed = rm == .int and rm.int == 1;
-        }
-        return list.toOwnedSlice(a);
-    }
-
-    pub fn freeNodes(a: Allocator, nodes: []ack.NodeState) void {
-        for (nodes) |n| a.free(n.name);
-    }
-
-    pub fn markRemoved(self: *RedisRelayBus, name: []const u8) !void {
-        _ = try self.r.command(&.{ "SADD", event.removed_set, name });
-    }
-
-    pub fn setSafe(self: *RedisRelayBus, lsn: u64) !void {
-        var b: [24]u8 = undefined;
-        const s = std.fmt.bufPrint(&b, "{d}", .{lsn}) catch unreachable;
-        _ = try self.r.command(&.{ "SET", event.safe_key, s });
-    }
-
-    pub fn setConfirmed(self: *RedisRelayBus, lsn: u64) !void {
-        var b: [24]u8 = undefined;
-        const s = std.fmt.bufPrint(&b, "{d}", .{lsn}) catch unreachable;
-        _ = try self.r.command(&.{ "SET", event.confirmed_key, s });
-    }
-
-    /// Cắt stream: bỏ entry cũ hơn vị trí nhỏ nhất của node hoạt động, trừ biên an toàn thời gian.
-    pub fn trim(self: *RedisRelayBus, a: Allocator, nodes: []const ack.NodeState, now_ms: i64, timeout_ms: i64) !void {
-        var ids: std.ArrayList(?[]const u8) = .empty;
-        defer ids.deinit(a);
-        var any = false;
-        for (nodes) |n| {
-            if (!ack.isActive(n, now_ms, timeout_ms)) continue;
-            any = true;
-            const p = try self.r.command(&.{ "HGET", event.pos_hash, n.name });
-            try ids.append(a, if (p == .bulk) (if (p.bulk) |b| try a.dupe(u8, b) else null) else null);
-        }
-        defer for (ids.items) |m| if (m) |s| a.free(s);
-        if (!any) return;
-        const min = ack.trimBefore(ids.items) orelse return;
-        if (min.ms <= @as(u64, @intCast(self.trim_margin_ms))) return;
-        var b: [48]u8 = undefined;
-        const id = std.fmt.bufPrint(&b, "{d}-0", .{min.ms - @as(u64, @intCast(self.trim_margin_ms))}) catch unreachable;
-        _ = try self.r.command(&.{ "XTRIM", event.stream_key, "MINID", "~", id });
-    }
-};
-
-// ---------------- phiên replication qua libpq ----------------
 fn bufZ(buf: []u8, comptime fmt: []const u8, args: anytype) error{NoSpaceLeft}![:0]const u8 {
     const s = try std.fmt.bufPrint(buf, fmt ++ "\x00", args);
     return s[0 .. s.len - 1 :0];
@@ -337,7 +214,6 @@ pub const Session = struct {
 
     pub const Next = union(enum) { data: []const u8, none, ended };
 
-    /// Lấy một CopyData nếu có. Dữ liệu hợp lệ đến lần gọi `next` kế tiếp.
     pub fn next(self: *Session) SessionError!Next {
         self.freeCur();
         var p: [*c]u8 = null;
@@ -362,7 +238,6 @@ pub const Session = struct {
     }
 };
 
-// ---------------- tests ----------------
 const tu = @import("testutil.zig");
 
 fn xlog(a: Allocator, start: u64, payload: []const u8) ![]u8 {
@@ -426,7 +301,7 @@ const FakeBus = struct {
         self.rels += 1;
     }
     pub fn flush(self: *FakeBus) !void {
-        if (self.fail_flush) return error.RedisDown;
+        if (self.fail_flush) return error.QueueDown;
         self.flushes += 1;
     }
 };
@@ -457,7 +332,7 @@ test "relay đẩy B R I C vào bus, lưu Relation, commit dùng end_lsn" {
     try std.testing.expectEqual(@as(u64, 120), bus.pushed.items[3]);
     try std.testing.expectEqual(@as(u64, 120), r.last_commit);
     try std.testing.expect(!r.in_tx);
-    try std.testing.expect(r.pending == 4); // chưa flush: vòng lặp flush lúc rảnh
+    try std.testing.expect(r.pending == 4);
     try r.flushBus();
     try std.testing.expectEqual(@as(usize, 0), r.pending);
     try std.testing.expectEqual(@as(usize, 1), bus.flushes);
@@ -481,7 +356,7 @@ test "relay bỏ qua message lạ và báo yêu cầu phản hồi từ keepaliv
     try std.testing.expectEqual(@as(u64, 999), r.wal_end);
 }
 
-test "lỗi Redis được báo, không coi là đã đẩy" {
+test "lỗi hàng đợi được báo, không coi là đã đẩy" {
     const a = std.testing.allocator;
     var bus = FakeBus{ .gpa = a, .fail_flush = true };
     defer bus.deinit();
@@ -496,9 +371,8 @@ test "lỗi Redis được báo, không coi là đã đẩy" {
     const x2 = try xlog(a, 2, cm);
     defer a.free(x2);
     _ = try r.handle(x2);
-    try std.testing.expectError(error.RedisDown, r.flushBus());
+    try std.testing.expectError(error.QueueDown, r.flushBus());
     try std.testing.expect(r.pending > 0);
-    // không được xác nhận khi còn dữ liệu chưa vào Redis
     const nodes = [_]ack.NodeState{.{ .name = "a", .applied = 40, .last_seen_ms = 1 }};
     try std.testing.expectEqual(@as(u64, 0), r.confirmable(&nodes, 1, 100));
 }
@@ -535,72 +409,17 @@ test "confirmable: chỉ xác nhận tới min applied, nhảy tới wal_end khi
         .{ .name = "b", .applied = 100, .last_seen_ms = 1000 },
     };
     try std.testing.expectEqual(@as(u64, 150), r.confirmable(&caught_up, 1000, 500));
-    // không bao giờ lùi
     try std.testing.expectEqual(@as(u64, 150), r.confirmable(&nodes_behind, 1000, 500));
-    // đang giữa transaction thì không nhảy tới wal_end
     var r2 = Relay(FakeBus).init(&bus);
     r2.last_commit = 100;
     r2.wal_end = 150;
     r2.in_tx = true;
     try std.testing.expectEqual(@as(u64, 100), r2.confirmable(&caught_up, 1000, 500));
-    // không có node hoạt động: không xác nhận
     var r3 = Relay(FakeBus).init(&bus);
     r3.last_commit = 100;
     try std.testing.expectEqual(@as(u64, 0), r3.confirmable(&.{}, 1000, 500));
 }
 
-test "RedisRelayBus: XADD pipeline, nodes, removed, trim" {
-    const a = std.testing.allocator;
-    var bus = RedisRelayBus.init(a, "127.0.0.1", 6379, 2000, 15) catch return error.SkipZigTest;
-    defer bus.deinit();
-    const keys = [_][]const u8{ event.stream_key, event.rel_hash, event.applied_hash, event.seen_hash, event.removed_set, event.pos_hash, event.confirmed_key, event.safe_key };
-    for (keys) |k| _ = try bus.r.command(&.{ "DEL", k });
-    defer for (keys) |k| {
-        _ = bus.r.command(&.{ "DEL", k }) catch {};
-    };
-
-    try bus.push(10, "m1");
-    try bus.push(20, "m2");
-    try bus.setRel(7, "relraw");
-    try bus.flush();
-    const len = try bus.r.command(&.{ "XLEN", event.stream_key });
-    try std.testing.expectEqual(@as(i64, 2), len.int);
-    const rel = try bus.r.command(&.{ "HGET", event.rel_hash, "7" });
-    try std.testing.expectEqualStrings("relraw", rel.bulk.?);
-
-    _ = try bus.r.command(&.{ "HSET", event.applied_hash, "n1", "100", "n2", "50" });
-    _ = try bus.r.command(&.{ "HSET", event.seen_hash, "n1", "1000", "n2", "900" });
-    try bus.markRemoved("n2");
-    const nodes = try bus.readNodes(a);
-    defer {
-        RedisRelayBus.freeNodes(a, nodes);
-        a.free(nodes);
-    }
-    try std.testing.expectEqual(@as(usize, 2), nodes.len);
-    for (nodes) |n| {
-        if (std.mem.eql(u8, n.name, "n1")) {
-            try std.testing.expectEqual(@as(u64, 100), n.applied);
-            try std.testing.expect(!n.removed);
-        } else {
-            try std.testing.expect(n.removed);
-        }
-    }
-    try bus.setSafe(777);
-    const sf = try bus.r.command(&.{ "GET", event.safe_key });
-    try std.testing.expectEqualStrings("777", sf.bulk.?);
-    try bus.setConfirmed(100);
-    const cf = try bus.r.command(&.{ "GET", event.confirmed_key });
-    try std.testing.expectEqualStrings("100", cf.bulk.?);
-
-    // trim: n1 ở vị trí 5000-0, biên 1000ms -> MINID 4000-0; entry id thật (~hiện tại) không bị xóa
-    _ = try bus.r.command(&.{ "HSET", event.pos_hash, "n1", "5000-0" });
-    bus.trim_margin_ms = 1000;
-    try bus.trim(a, nodes, 1000, 500);
-    const len2 = try bus.r.command(&.{ "XLEN", event.stream_key });
-    try std.testing.expectEqual(@as(i64, 2), len2.int);
-}
-
-// ---- thử nghiệm với Postgres thật (bỏ qua nếu không kết nối được) ----
 const pg_conninfo = "dbname=duck_test replication=database";
 
 fn pgAvailable() ?Session {
@@ -644,14 +463,12 @@ test "Session: tạo slot, đọc thay đổi thật bằng Relay, xác nhận" 
             },
             .ended => return error.StreamEnded,
         }
-        // dừng khi đã thấy 3 commit
         var commits: usize = 0;
         for (bus.tags.items) |t| if (t == 'C') {
             commits += 1;
         };
         if (commits >= 3) break;
     }
-    // INSERT 2 dòng trong 1 tx, UPDATE, DELETE: B R I I C | B U C | B D C
     var commits: usize = 0;
     var inserts: usize = 0;
     var updates: usize = 0;

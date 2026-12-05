@@ -1,25 +1,18 @@
-//! Áp phạm vi replicate (database/schema/bảng trong YAML) lên Postgres và Redis.
-//! - Postgres: tạo lại publication theo cấu hình (chỉ khi băm phạm vi đổi, lưu trong COMMENT của publication).
-//! - Redis: phạm vi đổi nghĩa là node đang giữ tập bảng khác, nên đánh dấu mọi node cần dựng lại từ snapshot.
 const std = @import("std");
 const c = @import("c");
 const appconfig = @import("appconfig.zig");
-const event = @import("event.zig");
-const redis_mod = @import("redis.zig");
+const bus_mod = @import("bus.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Error = error{ PgConnectFailed, PgQueryFailed, RedisFailed } || Allocator.Error;
+pub const Error = error{ PgConnectFailed, PgQueryFailed } || Allocator.Error;
 
 pub const Result = struct {
-    /// Publication đã được tạo lại.
     publication_changed: bool = false,
-    /// Các node bị đánh dấu dựng lại (phạm vi khác lần trước).
     nodes_marked: bool = false,
 };
 
 pub const prefix = "duck-scope:";
 
-/// Lỗi cuối cùng từ Postgres (để hiển thị cho người dùng).
 pub const Pg = struct {
     conn: *c.PGconn,
 
@@ -49,7 +42,6 @@ pub const Pg = struct {
         }
     }
 
-    /// Giá trị ô đầu tiên (dạng text) hoặc null.
     pub fn scalar(self: Pg, a: Allocator, sql: [:0]const u8) Error!?[]u8 {
         const r = c.PQexec(self.conn, sql.ptr) orelse return error.PgQueryFailed;
         defer c.PQclear(r);
@@ -59,7 +51,6 @@ pub const Pg = struct {
     }
 };
 
-/// Thử SQL publication trong một transaction rồi ROLLBACK: bắt lỗi schema/bảng không tồn tại, thiếu quyền.
 pub fn dryRun(a: Allocator, pg: Pg, app: *const appconfig.App, publication: []const u8) Error!void {
     const sql = try app.publicationSql(a, publication);
     defer a.free(sql);
@@ -71,7 +62,6 @@ pub fn dryRun(a: Allocator, pg: Pg, app: *const appconfig.App, publication: []co
     };
 }
 
-/// Đưa publication về đúng phạm vi cấu hình. Trả true nếu đã đổi.
 pub fn applyPublication(a: Allocator, pg: Pg, app: *const appconfig.App, publication: []const u8) Error!bool {
     var hash: [16]u8 = undefined;
     try app.scopeHash(a, &hash);
@@ -85,8 +75,7 @@ pub fn applyPublication(a: Allocator, pg: Pg, app: *const appconfig.App, publica
     defer a.free(sql);
     const z = try a.dupeSentinel(u8, sql, 0);
     defer a.free(z);
-    try pg.exec(z); // một câu Query nhiều lệnh: chạy trong một transaction ngầm
-    // bảng mới vào phạm vi mà chưa có khóa chính cần REPLICA IDENTITY FULL
+    try pg.exec(z);
     const fix = try std.fmt.allocPrintSentinel(a,
         \\DO $$ BEGIN IF to_regproc('duck_fix_replica_identity') IS NOT NULL THEN
         \\  PERFORM duck_fix_replica_identity(c.oid) FROM pg_publication_tables p
@@ -99,32 +88,28 @@ pub fn applyPublication(a: Allocator, pg: Pg, app: *const appconfig.App, publica
     return true;
 }
 
-/// So băm phạm vi với Redis. Chưa có: ghi nhận. Khác: đánh dấu mọi node dựng lại rồi ghi băm mới.
-pub fn syncRedis(a: Allocator, app: *const appconfig.App) Error!bool {
+pub fn syncControl(a: Allocator, pg: Pg, app: *const appconfig.App) Error!bool {
     var hash: [16]u8 = undefined;
     try app.scopeHash(a, &hash);
-    const host = try a.dupeSentinel(u8, app.redis_host, 0);
-    defer a.free(host);
-    var r = redis_mod.Redis.connectDb(a, host, app.redis_port, 5000, app.redis_db) catch return error.RedisFailed;
-    defer r.close();
-    const cur = r.command(&.{ "GET", event.scope_key }) catch return error.RedisFailed;
-    const prev: ?[]const u8 = switch (cur) {
-        .bulk => |b| b,
-        else => null,
-    };
+    try pg.exec(bus_mod.control_sql);
+    const prev = try pg.scalar(a, "SELECT v FROM duck_ctl.scope WHERE k = 'scope'");
+    defer if (prev) |p| a.free(p);
     if (prev) |p| if (std.mem.eql(u8, p, &hash)) return false;
     var marked = false;
     if (prev != null) {
         for (app.nodes) |n| {
-            _ = r.command(&.{ "SADD", event.removed_set, n.name }) catch return error.RedisFailed;
+            const q = try std.fmt.allocPrintSentinel(a, "INSERT INTO duck_ctl.node_flag(name, removed) VALUES ('{s}', true) ON CONFLICT (name) DO UPDATE SET removed = true", .{n.name}, 0);
+            defer a.free(q);
+            try pg.exec(q);
             marked = true;
         }
     }
-    _ = r.command(&.{ "SET", event.scope_key, &hash }) catch return error.RedisFailed;
+    const up = try std.fmt.allocPrintSentinel(a, "INSERT INTO duck_ctl.scope(k, v) VALUES ('scope', '{s}') ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v", .{&hash}, 0);
+    defer a.free(up);
+    try pg.exec(up);
     return marked;
 }
 
-/// Một lần áp đầy đủ: Postgres rồi Redis (thứ tự này để node dựng lại luôn thấy publication mới).
 pub fn sync(a: Allocator, app: *const appconfig.App, publication: []const u8) Error!Result {
     const ci = try app.conninfo(a);
     defer a.free(ci);
@@ -132,11 +117,10 @@ pub fn sync(a: Allocator, app: *const appconfig.App, publication: []const u8) Er
     defer pg.close();
     var res: Result = .{};
     res.publication_changed = try applyPublication(a, pg, app, publication);
-    res.nodes_marked = try syncRedis(a, app);
+    res.nodes_marked = try syncControl(a, pg, app);
     return res;
 }
 
-// ---------------- tests (Postgres `duck_test` + Redis db 15) ----------------
 fn testApp(a: Allocator, text: []const u8) !appconfig.App {
     var d: appconfig.Diag = .{};
     return appconfig.parse(a, text, &d);
@@ -152,31 +136,29 @@ test "áp phạm vi: publication đúng, idempotent, đổi phạm vi thì dựn
     const a = std.testing.allocator;
     const pg = Pg.connect("dbname=duck_test") catch return error.SkipZigTest;
     defer pg.close();
-    var rr = redis_mod.Redis.connectDb(a, "127.0.0.1", 6379, 2000, 15) catch return error.SkipZigTest;
-    defer rr.close();
     try pg.exec("SET client_min_messages = warning; CREATE SCHEMA IF NOT EXISTS sc_a; CREATE SCHEMA IF NOT EXISTS sc_b; " ++
         "CREATE TABLE IF NOT EXISTS public._ddl_log(id bigserial PRIMARY KEY, ts timestamptz DEFAULT now(), spec jsonb NOT NULL); " ++
         "CREATE TABLE IF NOT EXISTS sc_a.t1(id int PRIMARY KEY); CREATE TABLE IF NOT EXISTS sc_a.t2(id int PRIMARY KEY); " ++
         "CREATE TABLE IF NOT EXISTS sc_b.u1(id int PRIMARY KEY); CREATE TABLE IF NOT EXISTS sc_b.u2(id int PRIMARY KEY)");
     defer pg.exec("DROP PUBLICATION IF EXISTS duck_scope_test; DROP SCHEMA sc_a CASCADE; DROP SCHEMA sc_b CASCADE") catch {};
-    _ = try rr.command(&.{ "DEL", event.scope_key, event.removed_set });
-    defer _ = rr.command(&.{ "DEL", event.scope_key, event.removed_set }) catch {};
+    try pg.exec(bus_mod.control_sql);
+    try pg.exec("DELETE FROM duck_ctl.node_flag; DELETE FROM duck_ctl.scope");
+    defer pg.exec("DELETE FROM duck_ctl.node_flag; DELETE FROM duck_ctl.scope") catch {};
 
-    const head = "redis: { db: 15 }\nnodes:\n  - { name: tn1, uri: \":memory:\" }\n  - { name: tn2, uri: \":memory:\" }\nreplicate:\n  database: duck_test\n  schemas:\n";
+    const head = "queue: { path: /tmp/duck_scope_test.duckdb }\nnodes:\n  - { name: tn1, uri: \":memory:\" }\n  - { name: tn2, uri: \":memory:\" }\nreplicate:\n  database: duck_test\n  schemas:\n";
     var app1 = try testApp(a, head ++ "    - sc_a\n    - name: sc_b\n      tables: [u1]\n");
     defer app1.deinit();
 
     const r1 = try sync(a, &app1, "duck_scope_test");
     try std.testing.expect(r1.publication_changed);
-    try std.testing.expect(!r1.nodes_marked); // lần đầu: chưa có băm cũ, chỉ ghi nhận
+    try std.testing.expect(!r1.nodes_marked);
     const t1 = try pubTables(a, pg, "duck_scope_test");
     defer a.free(t1);
     try std.testing.expectEqualStrings("public._ddl_log,sc_a.t1,sc_a.t2,sc_b.u1", t1);
 
     const r2 = try sync(a, &app1, "duck_scope_test");
-    try std.testing.expect(!r2.publication_changed and !r2.nodes_marked); // không đổi: không làm gì
+    try std.testing.expect(!r2.publication_changed and !r2.nodes_marked);
 
-    // đổi phạm vi: thêm u2, bỏ schema sc_a
     var app2 = try testApp(a, head ++ "    - name: sc_b\n      tables: [u1, u2]\n");
     defer app2.deinit();
     const r3 = try sync(a, &app2, "duck_scope_test");
@@ -184,8 +166,9 @@ test "áp phạm vi: publication đúng, idempotent, đổi phạm vi thì dựn
     const t2 = try pubTables(a, pg, "duck_scope_test");
     defer a.free(t2);
     try std.testing.expectEqualStrings("public._ddl_log,sc_b.u1,sc_b.u2", t2);
-    const rm = try rr.command(&.{ "SCARD", event.removed_set });
-    try std.testing.expectEqual(@as(i64, 2), rm.int);
+    const rm = try pg.scalar(a, "SELECT count(*)::text FROM duck_ctl.node_flag WHERE removed");
+    defer if (rm) |v| a.free(v);
+    try std.testing.expectEqualStrings("2", rm.?);
 }
 
 test "dryRun bắt bảng không tồn tại và không để lại gì" {

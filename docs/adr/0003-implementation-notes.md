@@ -15,7 +15,7 @@
 ## File cấu hình YAML và `duckctl` (bổ sung)
 8. **Phạm vi replicate nằm trong YAML** (`replicate.database`, `replicate.schemas[]` với `tables` tùy chọn), một database cho mỗi cấu hình. Chọn publication gốc của Postgres (`TABLES IN SCHEMA` và `TABLE`) thay vì bộ lọc riêng, vì relay chỉ nhận đúng những gì pgoutput gửi. `public._ddl_log` luôn nằm trong publication.
 9. **Nạp cấu hình qua GUC.** `duck.config_file` và `duck.config_generation` (SIGHUP) do `duckctl` đặt bằng `ALTER SYSTEM`. Mọi tiến trình đọc lại YAML khi thế hệ đổi, nên không cần kênh riêng tới worker. YAML lỗi thì giữ bản cũ; `duckctl load/reload` kiểm tra trước, kể cả thử `CREATE PUBLICATION` rồi ROLLBACK.
-10. **Phạm vi đổi thì node dựng lại.** Băm phạm vi lưu ở COMMENT của publication (Postgres) và `duck:scope` (Redis). Redis khác băm mới thì đánh dấu mọi node `removed`; lần đầu (chưa có băm) chỉ ghi nhận.
+10. **Phạm vi đổi thì node dựng lại.** Băm phạm vi lưu ở COMMENT của publication (Postgres) và `duck_ctl.scope` (ADR 0005; trước đây là `duck:scope` trên Redis). Redis khác băm mới thì đánh dấu mọi node `removed`; lần đầu (chưa có băm) chỉ ghi nhận.
 11. **start/stop.** `duck.enabled` (SIGHUP) quyết định; worker thoát bằng mã 0 nên không bị khởi động lại, `duck_start()` đăng ký worker động còn thiếu. Worker không có kết nối database nên không hiện trong `pg_stat_activity`: mỗi worker giữ một khóa advisory, `duck_workers()` đọc từ `pg_locks`. Khóa phải được nhả tường minh khi thoát, vì bgworker không qua `InitPostgres` thì không ai nhả.
 12. **Event trigger chỉ ghi DDL của bảng trong phạm vi** (`duck_in_scope`), và hook định tuyến chỉ cho bảng thuộc `duck_pub`.
 13. `ext/install.sh` ghi `duck.so` qua file tạm rồi `mv`: ghi đè tại chỗ làm hỏng bản đang được ánh xạ và các tiến trình Postgres đang chạy bị segfault.
@@ -23,7 +23,7 @@
 Giới hạn thêm: bảng ra khỏi phạm vi vẫn còn trên node (không bị xóa, có thể cũ); bảng liệt kê trong `tables` phải tồn tại lúc nạp; chỉ hỗ trợ một database cho mỗi cấu hình.
 
 ## Môi trường test
-Test dùng Postgres db `duck_test`, Redis db 15 (cấu hình `redis_db`), vì relay chạy thật ở db 0 sẽ đánh dấu node test là removed nếu dùng chung keyspace. Kết quả: `zig build test` 96/96; `test/e2e.sh` qua 11 nhóm kịch bản (nhóm 11: duckctl, phạm vi YAML, start/stop, reload) (DML, DDL, routing, read-after-write, fallback, Redis ngắt, node chết và bootstrap lại).
+Test dùng Postgres db `duck_test`. Trạng thái điều khiển nằm trong schema `duck_ctl` của database nên test và relay thật không chung khóa (ADR 0005). Kết quả: `zig build test` 96/96; `test/e2e.sh` qua 11 nhóm kịch bản (nhóm 11: duckctl, phạm vi YAML, start/stop, reload) (DML, DDL, routing, read-after-write, fallback, Redis ngắt, node chết và bootstrap lại).
 
 ## Giới hạn đã biết
 - Kết quả truy vấn được route được materialize toàn bộ; cột array và bytea chưa route.

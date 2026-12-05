@@ -1,20 +1,3 @@
-//! File cấu hình YAML của hệ thống đồng bộ: kết nối Postgres, Redis, danh sách node và phạm vi replicate
-//! (database, schema, bảng). Một file duy nhất cho extension và `duckctl`.
-//!
-//! ```yaml
-//! postgres: { host: /var/run/postgresql, port: 5432, user: postgres, password: "" }
-//! redis: { host: 127.0.0.1, port: 6379, db: 0 }
-//! nodes:
-//!   - { name: n1, uri: "quack:localhost:9494", token: secret }
-//! extension_dir: /opt/duckdb/extensions
-//! node_timeout_s: 30
-//! replicate:
-//!   database: app
-//!   schemas:
-//!     - public                  # cả schema (kể cả bảng tạo sau này)
-//!     - name: sales
-//!       tables: [orders]        # chỉ các bảng liệt kê
-//! ```
 const std = @import("std");
 const c = @import("c");
 const yaml = @import("yaml.zig");
@@ -23,11 +6,9 @@ const Allocator = std.mem.Allocator;
 
 pub const Schema = struct {
     name: []const u8,
-    /// null: toàn bộ schema.
     tables: ?[]const []const u8 = null,
 };
 
-/// Nơi lấy một bí mật (mật khẩu, token). `inline_` nằm thẳng trong YAML (kém an toàn nhất).
 pub const SecretRef = union(enum) {
     none,
     inline_,
@@ -37,19 +18,15 @@ pub const SecretRef = union(enum) {
 
 pub const App = struct {
     arena: std.heap.ArenaAllocator,
-    /// Bản sao văn bản YAML và các bí mật đã đọc: bị xóa sạch khi `deinit`.
     wipe: std.ArrayList([]u8) = .empty,
     pg_password_ref: SecretRef = .none,
     node_token_refs: []SecretRef = &.{},
-    /// Có bí mật viết thẳng trong YAML (khi đó file không được cho "người khác" đọc).
     has_inline_secret: bool = false,
     pg_host: ?[]const u8 = null,
     pg_port: ?u16 = null,
     pg_user: ?[]const u8 = null,
     pg_password: ?[]const u8 = null,
-    redis_host: []const u8 = "127.0.0.1",
-    redis_port: u16 = 6379,
-    redis_db: u8 = 0,
+    queue_path: ?[]const u8 = null,
     nodes: []config.Node = &.{},
     extension_dir: ?[]const u8 = null,
     node_timeout_s: u32 = 30,
@@ -61,8 +38,6 @@ pub const App = struct {
         self.arena.deinit();
     }
 
-    /// Đọc các bí mật tham chiếu bằng `*_file` / `*_env`. Mỗi file phải không cho "người khác" truy cập (như .pgpass).
-    /// `strict=false` (duckctl): bí mật không đủ quyền đọc được bỏ qua và đếm vào `skipped`, vì server (user khác) mới là bên đọc.
     pub fn resolveSecrets(self: *App, d: *Diag, strict: bool, skipped: *u32) Error!void {
         const a = self.arena.allocator();
         skipped.* = 0;
@@ -139,7 +114,6 @@ pub const App = struct {
         }
     }
 
-    /// conninfo thường (không replication) tới database cần đồng bộ.
     pub fn conninfo(self: *const App, a: Allocator) Allocator.Error![:0]u8 {
         var w = std.Io.Writer.Allocating.init(a);
         errdefer w.deinit();
@@ -152,7 +126,6 @@ pub const App = struct {
         return try w.toOwnedSliceSentinel(0);
     }
 
-    /// `name=uri#token,...` — dạng của `config.parseNodes`.
     pub fn nodesText(self: *const App, a: Allocator) Allocator.Error![]u8 {
         var w = std.Io.Writer.Allocating.init(a);
         errdefer w.deinit();
@@ -164,7 +137,6 @@ pub const App = struct {
         return w.toOwnedSlice();
     }
 
-    /// Chuỗi chuẩn hóa của phạm vi (đã sắp xếp), dùng để so sánh và băm.
     pub fn scopeCanonical(self: *const App, a: Allocator) Allocator.Error![]u8 {
         const sorted = try a.dupe(Schema, self.schemas);
         defer a.free(sorted);
@@ -192,14 +164,12 @@ pub const App = struct {
         return w.toOwnedSlice();
     }
 
-    /// Băm phạm vi thành chuỗi hex ngắn.
     pub fn scopeHash(self: *const App, a: Allocator, out: *[16]u8) Allocator.Error!void {
         const canon = try self.scopeCanonical(a);
         defer a.free(canon);
         _ = std.fmt.bufPrint(out, "{x:0>16}", .{std.hash.Wyhash.hash(0, canon)}) catch unreachable;
     }
 
-    /// SQL tạo lại publication theo phạm vi. `_ddl_log` luôn nằm trong publication: relay nhận DDL qua nó.
     pub fn publicationSql(self: *const App, a: Allocator, pub_name: []const u8) Allocator.Error![]u8 {
         var w = std.Io.Writer.Allocating.init(a);
         errdefer w.deinit();
@@ -368,7 +338,7 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
-    try checkKeys(root, &.{ "postgres", "redis", "nodes", "extension_dir", "node_timeout_s", "replicate" }, "(gốc)", d);
+    try checkKeys(root, &.{ "postgres", "queue", "nodes", "extension_dir", "node_timeout_s", "replicate" }, "(gốc)", d);
 
     if (root.get("postgres")) |pg| {
         try checkKeys(pg, &.{ "host", "port", "user", "password", "password_file", "password_env" }, "postgres", d);
@@ -380,18 +350,9 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
         app.pg_password = sec.inline_value;
         if (sec.ref == .inline_) app.has_inline_secret = true;
     }
-    if (root.get("redis")) |r| {
-        try checkKeys(r, &.{ "host", "port", "db" }, "redis", d);
-        if (r.get("host")) |v| app.redis_host = try scalarOf(v, "redis.host", d);
-        if (r.get("port")) |v| app.redis_port = try intOf(u16, v, "redis.port", d);
-        if (r.get("db")) |v| {
-            const n = try intOf(u8, v, "redis.db", d);
-            if (n > 15) {
-                d.set("redis.db phải trong 0..15", .{});
-                return error.Invalid;
-            }
-            app.redis_db = n;
-        }
+    if (root.get("queue")) |q| {
+        try checkKeys(q, &.{"path"}, "queue", d);
+        if (q.get("path")) |v| app.queue_path = try scalarOf(v, "queue.path", d);
     }
     if (root.get("extension_dir")) |v| {
         const s = try scalarOf(v, "extension_dir", d);
@@ -452,6 +413,10 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
         }
         app.nodes = try list.toOwnedSlice(a);
         app.node_token_refs = try refs.toOwnedSlice(a);
+    }
+    if (app.nodes.len > 1 and app.queue_path == null) {
+        d.set("queue.path là bắt buộc khi có nhiều node", .{});
+        return error.Invalid;
     }
 
     const rep = root.get("replicate") orelse {
@@ -597,10 +562,8 @@ test "đọc cấu hình đầy đủ" {
         \\  host: /var/run/postgresql
         \\  port: 5432
         \\  user: o'brien
-        \\redis:
-        \\  host: 10.0.0.5
-        \\  port: 6380
-        \\  db: 3
+        \\queue:
+        \\  path: /var/lib/duck/queue.duckdb
         \\nodes:
         \\  - name: n1
         \\    uri: "quack:localhost:9494"
@@ -617,7 +580,7 @@ test "đọc cấu hình đầy đủ" {
         \\      tables: [orders, items]
     , &d);
     defer app.deinit();
-    try std.testing.expectEqual(@as(u8, 3), app.redis_db);
+    try std.testing.expectEqualStrings("/var/lib/duck/queue.duckdb", app.queue_path.?);
     try std.testing.expectEqual(@as(usize, 2), app.nodes.len);
     try std.testing.expectEqualStrings("secret", app.nodes[0].token.?);
     try std.testing.expect(app.nodes[1].token == null);
@@ -712,12 +675,12 @@ test "từ chối cấu hình sai" {
     try expectInvalid("replicate:\n  database: app\n  schemas:\n    - name: a\n      tables: [\"x;drop\"]\n", "tên bảng");
     try expectInvalid("replicate:\n  database: app\n  schemas:\n    - name: a\n      tables: []\n", "rỗng");
     try expectInvalid("replicat:\n  x: 1\n" ++ ok_tail, "khóa không hợp lệ");
-    try expectInvalid("redis:\n  port: abc\n" ++ ok_tail, "redis.port");
-    try expectInvalid("redis:\n  db: 16\n" ++ ok_tail, "0..15");
+    try expectInvalid("queue:\n  host: x\n" ++ ok_tail, "queue");
+    try expectInvalid("nodes:\n  - name: n1\n    uri: x\n  - name: n2\n    uri: y\n" ++ ok_tail, "queue.path");
     try expectInvalid("nodes:\n  - name: n1\n" ++ ok_tail, "uri");
     try expectInvalid("nodes:\n  - name: n1\n    uri: x\n  - name: n1\n    uri: y\n" ++ ok_tail, "trùng");
     try expectInvalid("node_timeout_s: 0\n" ++ ok_tail, "node_timeout_s");
-    try expectInvalid("redis: [\n" ++ ok_tail, "dòng 1");
+    try expectInvalid("queue: [\n" ++ ok_tail, "dòng 1");
 }
 
 test "đọc file không tồn tại" {
@@ -769,6 +732,8 @@ test "bí mật từ file và biến môi trường" {
     var app = try resolveText(a,
         \\postgres:
         \\  password_file: /tmp/duck_sec_pw
+        \\queue:
+        \\  path: /tmp/duck_sec_queue.duckdb
         \\nodes:
         \\  - { name: n1, uri: "quack:h:1", token_file: /tmp/duck_sec_tok }
         \\  - { name: n2, uri: "quack:h:2", token_env: DUCK_TEST_TOKEN }
