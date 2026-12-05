@@ -1,16 +1,19 @@
 //! Bootstrap node từ snapshot nhất quán của Postgres (ADR 0002 mục 13), không đi qua Redis.
-//! Dùng một transaction REPEATABLE READ: dựng lại từng bảng trên node rồi đổ dữ liệu theo con trỏ.
+//! Dùng một transaction REPEATABLE READ: dựng lại từng bảng trên node rồi đổ dữ liệu.
 //! Node sau đó đọc stream từ đầu phần còn giữ lại; các event cũ hơn snapshot được replay idempotent
 //! (upsert/delete theo khóa) nên trạng thái hội tụ.
+//! Ba cách đổ dữ liệu: `fetch_sql` (FETCH con trỏ + INSERT nhiều dòng), `copy_sql` (COPY TO STDOUT + INSERT),
+//! `copy_append` (COPY TO STDOUT + appender của node từ xa, lô lớn). Node cục bộ không có appender nên dùng `copy_sql`.
 const std = @import("std");
 const c = @import("c");
 const ddl = @import("ddl.zig");
 const sqlgen = @import("sqlgen.zig");
 const typemap = @import("typemap.zig");
+const copy_text = @import("copy_text.zig");
 const node_mod = @import("client/node.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Error = error{ PgConnectFailed, PgQueryFailed } || node_mod.Error || ddl.Error || typemap.LiteralError;
+pub const Error = error{ PgConnectFailed, PgQueryFailed, BadRow } || node_mod.Error || ddl.Error || typemap.LiteralError || std.Io.Writer.Error;
 
 pub const Heartbeat = struct {
     ctx: ?*anyopaque = null,
@@ -18,6 +21,20 @@ pub const Heartbeat = struct {
     fn call(self: Heartbeat) void {
         self.beat(self.ctx);
     }
+};
+
+pub const Mode = enum { fetch_sql, copy_sql, copy_append };
+
+pub const Table = struct { schema: []const u8, name: []const u8 };
+
+pub const Options = struct {
+    mode: Mode = .copy_append,
+    /// Số dòng mỗi lô gửi tới appender (`copy_append`).
+    append_rows: usize = 20_000,
+    /// Số dòng mỗi câu INSERT (`fetch_sql`, `copy_sql`) và mỗi lần FETCH.
+    sql_rows: usize = 1000,
+    /// Danh sách bảng cần dựng. Mặc định (null) lấy từ `duck_replicated_tables()`.
+    tables: ?[]const Table = null,
 };
 
 const Pg = struct {
@@ -50,8 +67,32 @@ fn cell(r: *c.PGresult, row: usize, col: usize) []const u8 {
     return std.mem.span(c.PQgetvalue(r, @intCast(row), @intCast(col)));
 }
 
-fn dumpTable(a: Allocator, pg: Pg, nd: *node_mod.Node, spec: ddl.Spec, hb: Heartbeat) Error!void {
-    // SELECT "c1","c2" FROM "s"."t"
+fn writeTarget(w: *std.Io.Writer, nd: *node_mod.Node, spec: ddl.Spec) Error!void {
+    try sqlgen.catalogPrefix(w, .{ .catalog = nd.sqlCatalog() });
+    try sqlgen.ident(w, spec.schema);
+    try w.writeByte('.');
+    try sqlgen.ident(w, spec.name);
+}
+
+fn writeColumns(w: *std.Io.Writer, spec: ddl.Spec) Error!void {
+    try w.writeByte('(');
+    for (spec.columns, 0..) |col, i| {
+        if (i > 0) try w.writeAll(", ");
+        try sqlgen.ident(w, col.name);
+    }
+    try w.writeByte(')');
+}
+
+/// `INSERT [OR REPLACE] INTO <bảng> (<cột>) VALUES ` dùng cho mọi câu INSERT nhiều dòng.
+fn writeInsertHead(w: *std.Io.Writer, nd: *node_mod.Node, spec: ddl.Spec) Error!void {
+    try w.writeAll(if (spec.pk.len > 0) "INSERT OR REPLACE INTO " else "INSERT INTO ");
+    try writeTarget(w, nd, spec);
+    try w.writeByte(' ');
+    try writeColumns(w, spec);
+    try w.writeAll(" VALUES ");
+}
+
+fn dumpFetch(a: Allocator, pg: Pg, nd: *node_mod.Node, spec: ddl.Spec, opts: Options, hb: Heartbeat) Error!void {
     var qw = std.Io.Writer.Allocating.init(a);
     defer qw.deinit();
     try qw.writer.writeAll("DECLARE duck_bs NO SCROLL CURSOR FOR SELECT ");
@@ -68,20 +109,12 @@ fn dumpTable(a: Allocator, pg: Pg, nd: *node_mod.Node, spec: ddl.Spec, hb: Heart
 
     var head = std.Io.Writer.Allocating.init(a);
     defer head.deinit();
-    try head.writer.writeAll(if (spec.pk.len > 0) "INSERT OR REPLACE INTO " else "INSERT INTO ");
-    try sqlgen.catalogPrefix(&head.writer, .{ .catalog = nd.sqlCatalog() });
-    try sqlgen.ident(&head.writer, spec.schema);
-    try head.writer.writeByte('.');
-    try sqlgen.ident(&head.writer, spec.name);
-    try head.writer.writeAll(" (");
-    for (spec.columns, 0..) |col, i| {
-        if (i > 0) try head.writer.writeAll(", ");
-        try sqlgen.ident(&head.writer, col.name);
-    }
-    try head.writer.writeAll(") VALUES ");
+    try writeInsertHead(&head.writer, nd, spec);
+    var fetch_buf: [64]u8 = undefined;
+    const fetch_sql = std.fmt.bufPrint(&fetch_buf, "FETCH {d} FROM duck_bs", .{opts.sql_rows}) catch unreachable;
 
     while (true) {
-        const r = try pg.query("FETCH 1000 FROM duck_bs");
+        const r = try pg.query(fetch_sql);
         defer c.PQclear(r);
         const n: usize = @intCast(c.PQntuples(r));
         if (n == 0) break;
@@ -106,30 +139,265 @@ fn dumpTable(a: Allocator, pg: Pg, nd: *node_mod.Node, spec: ddl.Spec, hb: Heart
     }
 }
 
+/// Vị trí một ô trong `bytes` của lô; `is_null` thì không đọc `bytes`.
+const Span = struct { start: usize, end: usize, is_null: bool };
+
+/// Lô dòng cho appender: giá trị ô nằm nối tiếp trong `bytes`, `flat` và `views` dựng lại khi gửi.
+const AppendBatch = struct {
+    a: Allocator,
+    ncols: usize,
+    max_rows: usize,
+    rows: usize = 0,
+    bytes: std.Io.Writer.Allocating,
+    spans: std.ArrayList(Span) = .empty,
+    flat: []?[]const u8,
+    views: [][]const ?[]const u8,
+
+    fn init(a: Allocator, ncols: usize, max_rows: usize) Allocator.Error!AppendBatch {
+        const flat = try a.alloc(?[]const u8, ncols * max_rows);
+        const views = try a.alloc([]const ?[]const u8, max_rows);
+        return .{ .a = a, .ncols = ncols, .max_rows = max_rows, .bytes = std.Io.Writer.Allocating.init(a), .flat = flat, .views = views };
+    }
+
+    fn deinit(self: *AppendBatch) void {
+        self.bytes.deinit();
+        self.spans.deinit(self.a);
+        self.a.free(self.flat);
+        self.a.free(self.views);
+    }
+
+    fn flush(self: *AppendBatch, nd: *node_mod.Node, spec: ddl.Spec, hb: Heartbeat) Error!void {
+        if (self.rows == 0) return;
+        const bytes = self.bytes.written();
+        for (self.spans.items, 0..) |sp, i| self.flat[i] = if (sp.is_null) null else bytes[sp.start..sp.end];
+        for (0..self.rows) |r| self.views[r] = self.flat[r * self.ncols .. (r + 1) * self.ncols];
+        _ = try nd.appendRows(spec.schema, spec.name, self.ncols, self.views[0..self.rows], false);
+        hb.call();
+        self.bytes.clearRetainingCapacity();
+        self.spans.clearRetainingCapacity();
+        self.rows = 0;
+    }
+};
+
+/// Đọc từng dòng COPY text (đã bỏ `\n`), giải mã và đưa vào lô appender hoặc câu INSERT.
+const CopySink = struct {
+    a: Allocator,
+    mode: Mode,
+    spec: ddl.Spec,
+    oids: []const u32,
+    opts: Options,
+    nd: *node_mod.Node,
+    hb: Heartbeat,
+    scratch: std.Io.Writer.Allocating,
+    batch: AppendBatch,
+    head: std.Io.Writer.Allocating,
+    sql: std.Io.Writer.Allocating,
+    sql_rows: usize = 0,
+
+    fn init(a: Allocator, mode: Mode, spec: ddl.Spec, oids: []const u32, opts: Options, nd: *node_mod.Node, hb: Heartbeat) Error!CopySink {
+        var s = CopySink{
+            .a = a,
+            .mode = mode,
+            .spec = spec,
+            .oids = oids,
+            .opts = opts,
+            .nd = nd,
+            .hb = hb,
+            .scratch = std.Io.Writer.Allocating.init(a),
+            .batch = undefined,
+            .head = std.Io.Writer.Allocating.init(a),
+            .sql = std.Io.Writer.Allocating.init(a),
+        };
+        if (mode == .copy_append) s.batch = try AppendBatch.init(a, spec.columns.len, opts.append_rows);
+        if (mode == .copy_sql) try writeInsertHead(&s.head.writer, nd, spec);
+        return s;
+    }
+
+    fn deinit(self: *CopySink) void {
+        self.scratch.deinit();
+        self.head.deinit();
+        self.sql.deinit();
+        if (self.mode == .copy_append) self.batch.deinit();
+    }
+
+    fn flushSql(self: *CopySink) Error!void {
+        if (self.sql_rows == 0) return;
+        try self.nd.execNode(self.sql.written());
+        self.hb.call();
+        self.sql.clearRetainingCapacity();
+        self.sql_rows = 0;
+    }
+
+    fn row(self: *CopySink, body: []const u8) Error!void {
+        const ncols = self.spec.columns.len;
+        var sp = copy_text.Splitter{ .line = body };
+        var col: usize = 0;
+        if (self.mode == .copy_sql and self.sql_rows == 0) {
+            self.sql.clearRetainingCapacity();
+            try self.sql.writer.writeAll(self.head.written());
+        } else if (self.mode == .copy_sql) {
+            try self.sql.writer.writeAll(", ");
+        }
+        if (self.mode == .copy_sql) try self.sql.writer.writeByte('(');
+        while (sp.next()) |raw| : (col += 1) {
+            if (col >= ncols) return error.BadRow;
+            if (col > 0 and self.mode == .copy_sql) try self.sql.writer.writeAll(", ");
+            const oid = self.oids[col];
+            if (copy_text.isNull(raw)) {
+                switch (self.mode) {
+                    .copy_sql => try self.sql.writer.writeAll("NULL"),
+                    .copy_append => try self.batch.spans.append(self.a, .{ .start = 0, .end = 0, .is_null = true }),
+                    .fetch_sql => unreachable,
+                }
+                continue;
+            }
+            switch (self.mode) {
+                .copy_sql => {
+                    self.scratch.clearRetainingCapacity();
+                    try copy_text.unescapeTo(&self.scratch.writer, raw);
+                    try typemap.writeLiteral(&self.sql.writer, oid, self.scratch.written());
+                },
+                .copy_append => {
+                    const start = self.batch.bytes.written().len;
+                    const plain = std.mem.indexOfScalar(u8, raw, '\\') == null;
+                    const kind = typemap.kindOf(oid);
+                    if (plain and (kind == .text or kind == .boolean)) {
+                        try self.batch.bytes.writer.writeAll(raw);
+                    } else {
+                        self.scratch.clearRetainingCapacity();
+                        try copy_text.unescapeTo(&self.scratch.writer, raw);
+                        try typemap.writeCell(&self.batch.bytes.writer, oid, self.scratch.written());
+                    }
+                    try self.batch.spans.append(self.a, .{ .start = start, .end = self.batch.bytes.written().len, .is_null = false });
+                },
+                .fetch_sql => unreachable,
+            }
+        }
+        if (col != ncols) return error.BadRow;
+        switch (self.mode) {
+            .copy_sql => {
+                try self.sql.writer.writeByte(')');
+                self.sql_rows += 1;
+                if (self.sql_rows == self.opts.sql_rows) try self.flushSql();
+            },
+            .copy_append => {
+                self.batch.rows += 1;
+                if (self.batch.rows == self.batch.max_rows) try self.batch.flush(self.nd, self.spec, self.hb);
+            },
+            .fetch_sql => unreachable,
+        }
+    }
+
+    fn finish(self: *CopySink) Error!void {
+        switch (self.mode) {
+            .copy_sql => try self.flushSql(),
+            .copy_append => try self.batch.flush(self.nd, self.spec, self.hb),
+            .fetch_sql => unreachable,
+        }
+    }
+};
+
+fn dumpCopy(a: Allocator, pg: Pg, nd: *node_mod.Node, spec: ddl.Spec, mode: Mode, opts: Options, hb: Heartbeat) Error!void {
+    const ncols = spec.columns.len;
+    var cols = std.Io.Writer.Allocating.init(a);
+    defer cols.deinit();
+    try writeColumns(&cols.writer, spec);
+
+    // OID từng cột để biết cách biểu diễn ô (bytea, mảng, boolean); truy vấn rỗng nên không đọc dữ liệu.
+    var probe = std.Io.Writer.Allocating.init(a);
+    defer probe.deinit();
+    try probe.writer.print("SELECT {s}", .{cols.written()[1 .. cols.written().len - 1]});
+    try probe.writer.writeAll(" FROM ");
+    try sqlgen.ident(&probe.writer, spec.schema);
+    try probe.writer.writeByte('.');
+    try sqlgen.ident(&probe.writer, spec.name);
+    try probe.writer.writeAll(" LIMIT 0");
+    const pr = try pg.query(probe.written());
+    defer c.PQclear(pr);
+    const oids = try a.alloc(u32, ncols);
+    defer a.free(oids);
+    for (oids, 0..) |*o, i| o.* = c.PQftype(pr, @intCast(i));
+
+    var qc = std.Io.Writer.Allocating.init(a);
+    defer qc.deinit();
+    try qc.writer.writeAll("COPY ");
+    try sqlgen.ident(&qc.writer, spec.schema);
+    try qc.writer.writeByte('.');
+    try sqlgen.ident(&qc.writer, spec.name);
+    try qc.writer.writeByte(' ');
+    try qc.writer.writeAll(cols.written());
+    try qc.writer.writeAll(" TO STDOUT");
+    const zc = try a.dupeSentinel(u8, qc.written(), 0);
+    defer a.free(zc);
+    const cr = c.PQexec(pg.conn, zc.ptr) orelse return error.PgQueryFailed;
+    const copy_ok = c.PQresultStatus(cr) == c.PGRES_COPY_OUT;
+    c.PQclear(cr);
+    if (!copy_ok) return error.PgQueryFailed;
+
+    var sink = try CopySink.init(a, mode, spec, oids, opts, nd, hb);
+    defer sink.deinit();
+    while (true) {
+        var line: [*c]u8 = null;
+        const n = c.PQgetCopyData(pg.conn, &line, 0);
+        if (n == -1) break;
+        if (n < 0) return error.PgQueryFailed;
+        defer c.PQfreemem(line);
+        var body: []const u8 = line[0..@intCast(n)];
+        if (body.len > 0 and body[body.len - 1] == '\n') body = body[0 .. body.len - 1];
+        try sink.row(body);
+    }
+    const fin = c.PQgetResult(pg.conn) orelse return error.PgQueryFailed;
+    defer c.PQclear(fin);
+    if (c.PQresultStatus(fin) != c.PGRES_COMMAND_OK) return error.PgQueryFailed;
+    try sink.finish();
+}
+
+fn dumpTable(a: Allocator, pg: Pg, nd: *node_mod.Node, spec: ddl.Spec, mode: Mode, opts: Options, hb: Heartbeat) Error!void {
+    switch (mode) {
+        .fetch_sql => try dumpFetch(a, pg, nd, spec, opts, hb),
+        .copy_sql, .copy_append => try dumpCopy(a, pg, nd, spec, mode, opts, hb),
+    }
+}
+
 /// Dựng lại toàn bộ dữ liệu của node từ Postgres. Cuối cùng đặt `_sync_offset` về đầu stream.
 pub fn run(a: Allocator, pg_conninfo: [:0]const u8, nd: *node_mod.Node, hb: Heartbeat) Error!void {
+    return runWith(a, pg_conninfo, nd, hb, .{});
+}
+
+/// Như `run` nhưng chọn cách đổ dữ liệu. Node cục bộ không có appender nên `copy_append` rơi về `copy_sql`.
+pub fn runWith(a: Allocator, pg_conninfo: [:0]const u8, nd: *node_mod.Node, hb: Heartbeat, opts: Options) Error!void {
     const conn = c.PQconnectdb(pg_conninfo.ptr) orelse return error.PgConnectFailed;
     defer c.PQfinish(conn);
     if (c.PQstatus(conn) != c.CONNECTION_OK) return error.PgConnectFailed;
     const pg = Pg{ .conn = conn };
+    const mode: Mode = if (opts.mode == .copy_append and !nd.remote) .copy_sql else opts.mode;
 
     try pg.exec("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     defer pg.exec("ROLLBACK") catch {};
-    const list = try pg.query("SELECT schemaname, tablename FROM duck_replicated_tables()");
-    defer c.PQclear(list);
+    try pg.exec("SET LOCAL TIME ZONE 'UTC'");
+    var list: ?*c.PGresult = null;
+    defer if (list) |l| c.PQclear(l);
+    var tables: []const Table = undefined;
+    if (opts.tables) |given| {
+        tables = given;
+    } else {
+        list = try pg.query("SELECT schemaname, tablename FROM duck_replicated_tables()");
+        const n: usize = @intCast(c.PQntuples(list.?));
+        const built = try a.alloc(Table, n);
+        for (built, 0..) |*t, i| t.* = .{ .schema = cell(list.?, i, 0), .name = cell(list.?, i, 1) };
+        tables = built;
+    }
+    defer if (opts.tables == null) a.free(@constCast(tables));
     try nd.ensureOffsetTable();
-    const ntables: usize = @intCast(c.PQntuples(list));
-    for (0..ntables) |i| {
+    for (tables) |tb| {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const aa = arena.allocator();
-        const schema = cell(list, i, 0);
-        const name = cell(list, i, 1);
         var qb = std.Io.Writer.Allocating.init(aa);
         try qb.writer.writeAll("SELECT duck_table_spec((quote_ident(");
-        try typemap.writeLiteral(&qb.writer, 25, schema);
+        try typemap.writeLiteral(&qb.writer, 25, tb.schema);
         try qb.writer.writeAll(") || '.' || quote_ident(");
-        try typemap.writeLiteral(&qb.writer, 25, name);
+        try typemap.writeLiteral(&qb.writer, 25, tb.name);
         try qb.writer.writeAll("))::regclass)::text");
         const sr = try pg.query(qb.written());
         defer c.PQclear(sr);
@@ -154,7 +422,7 @@ pub fn run(a: Allocator, pg_conninfo: [:0]const u8, nd: *node_mod.Node, hb: Hear
         try nd.execNode(stmts.items[0]); // CREATE SCHEMA IF NOT EXISTS
         try nd.execNode(drop.written());
         try nd.execNode(stmts.items[1]);
-        try dumpTable(aa, pg, nd, spec, hb);
+        try dumpTable(aa, pg, nd, spec, mode, opts, hb);
         if (txn) try nd.exec("COMMIT");
         hb.call();
     }
@@ -237,4 +505,94 @@ test "bootstrap lỗi khi không kết nối được Postgres" {
     var nd = try node_mod.Node.open(.{ .name = "t", .uri = ":memory:", .token = null });
     defer nd.close();
     try std.testing.expectError(error.PgConnectFailed, run(a, "host=127.0.0.1 port=1 connect_timeout=1 dbname=x", &nd, .{ .beat = noBeat }));
+}
+
+fn pgDigest(conn: *c.PGconn, sql: [:0]const u8, buf: []u8) ![]const u8 {
+    const r = c.PQexec(conn, sql.ptr) orelse return error.PgQueryFailed;
+    defer c.PQclear(r);
+    if (c.PQresultStatus(r) != c.PGRES_TUPLES_OK) return error.PgQueryFailed;
+    const v = std.mem.span(c.PQgetvalue(r, 0, 0));
+    @memcpy(buf[0..v.len], v);
+    return buf[0..v.len];
+}
+
+const cmp_digest_pg =
+    \\SELECT md5(string_agg(x, chr(10) ORDER BY id)) FROM (
+    \\  SELECT id, concat_ws(chr(31), id::text, coalesce(partner::text, '<N>'), coalesce(name, '<N>'),
+    \\    coalesce(note, '<N>'), CASE WHEN ok THEN 'T' ELSE 'F' END, coalesce(price::text, '<N>'),
+    \\    coalesce(at::text, '<N>'), coalesce(extract(epoch FROM tz)::bigint::text, '<N>'),
+    \\    coalesce(array_to_string(tags, '|', '<NULL>'), '<N>'), coalesce(encode(raw, 'hex'), '<N>'), uni) AS x
+    \\  FROM bs_cp) t
+;
+
+const cmp_digest_node =
+    \\SELECT md5(string_agg(x, chr(10) ORDER BY id)) FROM (
+    \\  SELECT id, concat_ws(chr(31), id::VARCHAR, coalesce(partner::VARCHAR, '<N>'), coalesce(name, '<N>'),
+    \\    coalesce(note, '<N>'), CASE WHEN ok THEN 'T' ELSE 'F' END, coalesce(price::VARCHAR, '<N>'),
+    \\    coalesce(CAST("at" AS VARCHAR), '<N>'), coalesce(CAST(CAST(epoch(tz) AS BIGINT) AS VARCHAR), '<N>'),
+    \\    coalesce(array_to_string(list_transform(tags, lambda x: coalesce(x, '<NULL>')), '|'), '<N>'),
+    \\    coalesce(lower(hex(raw)), '<N>'), uni) AS x
+    \\  FROM public.bs_cp) t
+;
+
+var copy_srv: ?@import("nodesrv.zig").Server = null;
+
+fn serveForever(srv: *@import("nodesrv.zig").Server, lfd: c_int) void {
+    srv.serve(lfd, null) catch {};
+}
+
+test "COPY: giải mã text, NULL, mảng, bytea, Unicode khớp SELECT trực tiếp trên Postgres" {
+    const nodesrv = @import("nodesrv.zig");
+    const a = std.testing.allocator;
+    const conn = c.PQconnectdb("dbname=duck_test") orelse return error.SkipZigTest;
+    defer c.PQfinish(conn);
+    if (c.PQstatus(conn) != c.CONNECTION_OK) return error.SkipZigTest;
+    try pgExec(conn, "SET client_min_messages = warning");
+    try pgExec(conn, objects_sql);
+    try pgExec(conn, "DROP TABLE IF EXISTS bs_cp");
+    try pgExec(conn,
+        \\CREATE TABLE bs_cp(id bigint PRIMARY KEY, partner int, name text, note text, ok boolean NOT NULL,
+        \\  price numeric(16,2), at timestamp, tz timestamptz, tags text[], raw bytea, uni varchar(64));
+        \\INSERT INTO bs_cp SELECT g,
+        \\  CASE WHEN g % 7 = 0 THEN NULL ELSE g END,
+        \\  CASE WHEN g % 5 = 0 THEN NULL ELSE 'n' || g || E'\t\\x\n\r' END,
+        \\  CASE WHEN g % 3 = 0 THEN NULL WHEN g % 4 = 0 THEN '\N' ELSE E'q"s\'\\N ' || g END,
+        \\  g % 2 = 0,
+        \\  CASE WHEN g % 6 = 0 THEN NULL ELSE (g * 0.01)::numeric(16,2) END,
+        \\  timestamp '2020-02-29 10:00:00' + (g || ' minutes')::interval,
+        \\  timestamptz '2020-02-29 10:00:00+00' + (g || ' seconds')::interval,
+        \\  CASE WHEN g % 8 = 0 THEN NULL WHEN g % 9 = 0 THEN '{}'::text[]
+        \\       ELSE ARRAY['a' || g, 'b c', CASE WHEN g % 4 = 1 THEN NULL ELSE E'x"y\\z' END] END,
+        \\  CASE WHEN g % 10 = 0 THEN NULL ELSE ('\x' || lpad(to_hex(g % 256), 2, '0') || '00ff')::bytea END,
+        \\  'Dòng Ünï ' || g
+        \\FROM generate_series(1, 2600) g;
+    );
+    defer pgExec(conn, "DROP TABLE IF EXISTS bs_cp") catch {};
+
+    var pgbuf: [64]u8 = undefined;
+    const want = try pgDigest(conn, cmp_digest_pg, &pgbuf);
+    var want_copy: [64]u8 = undefined;
+    @memcpy(want_copy[0..want.len], want);
+    const want_s = want_copy[0..want.len];
+
+    if (copy_srv == null) {
+        copy_srv = try nodesrv.Server.open(std.heap.c_allocator, ":memory:", "tokc");
+        const lfd = try nodesrv.listen(19531);
+        const th = try std.Thread.spawn(.{}, serveForever, .{ &copy_srv.?, lfd });
+        th.detach();
+    }
+    var nd = try node_mod.Node.open(.{ .name = "c", .uri = "node:127.0.0.1:19531", .token = "tokc", .appender = true });
+    defer nd.close();
+
+    const tables = [_]Table{.{ .schema = "public", .name = "bs_cp" }};
+    const modes = [_]Mode{ .fetch_sql, .copy_sql, .copy_append };
+    for (modes) |m| {
+        try runWith(a, "dbname=duck_test", &nd, .{ .beat = noBeat }, .{ .mode = m, .append_rows = 700, .sql_rows = 1000, .tables = &tables });
+        var b: [64]u8 = undefined;
+        const got = try scalar(&nd, cmp_digest_node, &b);
+        try std.testing.expectEqualStrings(want_s, got);
+        try std.testing.expectEqualStrings("2600", try scalar(&nd, "SELECT count(*) FROM public.bs_cp", &b));
+        try std.testing.expectEqualStrings("434", try scalar(&nd, "SELECT count(*) FROM public.bs_cp WHERE note = '\\N'", &b));
+        try std.testing.expectEqualStrings("NULL", try scalar(&nd, "SELECT note FROM public.bs_cp WHERE id = 3", &b));
+    }
 }

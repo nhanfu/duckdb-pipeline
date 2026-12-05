@@ -80,8 +80,28 @@ fn quoteStr(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('\'');
 }
 
+/// Chuỗi trong list text của DuckDB: `\` và `'` được escape bằng backslash (parser list của DuckDB coi `\` là escape).
+fn quoteList(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('\'');
+    for (s) |c| {
+        if (c == '\'' or c == '\\') try w.writeByte('\\');
+        try w.writeByte(c);
+    }
+    try w.writeByte('\'');
+}
+
+/// `.sql`: literal trong câu lệnh SQL (nhân đôi nháy). `.list`: chuỗi list text của DuckDB đưa vào appender.
+const Style = enum { sql, list };
+
+fn quoteStyled(w: *std.Io.Writer, s: []const u8, style: Style) !void {
+    switch (style) {
+        .sql => try quoteStr(w, s),
+        .list => try quoteList(w, s),
+    }
+}
+
 /// Phân tích mảng text của Postgres `{a,"b c",NULL,{x,y}}` thành list literal DuckDB.
-fn arrayLiteral(w: *std.Io.Writer, s: []const u8, pos: *usize) !void {
+fn arrayLiteral(w: *std.Io.Writer, s: []const u8, pos: *usize, style: Style) !void {
     if (pos.* >= s.len or s[pos.*] != '{') return error.InvalidArray;
     pos.* += 1;
     try w.writeByte('[');
@@ -100,7 +120,7 @@ fn arrayLiteral(w: *std.Io.Writer, s: []const u8, pos: *usize) !void {
         if (!first) try w.writeAll(", ");
         first = false;
         if (c == '{') {
-            try arrayLiteral(w, s, pos);
+            try arrayLiteral(w, s, pos, style);
         } else if (c == '"') {
             pos.* += 1;
             var buf: [4096]u8 = undefined;
@@ -112,12 +132,12 @@ fn arrayLiteral(w: *std.Io.Writer, s: []const u8, pos: *usize) !void {
                 n += 1;
             }
             pos.* += 1;
-            try quoteStr(w, buf[0..n]);
+            try quoteStyled(w, buf[0..n], style);
         } else {
             const start = pos.*;
             while (pos.* < s.len and s[pos.*] != ',' and s[pos.*] != '}') pos.* += 1;
             const tok = s[start..pos.*];
-            if (std.ascii.eqlIgnoreCase(tok, "NULL")) try w.writeAll("NULL") else try quoteStr(w, tok);
+            if (std.ascii.eqlIgnoreCase(tok, "NULL")) try w.writeAll("NULL") else try quoteStyled(w, tok, style);
         }
     }
     return error.InvalidArray;
@@ -130,7 +150,7 @@ pub fn arrayCell(a: Allocator, text: []const u8) (LiteralError || Allocator.Erro
     var aw = std.Io.Writer.Allocating.init(a);
     errdefer aw.deinit();
     var pos: usize = 0;
-    try arrayLiteral(&aw.writer, text, &pos);
+    try arrayLiteral(&aw.writer, text, &pos, .list);
     return aw.toOwnedSlice();
 }
 
@@ -147,7 +167,38 @@ pub fn writeLiteral(w: *std.Io.Writer, oid: u32, text: []const u8) LiteralError!
         },
         .array => {
             var pos: usize = 0;
-            try arrayLiteral(w, text, &pos);
+            try arrayLiteral(w, text, &pos, .sql);
+        },
+    }
+}
+
+fn hexNibble(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+/// Chuỗi giá trị cho appender (node ép varchar sang kiểu cột): mảng thành list DuckDB, bytea thành
+/// escape BLOB `\xHH` (DuckDB không hiểu `\x` kiểu hex của Postgres), còn lại giữ nguyên chuỗi Postgres
+/// (boolean `t`/`f`, số, timestamp, text đều được DuckDB ép đúng).
+pub fn writeCell(w: *std.Io.Writer, oid: u32, text: []const u8) LiteralError!void {
+    switch (kindOf(oid)) {
+        .text, .boolean => try w.writeAll(text),
+        .bytea => {
+            if (!std.mem.startsWith(u8, text, "\\x") or (text.len - 2) % 2 != 0) return error.InvalidBytea;
+            var i: usize = 2;
+            while (i < text.len) : (i += 2) {
+                const hi = hexNibble(text[i]) orelse return error.InvalidBytea;
+                const lo = hexNibble(text[i + 1]) orelse return error.InvalidBytea;
+                try w.print("\\x{X:0>2}", .{hi * 16 + lo});
+            }
+        },
+        .array => {
+            var pos: usize = 0;
+            try arrayLiteral(w, text, &pos, .list);
         },
     }
 }
@@ -197,4 +248,23 @@ test "literal: mảng" {
     try std.testing.expectEqualStrings("[['1', '2'], ['3', '4']]", try render(1007, "{{1,2},{3,4}}", &buf));
     try std.testing.expectEqualStrings("[]", try render(1007, "{}", &buf));
     try std.testing.expectError(error.InvalidArray, render(1007, "{1,2", &buf));
+}
+
+fn cellOf(oid: u32, text: []const u8, buf: []u8) ![]const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    try writeCell(&w, oid, text);
+    return w.buffered();
+}
+
+test "cell cho appender: bytea thành escape BLOB, mảng thành list, text và bool giữ nguyên" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("\\x0A\\xFF\\x00", try cellOf(17, "\\x0aff00", &buf));
+    try std.testing.expectEqualStrings("", try cellOf(17, "\\x", &buf));
+    try std.testing.expectError(error.InvalidBytea, cellOf(17, "\\x0", &buf));
+    try std.testing.expectError(error.InvalidBytea, cellOf(17, "\\xzz", &buf));
+    try std.testing.expectEqualStrings("['1', '2', NULL]", try cellOf(1007, "{1,2,NULL}", &buf));
+    try std.testing.expectEqualStrings("['x\"y\\\\z', 'it\\'s']", try cellOf(1009, "{\"x\\\"y\\\\z\",\"it's\"}", &buf));
+    try std.testing.expectEqualStrings("t", try cellOf(16, "t", &buf));
+    try std.testing.expectEqualStrings("it's\ttab", try cellOf(25, "it's\ttab", &buf));
+    try std.testing.expectEqualStrings("12.50", try cellOf(1700, "12.50", &buf));
 }
