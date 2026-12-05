@@ -422,11 +422,8 @@ pub fn runWith(a: Allocator, pg_conninfo: [:0]const u8, nd: *node_mod.Node, hb: 
         const spec_p = ddl.parseSpec(aa, cell(sr, 0, 0)) catch return error.BadSpec;
         const spec = spec_p.value;
 
-        // Node từ xa: mỗi lời gọi là một phiên riêng nên không bọc transaction; `_sync_offset` chỉ được đặt
-        // khi xong (stream_id rỗng = chưa sẵn sàng), nên bootstrap dở dang sẽ được làm lại từ đầu.
-        const txn = nd.canSpanTxn();
-        if (txn) try nd.exec("BEGIN");
-        errdefer if (txn) nd.exec("ROLLBACK") catch {};
+        try nd.exec("BEGIN");
+        errdefer nd.exec("ROLLBACK") catch {};
         const cat: sqlgen.Ctx = .{ .catalog = nd.sqlCatalog() };
         var drop = std.Io.Writer.Allocating.init(aa);
         try drop.writer.writeAll("DROP TABLE IF EXISTS ");
@@ -441,7 +438,7 @@ pub fn runWith(a: Allocator, pg_conninfo: [:0]const u8, nd: *node_mod.Node, hb: 
         try nd.execNode(drop.written());
         try nd.execNode(stmts.items[1]);
         try dumpTable(aa, pg, nd, spec, mode, opts, hb);
-        if (txn) try nd.exec("COMMIT");
+        try nd.exec("COMMIT");
         hb.call();
     }
     try nd.setOffset(0, "0-0");

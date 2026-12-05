@@ -208,6 +208,7 @@ pub const NodeRunner = struct {
         }
         self.nd = nd;
         self.worker = W.init(self.gpa, self.spec.name, bus, nd, nd.sqlCatalog());
+        self.worker.?.clock = relay.nowMs;
         try self.worker.?.resync();
     }
 

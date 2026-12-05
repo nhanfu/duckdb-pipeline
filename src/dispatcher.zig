@@ -30,6 +30,13 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
         heartbeat_ms: i64 = 1000,
         last_safe_write_ms: i64 = 0,
         safe_write_every_ms: i64 = 100,
+        clock: ?*const fn () i64 = null,
+
+        fn beat(self: *Self) void {
+            const now = (self.clock orelse return)();
+            self.bus.report(self.name, self.lsn, self.commitId(), now) catch {};
+            self.last_report_ms = now;
+        }
 
         fn loadRel(ctx: ?*anyopaque, oid: u32) ?[]const u8 {
             const bus: *Bus = @ptrCast(@alignCast(ctx.?));
@@ -68,6 +75,7 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
             self.chunk_open = false;
             setId(&self.commit_buf, &self.commit_len, id);
             self.lsn = new_lsn;
+            self.beat();
         }
 
         pub fn resync(self: *Self) !void {
@@ -126,6 +134,7 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
                             return err;
                         };
                         self.chunk_open = true;
+                        self.beat();
                         continue;
                     }
                     if (tx.end_lsn > new_lsn) {

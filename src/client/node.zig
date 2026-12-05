@@ -146,10 +146,6 @@ pub const Node = struct {
         res.deinit();
     }
 
-    pub fn canSpanTxn(self: *const Node) bool {
-        return !self.remote;
-    }
-
     pub fn execNode(self: *Node, sql: []const u8) Error!void {
         try self.exec(sql);
     }
