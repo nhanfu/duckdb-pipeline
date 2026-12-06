@@ -404,7 +404,7 @@ export fn duck_zig_stream_open(sql: [*:0]const u8, oids: [*]const u32, typmods: 
     if (!route.singleStatement(text) or !route.startsWithSelect(text) or route.looksVolatile(text)) return 1;
     const p = getPool() catch return 1;
     const pick = p.next() catch return 1;
-    if (!pick.nd.remote) return 1;
+    if (!pick.nd.isRemote()) return 1;
     if (min_lsn > 0) {
         const r = route.waitLsn(pick.nd, min_lsn, duck_c_guc_int(Guc.wait_ms), null, sleepFn, relay.nowMs) catch {
             p.invalidate(pick.idx);
@@ -419,7 +419,7 @@ export fn duck_zig_stream_open(sql: [*:0]const u8, oids: [*]const u32, typmods: 
             .interrupted => return 4,
         }
     }
-    const st = node_mod.openStream(pick.nd, text, oids[0..ncols], typmods[0..ncols]) catch {
+    const st = pick.nd.openStream(text, oids[0..ncols], typmods[0..ncols]) catch {
         const msg = pick.nd.lastError();
         if (route.classify(msg) == .hard_error) {
             setErr(err, errlen, msg);

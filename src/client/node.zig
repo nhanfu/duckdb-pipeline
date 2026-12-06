@@ -63,71 +63,103 @@ const ResultT = struct {
     }
 };
 
-pub const Node = struct {
-    pub const Result = ResultT;
+const ErrBuf = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *ErrBuf, msg: []const u8) void {
+        const n = @min(msg.len, self.buf.len);
+        @memcpy(self.buf[0..n], msg[0..n]);
+        self.len = n;
+    }
+
+    fn get(self: *const ErrBuf) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn execOn(t: anytype, err: *ErrBuf, sql: []const u8) Error!void {
+    var res: ResultT = .{};
+    try t.run(err, sql, &res);
+    res.deinit();
+}
+
+fn withSearchPath(sql: []const u8) Error![]u8 {
+    return std.fmt.allocPrint(heap, "SET search_path = 'public,main'; {s}", .{sql}) catch error.OutOfMemory;
+}
+
+/// Node cục bộ: một DuckDB trong tiến trình, gắn file queue ở schema `node`.
+const Local = struct {
     db: c.duckdb_database = null,
     conn: c.duckdb_connection = null,
-    remote: bool = false,
-    appender: bool = false,
-    uri: []const u8 = "",
-    token: ?[]const u8 = null,
-    host: [4]u8 = .{ 0, 0, 0, 0 },
-    port: u16 = 0,
-    err: [512]u8 = undefined,
-    err_len: usize = 0,
 
-    pub fn lastError(self: *const Node) []const u8 {
-        return self.err[0..self.err_len];
+    fn open(uri: []const u8, err: *ErrBuf) Error!Local {
+        var l = Local{};
+        errdefer l.close();
+        if (c.duckdb_open(null, &l.db) != c.DuckDBSuccess) return error.OpenFailed;
+        if (c.duckdb_connect(l.db, &l.conn) != c.DuckDBSuccess) return error.OpenFailed;
+        var buf: [1024]u8 = undefined;
+        try execOn(&l, err, "SET threads = 1");
+        try execOn(&l, err, "SET memory_limit = '256MB'");
+        try execOn(&l, err, std.fmt.bufPrint(&buf, "ATTACH '{s}' AS {s}", .{ uri, catalog }) catch return error.OpenFailed);
+        return l;
     }
 
-    fn setErr(self: *Node, msg: []const u8) void {
-        const n = @min(msg.len, self.err.len);
-        @memcpy(self.err[0..n], msg[0..n]);
-        self.err_len = n;
-    }
-
-    pub fn close(self: *Node) void {
+    fn close(self: *Local) void {
         if (self.conn != null) c.duckdb_disconnect(&self.conn);
         if (self.db != null) c.duckdb_close(&self.db);
     }
 
-    pub fn sqlCatalog(self: *const Node) []const u8 {
-        return if (self.remote) "" else catalog;
-    }
-
-    fn runLocal(self: *Node, sql: []const u8, out: *ResultT) Error!void {
+    fn run(self: *Local, err: *ErrBuf, sql: []const u8, out: *ResultT) Error!void {
         const z = heap.dupeSentinel(u8, sql, 0) catch return error.OutOfMemory;
         defer heap.free(z);
         out.* = .{};
         if (c.duckdb_query(self.conn, z.ptr, &out.local) != c.DuckDBSuccess) {
             const m = c.duckdb_result_error(&out.local);
-            self.setErr(if (m != null) std.mem.span(m) else "lỗi không rõ");
+            err.set(if (m != null) std.mem.span(m) else "lỗi không rõ");
             c.duckdb_destroy_result(&out.local);
             out.* = .{};
             return error.QueryFailed;
         }
     }
+};
 
-    fn runRemote(self: *Node, sql: []const u8, out: *ResultT) Error!void {
-        const fd = wire.connectTcp(self.host, self.port) catch {
-            self.setErr("không kết nối được node");
+/// Node từ xa: mỗi truy vấn là một kết nối TCP tới `duck-node` theo wire protocol.
+const Remote = struct {
+    token: ?[]const u8,
+    host: [4]u8,
+    port: u16,
+    appender: bool,
+
+    fn open(cfg: config.Node) Error!Remote {
+        const hp = parseHostPort(cfg.uri) orelse return error.OpenFailed;
+        return .{ .token = cfg.token, .host = hp.host, .port = hp.port, .appender = cfg.appender };
+    }
+
+    fn connect(self: *const Remote, err: *ErrBuf) Error!c_int {
+        return wire.connectTcp(self.host, self.port) catch {
+            err.set("không kết nối được node");
             return error.QueryFailed;
         };
+    }
+
+    fn run(self: *const Remote, err: *ErrBuf, sql: []const u8, out: *ResultT) Error!void {
+        const fd = try self.connect(err);
         defer _ = c.close(fd);
         var req: std.ArrayList(u8) = .empty;
         defer req.deinit(heap);
         wire.encodeRequest(heap, &req, self.token orelse "", sql) catch return error.OutOfMemory;
         wire.writeAll(fd, req.items) catch {
-            self.setErr("không gửi được truy vấn tới node");
+            err.set("không gửi được truy vấn tới node");
             return error.QueryFailed;
         };
         const resp = wire.readResponse(heap, fd) catch {
-            self.setErr("không đọc được phản hồi của node");
+            err.set("không đọc được phản hồi của node");
             return error.QueryFailed;
         };
         switch (resp) {
             .err => |m| {
-                self.setErr(m);
+                err.set(m);
                 heap.free(m);
                 return error.QueryFailed;
             },
@@ -135,58 +167,198 @@ pub const Node = struct {
         }
     }
 
+    fn query(self: *const Remote, err: *ErrBuf, sql: []const u8, out: *ResultT) Error!void {
+        const full = try withSearchPath(sql);
+        defer heap.free(full);
+        return self.run(err, full, out);
+    }
+
+    fn appendRows(self: *const Remote, err: *ErrBuf, schema: []const u8, table: []const u8, ncols: usize, cells: []const []const ?[]const u8, upsert: bool, kinds: []const u8) Error!u64 {
+        const fd = try self.connect(err);
+        defer _ = c.close(fd);
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(heap);
+        wire.encodeAppendRequest(heap, &req, self.token orelse "", schema, table, ncols, cells, upsert, kinds) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.QueryFailed;
+        wire.writeAll(fd, req.items) catch {
+            err.set("không gửi được dòng tới node");
+            return error.QueryFailed;
+        };
+        var f = wire.readFrame(heap, fd) catch {
+            err.set("không đọc được phản hồi append của node");
+            return error.QueryFailed;
+        };
+        defer f.deinit();
+        if (f.kind == wire.frame_err) {
+            err.set(f.payload);
+            return error.QueryFailed;
+        }
+        if (f.kind != wire.frame_end or f.payload.len != 8) return error.QueryFailed;
+        return std.mem.readInt(u64, f.payload[0..8], .big);
+    }
+
+    fn stream(self: *const Remote, err: *ErrBuf, sql: []const u8, oids: []const u32, typmods: []const i32) Error!Stream {
+        const full = try withSearchPath(sql);
+        defer heap.free(full);
+        const fd = try self.connect(err);
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(heap);
+        wire.encodeStreamRequest(heap, &req, self.token orelse "", full, oids, typmods) catch {
+            _ = c.close(fd);
+            return error.OutOfMemory;
+        };
+        wire.writeAll(fd, req.items) catch {
+            _ = c.close(fd);
+            err.set("không gửi được truy vấn tới node");
+            return error.QueryFailed;
+        };
+        return .{ .gpa = heap, .fd = fd };
+    }
+};
+
+/// Hai implementation sau một giao diện. Phần dùng chung nằm trong `Node`.
+const Transport = union(enum) {
+    local: Local,
+    remote: Remote,
+
+    fn close(self: *Transport) void {
+        switch (self.*) {
+            .local => |*l| l.close(),
+            .remote => {},
+        }
+    }
+
+    fn run(self: *Transport, err: *ErrBuf, sql: []const u8, out: *ResultT) Error!void {
+        switch (self.*) {
+            .local => |*l| try l.run(err, sql, out),
+            .remote => |*r| try r.run(err, sql, out),
+        }
+    }
+
+    fn query(self: *Transport, err: *ErrBuf, sql: []const u8, out: *ResultT) Error!void {
+        switch (self.*) {
+            .local => |*l| try l.run(err, sql, out),
+            .remote => |*r| try r.query(err, sql, out),
+        }
+    }
+
+    fn catalog(self: *const Transport) []const u8 {
+        return switch (self.*) {
+            .local => catalog_name,
+            .remote => "",
+        };
+    }
+
+    fn offsetTable(self: *const Transport) []const u8 {
+        return switch (self.*) {
+            .local => "node.main._sync_offset",
+            .remote => "main._sync_offset",
+        };
+    }
+
+    fn canSpanTxn(self: *const Transport) bool {
+        return switch (self.*) {
+            .local => true,
+            .remote => false,
+        };
+    }
+
+    /// Node từ xa có appender và khối có dòng: dòng đi qua appender thay vì INSERT văn bản.
+    fn appendEnabled(self: *const Transport) bool {
+        return switch (self.*) {
+            .local => false,
+            .remote => |r| r.appender,
+        };
+    }
+
+    /// Có thể gửi cả transaction (BEGIN … COMMIT) trong một lượt không.
+    fn wholeTxnScript(self: *const Transport, apps_len: usize) bool {
+        return switch (self.*) {
+            .local => false,
+            .remote => |r| !(r.appender and apps_len > 0),
+        };
+    }
+
+    fn appendRows(self: *Transport, err: *ErrBuf, schema: []const u8, table: []const u8, ncols: usize, cells: []const []const ?[]const u8, upsert: bool, kinds: []const u8) Error!u64 {
+        return switch (self.*) {
+            .local => error.QueryFailed,
+            .remote => |*r| r.appendRows(err, schema, table, ncols, cells, upsert, kinds),
+        };
+    }
+
+    /// Node từ xa rollback transaction còn dở trước khi BEGIN mới.
+    fn beforeBegin(self: *Transport, err: *ErrBuf) void {
+        switch (self.*) {
+            .local => {},
+            .remote => |*r| execOn(r, err, "ROLLBACK") catch {},
+        }
+    }
+};
+
+const catalog_name = catalog;
+
+pub const Node = struct {
+    pub const Result = ResultT;
+    t: Transport,
+    err: ErrBuf = .{},
+
+    pub fn open(cfg: config.Node) Error!Node {
+        if (config.isRemote(cfg.uri)) {
+            var n = Node{ .t = .{ .remote = try Remote.open(cfg) } };
+            execOn(&n.t.remote, &n.err, "ROLLBACK") catch {};
+            try n.execNode("SELECT 1");
+            return n;
+        }
+        var n = Node{ .t = .{ .local = .{} } };
+        errdefer n.close();
+        n.t = .{ .local = try Local.open(cfg.uri, &n.err) };
+        return n;
+    }
+
+    pub fn close(self: *Node) void {
+        self.t.close();
+    }
+
+    pub fn lastError(self: *const Node) []const u8 {
+        return self.err.get();
+    }
+
+    pub fn isRemote(self: *const Node) bool {
+        return std.meta.activeTag(self.t) == .remote;
+    }
+
+    pub fn sqlCatalog(self: *const Node) []const u8 {
+        return self.t.catalog();
+    }
+
     pub fn run(self: *Node, sql: []const u8, out: *ResultT) Error!void {
-        if (self.remote) return self.runRemote(sql, out);
-        return self.runLocal(sql, out);
+        return self.t.run(&self.err, sql, out);
+    }
+
+    pub fn query(self: *Node, sql: []const u8, out: *ResultT) Error!void {
+        return self.t.query(&self.err, sql, out);
     }
 
     pub fn exec(self: *Node, sql: []const u8) Error!void {
-        var res: ResultT = .{};
-        try self.run(sql, &res);
-        res.deinit();
-    }
-
-    pub fn canSpanTxn(self: *const Node) bool {
-        return !self.remote;
+        return execOn(&self.t, &self.err, sql);
     }
 
     pub fn execNode(self: *Node, sql: []const u8) Error!void {
         try self.exec(sql);
     }
 
-    pub fn query(self: *Node, sql: []const u8, out: *ResultT) Error!void {
-        if (!self.remote) return self.run(sql, out);
-        const full = std.fmt.allocPrint(heap, "SET search_path = 'public,main'; {s}", .{sql}) catch return error.OutOfMemory;
-        defer heap.free(full);
-        return self.run(full, out);
+    pub fn canSpanTxn(self: *const Node) bool {
+        return self.t.canSpanTxn();
     }
 
-    pub fn open(cfg: config.Node) Error!Node {
-        var n = Node{};
-        errdefer n.close();
-        if (config.isRemote(cfg.uri)) {
-            n.remote = true;
-            n.uri = cfg.uri;
-            n.token = cfg.token;
-            n.appender = cfg.appender;
-            const hp = parseHostPort(cfg.uri) orelse return error.OpenFailed;
-            n.host = hp.host;
-            n.port = hp.port;
-            n.exec("ROLLBACK") catch {};
-            try n.execNode("SELECT 1");
-            return n;
-        }
-        if (c.duckdb_open(null, &n.db) != c.DuckDBSuccess) return error.OpenFailed;
-        if (c.duckdb_connect(n.db, &n.conn) != c.DuckDBSuccess) return error.OpenFailed;
-        var buf: [1024]u8 = undefined;
-        try n.exec("SET threads = 1");
-        try n.exec("SET memory_limit = '256MB'");
-        try n.exec(std.fmt.bufPrint(&buf, "ATTACH '{s}' AS {s}", .{ cfg.uri, catalog }) catch return error.OpenFailed);
-        return n;
+    pub fn openStream(self: *Node, sql: []const u8, oids: []const u32, typmods: []const i32) Error!Stream {
+        return switch (self.t) {
+            .local => error.QueryFailed,
+            .remote => |*r| r.stream(&self.err, sql, oids, typmods),
+        };
     }
 
     fn offsetTable(self: *const Node) []const u8 {
-        return if (self.remote) "main._sync_offset" else "node.main._sync_offset";
+        return self.t.offsetTable();
     }
 
     pub fn ensureOffsetTable(self: *Node) Error!void {
@@ -228,58 +400,31 @@ pub const Node = struct {
 
     /// Gửi một khối dòng qua appender của node từ xa. Trả số dòng đã ghi.
     pub fn appendRows(self: *Node, schema: []const u8, table: []const u8, ncols: usize, cells: []const []const ?[]const u8, upsert: bool, kinds: []const u8) Error!u64 {
-        if (!self.remote) return error.QueryFailed;
-        const fd = wire.connectTcp(self.host, self.port) catch {
-            self.setErr("không kết nối được node");
-            return error.QueryFailed;
-        };
-        defer _ = c.close(fd);
-        var req: std.ArrayList(u8) = .empty;
-        defer req.deinit(heap);
-        wire.encodeAppendRequest(heap, &req, self.token orelse "", schema, table, ncols, cells, upsert, kinds) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.QueryFailed;
-        wire.writeAll(fd, req.items) catch {
-            self.setErr("không gửi được dòng tới node");
-            return error.QueryFailed;
-        };
-        var f = wire.readFrame(heap, fd) catch {
-            self.setErr("không đọc được phản hồi append của node");
-            return error.QueryFailed;
-        };
-        defer f.deinit();
-        if (f.kind == wire.frame_err) {
-            self.setErr(f.payload);
-            return error.QueryFailed;
-        }
-        if (f.kind != wire.frame_end or f.payload.len != 8) return error.QueryFailed;
-        return std.mem.readInt(u64, f.payload[0..8], .big);
+        return self.t.appendRows(&self.err, schema, table, ncols, cells, upsert, kinds);
     }
 
     pub fn rollbackKeepError(self: *Node) void {
-        var saved: [512]u8 = undefined;
-        const msg = self.lastError();
-        const n = msg.len;
-        @memcpy(saved[0..n], msg);
+        const saved = self.err;
         self.exec("ROLLBACK") catch {};
-        @memcpy(self.err[0..n], saved[0..n]);
-        self.err_len = n;
+        self.err = saved;
     }
 
     fn applyParts(self: *Node, stmts: []const []const u8, apps: []const append_mod.Append, begin: bool, commit: bool, upd: []const u8) Error!void {
         if (begin) {
-            if (self.remote) self.exec("ROLLBACK") catch {};
+            self.t.beforeBegin(&self.err);
             try self.exec("BEGIN");
         }
-        if (self.remote and self.appender) {
+        if (self.t.appendEnabled()) {
             var i: usize = 0;
             for (apps) |ap| {
-                if (ap.at > i) try self.execSegment(stmts[i..ap.at], null);
+                if (ap.at > i) try self.execSegment(stmts[i..ap.at]);
                 i = ap.at + 1;
                 _ = self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells, ap.upsert, ap.kinds) catch |e| {
                     if (e == error.OutOfMemory) return e;
                     try self.execNode(stmts[ap.at]);
                 };
             }
-            try self.execSegment(stmts[i..], null);
+            try self.execSegment(stmts[i..]);
         } else {
             for (stmts) |st| try self.exec(st);
         }
@@ -289,17 +434,13 @@ pub const Node = struct {
         }
     }
 
-    fn execSegment(self: *Node, stmts: []const []const u8, tail: ?[]const u8) Error!void {
+    fn execSegment(self: *Node, stmts: []const []const u8) Error!void {
         var aw = std.Io.Writer.Allocating.init(heap);
         defer aw.deinit();
         const w = &aw.writer;
         for (stmts) |s| {
             w.writeAll(s) catch return error.OutOfMemory;
             w.writeAll(";\n") catch return error.OutOfMemory;
-        }
-        if (tail) |t| {
-            w.writeAll(t) catch return error.OutOfMemory;
-            w.writeAll(";\nCOMMIT") catch return error.OutOfMemory;
         }
         if (aw.written().len == 0) return;
         try self.execNode(aw.written());
@@ -314,7 +455,7 @@ pub const Node = struct {
     pub fn applyPart(self: *Node, stmts: []const []const u8, apps: []const append_mod.Append, begin: bool, commit: bool, lsn: u64, stream_id: []const u8) Error!void {
         var b: [300]u8 = undefined;
         const upd = std.fmt.bufPrint(&b, "UPDATE {s} SET lsn = {d}, stream_id = '{s}'", .{ self.offsetTable(), lsn, stream_id }) catch return error.QueryFailed;
-        if (self.remote and begin and commit and !(self.appender and apps.len > 0)) {
+        if (begin and commit and self.t.wholeTxnScript(apps.len)) {
             var aw = std.Io.Writer.Allocating.init(heap);
             defer aw.deinit();
             const w = &aw.writer;
@@ -390,28 +531,6 @@ pub const Stream = struct {
         _ = c.close(self.fd);
     }
 };
-
-pub fn openStream(self: *Node, sql: []const u8, oids: []const u32, typmods: []const i32) Error!Stream {
-    if (!self.remote) return error.QueryFailed;
-    const full = std.fmt.allocPrint(heap, "SET search_path = 'public,main'; {s}", .{sql}) catch return error.OutOfMemory;
-    defer heap.free(full);
-    const fd = wire.connectTcp(self.host, self.port) catch {
-        self.setErr("không kết nối được node");
-        return error.QueryFailed;
-    };
-    var req: std.ArrayList(u8) = .empty;
-    defer req.deinit(heap);
-    wire.encodeStreamRequest(heap, &req, self.token orelse "", full, oids, typmods) catch {
-        _ = c.close(fd);
-        return error.OutOfMemory;
-    };
-    wire.writeAll(fd, req.items) catch {
-        _ = c.close(fd);
-        self.setErr("không gửi được truy vấn tới node");
-        return error.QueryFailed;
-    };
-    return .{ .gpa = heap, .fd = fd };
-}
 
 const HostPort = struct { host: [4]u8, port: u16 };
 
@@ -527,7 +646,7 @@ test "stream từ node: batch DataRow đúng, bool thành t/f, NULL là -1" {
 
     var n = try Node.open(.{ .name = "s", .uri = "node:127.0.0.1:19504", .token = "tokn" });
     defer n.close();
-    var st = try openStream(&n, "SELECT 7::INTEGER AS a, true AS b, NULL::VARCHAR AS c UNION ALL SELECT 8, false, 'xin'", &.{ 23, wire.oid_bool, 25 }, &.{ -1, -1, -1 });
+    var st = try n.openStream("SELECT 7::INTEGER AS a, true AS b, NULL::VARCHAR AS c UNION ALL SELECT 8, false, 'xin'", &.{ 23, wire.oid_bool, 25 }, &.{ -1, -1, -1 });
     defer st.deinit();
     const batch = (try st.next()).?;
     var off: usize = 0;
@@ -576,11 +695,11 @@ test "stream từ node: lỗi SQL và lệch số cột đều báo lỗi" {
     defer th.join();
     var n = try Node.open(.{ .name = "s", .uri = "node:127.0.0.1:19505", .token = "tokn" });
     defer n.close();
-    var bad = try openStream(&n, "SELEKT 1", &.{23}, &.{-1});
+    var bad = try n.openStream("SELEKT 1", &.{23}, &.{-1});
     defer bad.deinit();
     try std.testing.expectError(error.QueryFailed, bad.next());
     try std.testing.expect(std.mem.indexOf(u8, bad.errorText(), "syntax") != null);
-    var mism = try openStream(&n, "SELECT 1, 2", &.{23}, &.{-1});
+    var mism = try n.openStream("SELECT 1, 2", &.{23}, &.{-1});
     defer mism.deinit();
     try std.testing.expectError(error.QueryFailed, mism.next());
     try std.testing.expect(std.mem.indexOf(u8, mism.errorText(), "số cột") != null);

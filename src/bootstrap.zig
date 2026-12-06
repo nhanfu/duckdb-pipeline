@@ -335,7 +335,7 @@ pub fn runWith(a: Allocator, pg_conninfo: [:0]const u8, nd: *node_mod.Node, hb: 
     defer c.PQfinish(conn);
     if (c.PQstatus(conn) != c.CONNECTION_OK) return error.PgConnectFailed;
     const pg = Pg{ .conn = conn };
-    const mode: Mode = if (opts.mode == .copy_append and !nd.remote) .copy_sql else opts.mode;
+    const mode: Mode = if (opts.mode == .copy_append and !nd.isRemote()) .copy_sql else opts.mode;
 
     try pg.exec("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     defer pg.exec("ROLLBACK") catch {};

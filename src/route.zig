@@ -138,7 +138,7 @@ pub const Pool = struct {
         n.* = try node_mod.Node.open(self.cfgs[i]);
         errdefer n.close();
         // Truy vấn không có schema đi vào `public` như trên Postgres.
-        if (!n.remote) n.exec("USE node.public") catch try n.exec("USE node.main");
+        if (!n.isRemote()) n.exec("USE node.public") catch try n.exec("USE node.main");
         self.conns[i] = n;
         return n;
     }
