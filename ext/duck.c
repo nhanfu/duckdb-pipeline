@@ -262,8 +262,7 @@ static bool route_eligible(QueryDesc *qd)
 		if (rte->rtekind == RTE_RELATION)
 		{
 			Relation rel = relation_open(rte->relid, NoLock);
-			bool ok = (rel->rd_rel->relkind == RELKIND_RELATION || rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
-				&& rel_in_scope(rel);
+			bool ok = rel->rd_rel->relkind == RELKIND_RELATION && rel_in_scope(rel);
 			relation_close(rel, NoLock);
 			if (!ok)
 				return false;
