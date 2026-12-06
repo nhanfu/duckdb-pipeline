@@ -18,12 +18,10 @@ extern fn duck_c_sleep_ms(ms: c_long) void;
 extern fn duck_c_interrupted() c_int;
 
 const Guc = struct {
-    const queue_path = 0;
-    const conninfo = 1;
-    const slot = 2;
-    const nodes = 3;
-    const publication = 4;
-    const config_file = 5;
+    const conninfo = 0;
+    const slot = 1;
+    const publication = 2;
+    const config_file = 3;
     const node_timeout_s = 0;
     const wait_ms = 1;
     const config_gen = 2;
@@ -115,21 +113,21 @@ fn enabled() bool {
 
 fn nodesTextNow() []const u8 {
     refreshSettings();
-    if (configPath().len > 0) return cfg_nodes_text orelse "";
-    return if (duck_c_guc_str(Guc.nodes)) |p| std.mem.span(p) else "";
+    return cfg_nodes_text orelse "";
 }
 
 const LoopCfg = struct {
     arena: std.heap.ArenaAllocator,
     cfg: pipeline.Config,
     nodes: []config.Node,
-    app: ?*appconfig.App,
+    app: *appconfig.App,
     gen: c_int,
     path: []const u8,
-    nodes_text: []const u8,
 
     fn load() !*LoopCfg {
         refreshSettings();
+        if (configPath().len == 0) return error.NoConfig;
+        const copy: *appconfig.App = if (cfg_app) |*a| a else return error.NoConfig;
         const self = try gpa.create(LoopCfg);
         errdefer gpa.destroy(self);
         self.arena = std.heap.ArenaAllocator.init(gpa);
@@ -137,36 +135,19 @@ const LoopCfg = struct {
         const a = self.arena.allocator();
         self.gen = duck_c_guc_int(Guc.config_gen);
         self.path = try a.dupe(u8, configPath());
-        self.app = null;
-        if (self.path.len > 0) {
-            if (cfg_app == null) return error.NoConfig;
-            const copy: *appconfig.App = &cfg_app.?;
-            self.app = copy;
-            self.nodes_text = try a.dupe(u8, try copy.nodesText(a));
-            self.nodes = try config.parseNodes(a, self.nodes_text);
-            for (self.nodes) |*nd| for (copy.nodes) |an| if (std.mem.eql(u8, an.name, nd.name)) {
-                nd.appender = an.appender;
-            };
-            self.cfg = .{
-                .pg_conninfo = try copy.conninfo(a),
-                .slot = try a.dupe(u8, gucStr(Guc.slot, "duck_slot")),
-                .publication = try a.dupe(u8, gucStr(Guc.publication, "duck_pub")),
-                .queue_path = if (self.nodes.len > 1) try a.dupeSentinel(u8, copy.queue_path orelse return error.QueuePathRequired, 0) else null,
-                .node_timeout_ms = @as(i64, copy.node_timeout_s) * 1000,
-            };
-        } else {
-            self.nodes_text = try a.dupe(u8, if (duck_c_guc_str(Guc.nodes)) |p| std.mem.span(p) else "");
-            self.nodes = try config.parseNodes(a, self.nodes_text);
-            const qp = gucStr(Guc.queue_path, "");
-            if (self.nodes.len > 1 and qp.len == 0) return error.QueuePathRequired;
-            self.cfg = .{
-                .pg_conninfo = try a.dupeSentinel(u8, gucStr(Guc.conninfo, "dbname=postgres"), 0),
-                .slot = try a.dupe(u8, gucStr(Guc.slot, "duck_slot")),
-                .publication = try a.dupe(u8, gucStr(Guc.publication, "duck_pub")),
-                .queue_path = if (self.nodes.len > 1) try a.dupeSentinel(u8, qp, 0) else null,
-                .node_timeout_ms = @as(i64, duck_c_guc_int(Guc.node_timeout_s)) * 1000,
-            };
-        }
+        self.app = copy;
+        const nodes_text = try a.dupe(u8, try copy.nodesText(a));
+        self.nodes = try config.parseNodes(a, nodes_text);
+        for (self.nodes) |*nd| for (copy.nodes) |an| if (std.mem.eql(u8, an.name, nd.name)) {
+            nd.appender = an.appender;
+        };
+        self.cfg = .{
+            .pg_conninfo = try copy.conninfo(a),
+            .slot = try a.dupe(u8, gucStr(Guc.slot, "duck_slot")),
+            .publication = try a.dupe(u8, gucStr(Guc.publication, "duck_pub")),
+            .queue_path = if (self.nodes.len > 1) try a.dupeSentinel(u8, copy.queue_path orelse return error.QueuePathRequired, 0) else null,
+            .node_timeout_ms = @as(i64, copy.node_timeout_s) * 1000,
+        };
         return self;
     }
 
@@ -178,12 +159,7 @@ const LoopCfg = struct {
     fn stale(self: *const LoopCfg) bool {
         refreshSettings();
         if (duck_c_guc_int(Guc.config_gen) != self.gen) return true;
-        if (!std.mem.eql(u8, configPath(), self.path)) return true;
-        if (self.path.len == 0) {
-            const cur = if (duck_c_guc_str(Guc.nodes)) |p| std.mem.span(p) else "";
-            return !std.mem.eql(u8, cur, self.nodes_text);
-        }
-        return false;
+        return !std.mem.eql(u8, configPath(), self.path);
     }
 };
 
@@ -205,7 +181,8 @@ fn relayLoop() !void {
     const lc = try LoopCfg.load();
     defer lc.deinit();
     const cfg = lc.cfg;
-    if (lc.app) |app| {
+    {
+        const app = lc.app;
         const r = scope.sync(gpa, app, cfg.publication) catch |e| {
             var d: [200]u8 = undefined;
             logf(WARNING, "duck relay: áp phạm vi replicate lỗi: {s} {s}", .{ @errorName(e), lastPgError(&d, cfg.pg_conninfo) });
@@ -305,7 +282,7 @@ export fn duck_zig_query(node: [*:0]const u8, sql: [*:0]const u8, as_json: c_int
         return null;
     };
     const idx = p.byName(std.mem.span(node)) orelse {
-        setErr(err, errlen, "node không tồn tại trong duck.nodes");
+        setErr(err, errlen, "node không có trong cấu hình");
         return null;
     };
     const nd = p.open(idx) catch {
@@ -352,7 +329,7 @@ export fn duck_zig_wait_lsn(node: [*:0]const u8, lsn: u64, timeout_ms: c_int, er
         return 2;
     };
     const idx = p.byName(std.mem.span(node)) orelse {
-        setErr(err, errlen, "node không tồn tại trong duck.nodes");
+        setErr(err, errlen, "node không có trong cấu hình");
         return 2;
     };
     const nd = p.open(idx) catch {

@@ -2,8 +2,8 @@
 //! Dùng một transaction REPEATABLE READ: dựng lại từng bảng trên node rồi đổ dữ liệu.
 //! Node sau đó đọc stream từ đầu phần còn giữ lại; các event cũ hơn snapshot được replay idempotent
 //! (upsert/delete theo khóa) nên trạng thái hội tụ.
-//! Ba cách đổ dữ liệu: `fetch_sql` (FETCH con trỏ + INSERT nhiều dòng), `copy_sql` (COPY TO STDOUT + INSERT),
-//! `copy_append` (COPY TO STDOUT + appender của node từ xa, lô lớn). Node cục bộ không có appender nên dùng `copy_sql`.
+//! Hai cách đổ dữ liệu: `copy_sql` (COPY TO STDOUT + INSERT, cho node cục bộ) và `copy_append`
+//! (COPY TO STDOUT + appender của node từ xa, lô lớn).
 const std = @import("std");
 const c = @import("c");
 const ddl = @import("ddl.zig");
@@ -24,7 +24,7 @@ pub const Heartbeat = struct {
     }
 };
 
-pub const Mode = enum { fetch_sql, copy_sql, copy_append };
+pub const Mode = enum { copy_sql, copy_append };
 
 pub const Table = struct { schema: []const u8, name: []const u8 };
 
@@ -32,7 +32,7 @@ pub const Options = struct {
     mode: Mode = .copy_append,
     /// Số dòng mỗi lô gửi tới appender (`copy_append`).
     append_rows: usize = 20_000,
-    /// Số dòng mỗi câu INSERT (`fetch_sql`, `copy_sql`) và mỗi lần FETCH.
+    /// Số dòng mỗi câu INSERT (`copy_sql`).
     sql_rows: usize = 1000,
     /// Danh sách bảng cần dựng. Mặc định (null) lấy từ `duck_replicated_tables()`.
     tables: ?[]const Table = null,
@@ -91,53 +91,6 @@ fn writeInsertHead(w: *std.Io.Writer, nd: *node_mod.Node, spec: ddl.Spec) Error!
     try w.writeByte(' ');
     try writeColumns(w, spec);
     try w.writeAll(" VALUES ");
-}
-
-fn dumpFetch(a: Allocator, pg: Pg, nd: *node_mod.Node, spec: ddl.Spec, opts: Options, hb: Heartbeat) Error!void {
-    var qw = std.Io.Writer.Allocating.init(a);
-    defer qw.deinit();
-    try qw.writer.writeAll("DECLARE duck_bs NO SCROLL CURSOR FOR SELECT ");
-    for (spec.columns, 0..) |col, i| {
-        if (i > 0) try qw.writer.writeAll(", ");
-        try sqlgen.ident(&qw.writer, col.name);
-    }
-    try qw.writer.writeAll(" FROM ");
-    try sqlgen.ident(&qw.writer, spec.schema);
-    try qw.writer.writeByte('.');
-    try sqlgen.ident(&qw.writer, spec.name);
-    try pg.exec(qw.written());
-    defer pg.exec("CLOSE duck_bs") catch {};
-
-    var head = std.Io.Writer.Allocating.init(a);
-    defer head.deinit();
-    try writeInsertHead(&head.writer, nd, spec);
-    var fetch_buf: [64]u8 = undefined;
-    const fetch_sql = std.fmt.bufPrint(&fetch_buf, "FETCH {d} FROM duck_bs", .{opts.sql_rows}) catch unreachable;
-
-    while (true) {
-        const r = try pg.query(fetch_sql);
-        defer c.PQclear(r);
-        const n: usize = @intCast(c.PQntuples(r));
-        if (n == 0) break;
-        var aw = std.Io.Writer.Allocating.init(a);
-        defer aw.deinit();
-        try aw.writer.writeAll(head.written());
-        for (0..n) |row| {
-            if (row > 0) try aw.writer.writeAll(", ");
-            try aw.writer.writeByte('(');
-            for (0..spec.columns.len) |col| {
-                if (col > 0) try aw.writer.writeAll(", ");
-                if (c.PQgetisnull(r, @intCast(row), @intCast(col)) != 0) {
-                    try aw.writer.writeAll("NULL");
-                } else {
-                    try typemap.writeLiteral(&aw.writer, c.PQftype(r, @intCast(col)), cell(r, row, col));
-                }
-            }
-            try aw.writer.writeByte(')');
-        }
-        try nd.execNode(aw.written());
-        hb.call();
-    }
 }
 
 /// Vị trí một ô trong `bytes` của lô; `is_null` thì không đọc `bytes`.
@@ -257,7 +210,6 @@ const CopySink = struct {
                 switch (self.mode) {
                     .copy_sql => try self.sql.writer.writeAll("NULL"),
                     .copy_append => try self.batch.spans.append(self.a, .{ .start = 0, .end = 0, .is_null = true }),
-                    .fetch_sql => unreachable,
                 }
                 continue;
             }
@@ -288,7 +240,6 @@ const CopySink = struct {
                     }
                     try self.batch.spans.append(self.a, .{ .start = start, .end = self.batch.bytes.written().len, .is_null = false });
                 },
-                .fetch_sql => unreachable,
             }
         }
         if (col != ncols) return error.BadRow;
@@ -302,7 +253,6 @@ const CopySink = struct {
                 self.batch.rows += 1;
                 if (self.batch.rows == self.batch.max_rows) try self.batch.flush(self.nd, self.spec, self.hb);
             },
-            .fetch_sql => unreachable,
         }
     }
 
@@ -310,7 +260,6 @@ const CopySink = struct {
         switch (self.mode) {
             .copy_sql => try self.flushSql(),
             .copy_append => try self.batch.flush(self.nd, self.spec, self.hb),
-            .fetch_sql => unreachable,
         }
     }
 };
@@ -372,7 +321,6 @@ fn dumpCopy(a: Allocator, pg: Pg, nd: *node_mod.Node, spec: ddl.Spec, mode: Mode
 
 fn dumpTable(a: Allocator, pg: Pg, nd: *node_mod.Node, spec: ddl.Spec, mode: Mode, opts: Options, hb: Heartbeat) Error!void {
     switch (mode) {
-        .fetch_sql => try dumpFetch(a, pg, nd, spec, opts, hb),
         .copy_sql, .copy_append => try dumpCopy(a, pg, nd, spec, mode, opts, hb),
     }
 }
@@ -506,7 +454,7 @@ test "bootstrap dựng bảng và đổ dữ liệu đủ kiểu từ Postgres t
     try std.testing.expectEqualStrings("12.50", try scalar(&nd, "SELECT price FROM node.public.bs_a WHERE id=1", &b));
     try std.testing.expectEqualStrings("NULL", try scalar(&nd, "SELECT price FROM node.public.bs_a WHERE id=2", &b));
     try std.testing.expectEqualStrings("3", try scalar(&nd, "SELECT count(*) FROM node.public.bs_nopk", &b)); // trùng giữ nguyên
-    try std.testing.expectEqualStrings("2500", try scalar(&nd, "SELECT count(*) FROM node.bs_s.t2", &b)); // nhiều lô FETCH
+    try std.testing.expectEqualStrings("2500", try scalar(&nd, "SELECT count(*) FROM node.bs_s.t2", &b)); // nhiều lô
     const off = try nd.readOffset();
     try std.testing.expectEqualStrings("0-0", off.streamId());
 
@@ -601,7 +549,7 @@ test "COPY: giải mã text, NULL, mảng, bytea, Unicode khớp SELECT trực t
     defer nd.close();
 
     const tables = [_]Table{.{ .schema = "public", .name = "bs_cp" }};
-    const modes = [_]Mode{ .fetch_sql, .copy_sql, .copy_append };
+    const modes = [_]Mode{ .copy_sql, .copy_append };
     for (modes) |m| {
         try runWith(a, "dbname=duck_test", &nd, .{ .beat = noBeat }, .{ .mode = m, .append_rows = 700, .sql_rows = 1000, .tables = &tables });
         var b: [64]u8 = undefined;

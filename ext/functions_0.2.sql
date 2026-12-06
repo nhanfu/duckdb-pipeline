@@ -23,7 +23,7 @@ END $$;
 CREATE FUNCTION duck_status() RETURNS TABLE(item text, value text) LANGUAGE plpgsql AS $$
 BEGIN
   RETURN QUERY SELECT 'enabled', current_setting('duck.enabled');
-  RETURN QUERY SELECT 'config_file', coalesce(nullif(current_setting('duck.config_file', true), ''), '(không dùng, đọc GUC duck.*)');
+  RETURN QUERY SELECT 'config_file', coalesce(nullif(current_setting('duck.config_file', true), ''), '(chưa đặt: relay không chạy)');
   RETURN QUERY SELECT 'config_generation', current_setting('duck.config_generation');
   RETURN QUERY SELECT 'worker ' || w.name, 'pid ' || w.pid FROM duck_workers() w;
   RETURN QUERY SELECT 'slot ' || slot_name,

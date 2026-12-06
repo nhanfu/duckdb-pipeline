@@ -64,10 +64,8 @@ static void ensure_exit_cb(void)
 	}
 }
 
-static char *g_queue_path = NULL;
 static char *g_conninfo = NULL;
 static char *g_slot = NULL;
-static char *g_nodes = NULL;
 static char *g_publication = NULL;
 static char *g_config_file = NULL;
 static int g_config_gen = 0;
@@ -81,12 +79,10 @@ static bool g_tunnel = false;
 const char *duck_c_guc_str(int id)
 {
 	switch (id) {
-	case 0: return g_queue_path;
-	case 1: return g_conninfo;
-	case 2: return g_slot;
-	case 3: return g_nodes;
-	case 4: return g_publication;
-	case 5: return g_config_file;
+	case 0: return g_conninfo;
+	case 1: return g_slot;
+	case 2: return g_publication;
+	case 3: return g_config_file;
 	}
 	return NULL;
 }
@@ -592,14 +588,12 @@ static void register_worker(const char *name, const char *fn)
 
 void _PG_init(void)
 {
-	DefineCustomStringVariable("duck.queue_path", "File hàng đợi DuckDB (chỉ dùng khi có nhiều node; một node thì hàng đợi trong RAM)", NULL, &g_queue_path, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.conninfo", "conninfo tới database đồng bộ", NULL, &g_conninfo, "dbname=postgres", PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.slot", "Tên replication slot", NULL, &g_slot, "duck_slot", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.publication", "Tên publication", NULL, &g_publication, "duck_pub", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.nodes", "Danh sách node: name=uri#token,...", NULL, &g_nodes, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.node_timeout_s", "Giây không báo cáo trước khi loại node", NULL, &g_node_timeout_s, 30, 1, 86400, PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.wait_timeout_ms", "Thời hạn chờ node đạt LSN (read-after-write)", NULL, &g_wait_ms, 5000, 0, 600000, PGC_USERSET, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.config_file", "Đường dẫn file cấu hình YAML (rỗng: dùng các GUC duck.*)", NULL, &g_config_file, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.config_file", "Đường dẫn file cấu hình YAML (bắt buộc; rỗng thì relay không chạy)", NULL, &g_config_file, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.config_generation", "Tăng khi nạp lại cấu hình (duckctl reload)", NULL, &g_config_gen, 0, 0, INT_MAX, PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("duck.enabled", "Bật/tắt relay, dispatcher và định tuyến đọc (duckctl start/stop)", NULL, &g_enabled, true, PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("duck.autostart", "Tự đăng ký worker khi Postgres khởi động", NULL, &g_autostart, true, PGC_POSTMASTER, 0, NULL, NULL, NULL);

@@ -17,7 +17,7 @@ Tài liệu này là kế hoạch làm việc. Mục tiêu: giảm code thừa, 
 | Bước | Nội dung | Trạng thái |
 |---|---|---|
 | 1 | Loại `duck_ctl` khỏi luồng replicate | Xong, commit `1c5900c`, lọc ở relay (không đổi publication) |
-| 2 | Chốt một nguồn cấu hình, bỏ đường bootstrap thừa | Đang làm: parser YAML đã thay bằng libyaml (`f50df55`); phần còn lại chưa làm |
+| 2 | Chốt một nguồn cấu hình, bỏ đường bootstrap thừa | Đã làm: YAML là nguồn duy nhất (GUC `duck.nodes`, `duck.queue_path` đã bỏ), bootstrap còn `copy_sql` và `copy_append`, parser YAML dùng libyaml. e2e `-n 3`: 149 kiểm tra đạt, 0 lỗi |
 | 3 | Gộp hàng đợi về một đường file | Chưa làm |
 | 4 | Worker theo node, heartbeat không phụ thuộc vòng lặp | Chưa làm |
 | 5 | Refactor `client/node.zig`, `nodesrv.zig`, gom bộ xử lý text | Chưa làm |
@@ -33,7 +33,7 @@ Ghi chú về bước 1: kế hoạch ban đầu là bỏ `node_flag` và `scope
 **Việc cần làm**
 1. Chốt nguồn sự thật: đề xuất YAML là nguồn duy nhất; GUC `duck.nodes` và `duck.queue_path` chỉ còn là giá trị dự phòng hoặc bị bỏ. Ghi rõ quyết định vào một ADR mới.
 2. Xác định ai còn đọc GUC `duck.nodes` (ext.zig, e2e.sh) và chuyển sang YAML.
-3. Bootstrap: giữ `copy_append` cho node từ xa. Node cục bộ dùng đường `copy_sql` hiện có, hoặc chuyển test sang node từ xa rồi bỏ `copy_sql` nếu bench không cần. Quyết định sau khi đo: bench có dùng `fetch_sql` không.
+3. Bootstrap: giữ `copy_append` cho node từ xa, `copy_sql` cho node cục bộ (node cục bộ không có appender). `fetch_sql` đã bỏ: bench không cần để so sánh.
 
 **Rủi ro**
 - Bootstrap bọc transaction cho node từ xa đã từng làm hỏng bootstrap (commit `9ec83e9`, đã revert ở `8b8704e`). Mọi thay đổi bootstrap phải có test trên node từ xa, không chỉ node cục bộ.
@@ -114,9 +114,9 @@ Mỗi mục ghi hành động, điều kiện để làm, và rủi ro. Mục c�
 | # | Đối tượng | Hành động | Điều kiện | Rủi ro / ghi chú |
 |---|---|---|---|---|
 | L1 | Hàng đợi RAM (`queue.zig`, 6 nhánh `mem`) | Xóa khỏi production (bước 3) | Đo một node chế độ file: thời gian từ commit tới node có dữ liệu không kém quá mức chấp nhận được | Test cần thư mục tạm. ADR 0005 đặt RAM cho một node, cần đổi ADR |
-| L2 | Bootstrap `fetch_sql` | Xóa nhánh và tham số `bench/bootstrap_bench.zig` | Bench không còn cần để so sánh | Chỉ dùng trong bench và test; không có node nào dùng |
-| L3 | Bootstrap `copy_sql` | **Quyết định.** Xóa nếu node cục bộ được thay bằng node từ xa trong test; giữ nếu test cục bộ cần | Bạn chốt cách test node cục bộ | Node cục bộ không có appender, nên `copy_sql` là đường duy nhất cho nó |
-| L4 | GUC `duck.nodes`, `duck.queue_path`, `duck.config_file` | Xóa sau khi chốt YAML là nguồn duy nhất (bước 2) | Đã chuyển `test/e2e.sh` (dùng `ALTER SYSTEM SET duck.nodes`) sang YAML | Nếu không chọn YAML thì L4 bị hủy |
+| L2 | Bootstrap `fetch_sql` | **Đã xóa** (bootstrap.zig, bench) | — | Test bootstrap chạy hai chế độ còn lại |
+| L3 | Bootstrap `copy_sql` | **Giữ.** Mặc định đã chọn: node cục bộ không có appender, nên `copy_sql` là đường duy nhất cho nó | — | Nếu sau này bỏ node cục bộ khỏi test thì xem lại |
+| L4 | GUC `duck.nodes`, `duck.queue_path` | **Đã xóa** khỏi `ext/duck.c` và `ext.zig`. `duck.config_file` là đường duy nhất | `duckctl load` bắt buộc trước khi relay chạy | Server cũ còn giá trị trong `postgresql.auto.conf` cần `ALTER SYSTEM RESET` (đã làm trên máy này) |
 | L5 | Parser YAML tự viết (`yaml.zig`, 313 dòng) | **Đã làm** (commit `f50df55`): giữ YAML, dùng libyaml. `yaml.zig` còn ~160 dòng, API không đổi | Cần `libyaml-dev` trên máy build (đã cài) | Anchor và block scalar nay được đọc; alias vẫn bị từ chối |
 | L6 | `duck.tunnel` (stream DataRow, `ext.zig`, `appconfig.zig`, e2e mục 13) | **Quyết định.** Xóa nếu không có workload dùng | Bạn xác nhận không dùng; có số đo chứng minh lợi ích thì giữ | Hiện chỉ e2e kiểm tra. Xóa thì đổi e2e mục 13 |
 | L7 | Bộ đệm đọc 8192 (`cache_window`, `queue.zig`) | **Giữ.** Không xóa | — | ADR 0006: không có bộ đệm, đọc theo lô chậm gấp 4 lần |

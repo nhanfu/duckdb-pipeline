@@ -118,9 +118,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const m: bootstrap.Mode = if (std.mem.eql(u8, mode, "fetch_sql"))
-        .fetch_sql
-    else if (std.mem.eql(u8, mode, "copy_sql"))
+    const m: bootstrap.Mode = if (std.mem.eql(u8, mode, "copy_sql"))
         .copy_sql
     else if (std.mem.eql(u8, mode, "copy_append"))
         .copy_append

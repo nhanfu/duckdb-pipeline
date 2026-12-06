@@ -26,7 +26,6 @@ NODE() { NODEX "$1" "SET search_path = 'public,main'; $2"; }
 REMOVED() { $PSQL -c "SELECT coalesce((SELECT removed::int FROM duck_ctl.node_flag WHERE name='n$1'), 0)"; }
 SCOPEHASH() { $PSQL -c "SELECT coalesce((SELECT v FROM duck_ctl.scope WHERE k='scope'), '')"; }
 PGD() { $PSQL -c "SET duck.route_reads=off" -c "$1" | tail -n 1; }
-NODES_GUC() { local s="" i; for i in $(seq 1 $N); do s+="${s:+,}n$i=node:localhost:$(port $i)#tok$i"; done; echo "$s"; }
 nodes_block() {
   local i o
   for i in $(seq 1 $N); do
@@ -103,11 +102,8 @@ for i in $(seq 1 $N); do
   for t in $(seq 1 50); do [ "$(NODEX $i 'SELECT 1')" = 1 ] && break; sleep 0.2; done
   expect "node n$i nghe tại cổng $(port $i)" "1" "$(NODEX $i 'SELECT 1')"
 done
-$PSQL -c "ALTER SYSTEM SET duck.nodes = '$(NODES_GUC)'" -c "ALTER SYSTEM SET duck.queue_path = '$([ $N -gt 1 ] && echo $QUEUE)'" -c "SELECT pg_reload_conf()" >/dev/null
-if [ "${APPENDER:-0}" = 1 ]; then
-  write_cfg "    - public"
-  $CTL -c $CFG load >/dev/null && echo "  (APPENDER=1: nạp cấu hình YAML có appender: true cho mọi node)"
-fi
+write_cfg "    - public"
+$CTL -c $CFG load >/dev/null && echo "  (APPENDER=${APPENDER:-0}: nạp cấu hình YAML cho mọi node)"
 
 if want 1; then
 echo "== 1. DML đi tới các node"
@@ -276,7 +272,7 @@ grep -q "schemas" $DIR/bad.out && ok "thông báo lỗi nêu rõ khóa thiếu" 
 write_cfg "    - name: public\n      tables: [khong_ton_tai_xyz]"
 $CTL -c $CFG load >$DIR/bad.out 2>&1; rc=$?
 expect "load từ chối bảng không tồn tại (mã thoát 1)" "1" "$rc"
-expect "file cấu hình hỏng không được áp" "" "$($PSQL -c "SHOW duck.config_file")"
+expect "file cấu hình hỏng không được áp (giữ đường dẫn cũ)" "$CFG" "$($PSQL -c "SHOW duck.config_file")"
 
 $PSQL -c "SET client_min_messages=warning" -c "DROP SCHEMA IF EXISTS e_in CASCADE" -c "DROP SCHEMA IF EXISTS e_out CASCADE" -c "CREATE SCHEMA e_in" -c "CREATE TABLE e_in.t(id int primary key, v text)" -c "INSERT INTO e_in.t VALUES (1,'a')" >/dev/null
 write_cfg "    - public\n    - e_in"
@@ -285,7 +281,7 @@ $CTL -c $CFG load && ok "load" || bad "load" "mã 0" "lỗi"
 expect "server dùng đúng file cấu hình" "$CFG" "$($PSQL -c "SHOW duck.config_file")"
 waitfor "publication theo phạm vi YAML (comment duck-scope)" "$PSQL -c \"SELECT left(obj_description(oid,'pg_publication'),11) FROM pg_publication WHERE pubname='duck_pub'\"" "duck-scope:" 150
 waitfor "relay chạy sau khi nạp" "workers" 1 150
-expect "bảng trong phạm vi: public.e_users, e_in.t" "1" "$($PSQL -c "SELECT count(*) FROM duck_replicated_tables() WHERE schemaname='e_in' AND tablename='t'")"
+waitfor "bảng trong phạm vi: e_in.t vào publication" "$PSQL -c \"SELECT count(*) FROM duck_replicated_tables() WHERE schemaname='e_in' AND tablename='t'\"" "1" 150
 
 $PSQL -c "CREATE SCHEMA e_out" -c "CREATE TABLE e_out.t(id int primary key)" -c "INSERT INTO e_out.t VALUES (1),(2)" \
       -c "CREATE TABLE e_in.t2(id int primary key)" -c "INSERT INTO e_in.t2 VALUES (1)" -c "INSERT INTO e_in.t VALUES (2,'b')" >/dev/null
@@ -341,20 +337,19 @@ write_cfg "    - public" file; chmod 644 $CFG
 $CTL -c $CFG reload >/dev/null
 
 $PSQL -c "DROP ROLE IF EXISTS e_plain" -c "CREATE ROLE e_plain" >/dev/null
-out=$($PSQL -c "SET ROLE e_plain" -c "SHOW duck.nodes" 2>&1 | tail -n 1)
-echo "$out" | grep -qi "pg_read_all_settings" && ok "user thường không đọc được duck.nodes" || bad "GUC duck.nodes" "bị từ chối" "$out"
+expect "GUC duck.nodes không còn dùng" "" "$($PSQL -c "SELECT coalesce(nullif(current_setting('duck.nodes', true), ''), '')")"
 out=$($PSQL -c "SET ROLE e_plain" -c "SHOW duck.conninfo" 2>&1 | tail -n 1)
 echo "$out" | grep -qi "pg_read_all_settings" && ok "user thường không đọc được duck.conninfo" || bad "GUC duck.conninfo" "bị từ chối" "$out"
 $PSQL -c "DROP ROLE e_plain" >/dev/null
 
-$PSQL -c "ALTER SYSTEM RESET duck.config_file" -c "ALTER SYSTEM RESET duck.config_generation" -c "SELECT pg_reload_conf()" >/dev/null
-waitfor "về chế độ GUC" "$PSQL -c \"SHOW duck.config_file\"" "" 50
 sleep 4
 $PSQL -c "SET client_min_messages=warning" -c "DROP PUBLICATION duck_pub" -c "CREATE PUBLICATION duck_pub FOR ALL TABLES" -c "DROP SCHEMA e_in CASCADE" -c "DROP SCHEMA e_out CASCADE" >/dev/null
 $PSQL -c "DELETE FROM duck_ctl.scope" >/dev/null
-waitfor "worker chạy ở chế độ GUC" "workers" 1 100
+$CTL -c $CFG reload >/dev/null
+waitfor "publication theo phạm vi YAML sau dọn dẹp" "$PSQL -c \"SELECT left(obj_description(oid,'pg_publication'),11) FROM pg_publication WHERE pubname='duck_pub'\"" "duck-scope:" 150
+waitfor "worker chạy sau dọn dẹp" "workers" 1 100
 $PSQL -c "INSERT INTO e_users(id,name) VALUES (6002,'cuoi')" >/dev/null
-waitnode "đồng bộ lại ở chế độ GUC" "SELECT name FROM e_users WHERE id=6002" "cuoi"
+waitnode "đồng bộ lại sau dọn dẹp" "SELECT name FROM e_users WHERE id=6002" "cuoi"
 
 fi
 
