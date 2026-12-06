@@ -16,6 +16,8 @@ pub const SecretRef = union(enum) {
     env: []const u8,
 };
 
+pub const QueueMode = enum { file, wal };
+
 pub const App = struct {
     arena: std.heap.ArenaAllocator,
     wipe: std.ArrayList([]u8) = .empty,
@@ -27,6 +29,7 @@ pub const App = struct {
     pg_user: ?[]const u8 = null,
     pg_password: ?[]const u8 = null,
     queue_path: ?[]const u8 = null,
+    queue_mode: QueueMode = .file,
     nodes: []config.Node = &.{},
     node_timeout_s: u32 = 30,
     tunnel: bool = false,
@@ -359,8 +362,23 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
         if (sec.ref == .inline_) app.has_inline_secret = true;
     }
     if (root.get("queue")) |q| {
-        try checkKeys(q, &.{"path"}, "queue", d);
+        try checkKeys(q, &.{ "path", "mode" }, "queue", d);
         if (q.get("path")) |v| app.queue_path = try scalarOf(v, "queue.path", d);
+        if (q.get("mode")) |v| {
+            const m = try scalarOf(v, "queue.mode", d);
+            if (std.mem.eql(u8, m, "wal")) {
+                app.queue_mode = .wal;
+            } else if (std.mem.eql(u8, m, "file")) {
+                app.queue_mode = .file;
+            } else {
+                d.set("queue.mode phải là 'file' hoặc 'wal'", .{});
+                return error.Invalid;
+            }
+        }
+        if (app.queue_mode == .wal and app.queue_path != null) {
+            d.set("queue.path không dùng khi queue.mode là 'wal'", .{});
+            return error.Invalid;
+        }
     }
     if (root.get("node_timeout_s")) |v| {
         app.node_timeout_s = try intOf(u32, v, "node_timeout_s", d);
@@ -422,7 +440,7 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
         app.nodes = try list.toOwnedSlice(a);
         app.node_token_refs = try refs.toOwnedSlice(a);
     }
-    if (app.nodes.len > 0 and app.queue_path == null) {
+    if (app.nodes.len > 0 and app.queue_path == null and app.queue_mode == .file) {
         d.set("queue.path là bắt buộc khi có node", .{});
         return error.Invalid;
     }
@@ -562,6 +580,24 @@ pub fn loadFile(gpa: Allocator, path: []const u8, d: *Diag) Error!App {
 
 // ---------------- tests ----------------
 
+test "queue.mode wal: node không cần queue.path" {
+    const a = std.testing.allocator;
+    var d: Diag = .{};
+    var app = try parse(a,
+        \\queue:
+        \\  mode: wal
+        \\nodes:
+        \\  - name: n1
+        \\    uri: /tmp/x.duckdb
+        \\replicate:
+        \\  database: app
+        \\  schemas: [public]
+    , &d);
+    defer app.deinit();
+    try std.testing.expectEqual(QueueMode.wal, app.queue_mode);
+    try std.testing.expect(app.queue_path == null);
+}
+
 test "đọc cấu hình đầy đủ" {
     const a = std.testing.allocator;
     var d: Diag = .{};
@@ -684,6 +720,8 @@ test "từ chối cấu hình sai" {
     try expectInvalid("replicat:\n  x: 1\n" ++ ok_tail, "khóa không hợp lệ");
     try expectInvalid("queue:\n  host: x\n" ++ ok_tail, "queue");
     try expectInvalid("nodes:\n  - name: n1\n    uri: x\n  - name: n2\n    uri: y\n" ++ ok_tail, "queue.path");
+    try expectInvalid("queue:\n  mode: kafka\n" ++ ok_tail, "queue.mode");
+    try expectInvalid("queue:\n  mode: wal\n  path: /x\n" ++ ok_tail, "queue.path");
     try expectInvalid("nodes:\n  - name: n1\n" ++ ok_tail, "uri");
     try expectInvalid("nodes:\n  - name: n1\n    uri: x\n  - name: n1\n    uri: y\n" ++ ok_tail, "trùng");
     try expectInvalid("node_timeout_s: 0\n" ++ ok_tail, "node_timeout_s");

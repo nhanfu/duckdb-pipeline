@@ -14,6 +14,7 @@ pub const pipeline = @import("pipeline.zig");
 pub const route = @import("route.zig");
 pub const queue = @import("queue.zig");
 pub const bus = @import("bus.zig");
+pub const walfeed = @import("walfeed.zig");
 pub const ack = @import("ack.zig");
 pub const config = @import("config.zig");
 pub const yaml = @import("yaml.zig");

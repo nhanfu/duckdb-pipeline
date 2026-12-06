@@ -175,7 +175,11 @@ pub const Ctl = struct {
             } else try o.print("  schema   : {s} (tất cả bảng)\n", .{s.name});
         }
         if (app.nodes.len > 1) {
-            try o.print("  queue    : {s}\n", .{app.queue_path orelse "(thiếu queue.path)"});
+            if (app.queue_mode == .wal) {
+                try o.writeAll("  queue    : wal (mỗi node một slot)\n");
+            } else {
+                try o.print("  queue    : {s}\n", .{app.queue_path orelse "(thiếu queue.path)"});
+            }
         } else {
             try o.writeAll("  queue    : không dùng (một node)\n");
         }

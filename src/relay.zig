@@ -207,7 +207,7 @@ pub const Session = struct {
         }
     }
 
-    fn validName(n: []const u8) bool {
+    pub fn validName(n: []const u8) bool {
         if (n.len == 0 or n.len > 63) return false;
         for (n) |ch| if (!std.ascii.isLower(ch) and !std.ascii.isDigit(ch) and ch != '_') return false;
         return true;

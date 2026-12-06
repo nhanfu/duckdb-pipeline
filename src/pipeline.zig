@@ -9,6 +9,7 @@ const queue_mod = @import("queue.zig");
 const sync = @import("sync.zig");
 const node_mod = @import("client/node.zig");
 const bus_mod = @import("bus.zig");
+const walfeed = @import("walfeed.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Config = struct {
@@ -16,6 +17,7 @@ pub const Config = struct {
     slot: []const u8 = "duck_slot",
     publication: []const u8 = "duck_pub",
     queue_path: [:0]const u8,
+    wal: bool = false,
     node_timeout_ms: i64 = 30_000,
     io_timeout_ms: u32 = 5_000,
 };
@@ -117,7 +119,7 @@ pub const RelayDriver = struct {
 };
 
 pub const Report = struct {
-    bus: *bus_mod.Bus,
+    bus: ?*bus_mod.Bus,
     name: []const u8,
     now: *const fn () i64,
     stop: ?*const std.atomic.Value(bool) = null,
@@ -126,21 +128,61 @@ pub const Report = struct {
 fn beat(ctx: ?*anyopaque) error{Cancelled}!void {
     const rp: *Report = @ptrCast(@alignCast(ctx.?));
     if (rp.stop) |s| if (s.load(.acquire)) return error.Cancelled;
-    rp.bus.report(rp.name, 0, "0-0", rp.now()) catch {};
+    if (rp.bus) |b| b.report(rp.name, 0, "0-0", rp.now()) catch {};
 }
 
 pub const Failure = struct { msg: [200]u8, len: usize, bus_down: bool };
 
+pub const Transport = union(enum) {
+    file: bus_mod.NodeBus,
+    wal: *walfeed.Feed,
+
+    fn deinit(self: *Transport) void {
+        switch (self.*) {
+            .file => |*nb| nb.deinit(),
+            .wal => |f| f.close(),
+        }
+    }
+
+    pub fn safeLsn(self: *Transport) u64 {
+        return switch (self.*) {
+            .file => |*nb| nb.safeLsn(),
+            .wal => |f| f.safeLsn(),
+        };
+    }
+
+    pub fn readAfter(self: *Transport, id: []const u8, count: usize) ![]queue_mod.Entry {
+        return switch (self.*) {
+            .file => |*nb| nb.readAfter(id, count),
+            .wal => |f| f.readAfter(id, count),
+        };
+    }
+
+    pub fn loadRel(self: *Transport, oid: u32) ?[]const u8 {
+        return switch (self.*) {
+            .file => |*nb| nb.loadRel(oid),
+            .wal => |f| f.loadRel(oid),
+        };
+    }
+
+    pub fn report(self: *Transport, name: []const u8, lsn: u64, pos_id: []const u8, now_ms: i64) !void {
+        switch (self.*) {
+            .file => |*nb| try nb.report(name, lsn, pos_id, now_ms),
+            .wal => |f| try f.report(lsn),
+        }
+    }
+};
+
 /// Một node chạy trên thread riêng: bootstrap, áp dụng queue, heartbeat.
 /// Thread relay không gọi các hàm của node; chỉ start, stop và takeFailure.
 pub const NodeRunner = struct {
-    const W = dispatcher.Worker(bus_mod.NodeBus, node_mod.Node);
+    const W = dispatcher.Worker(Transport, node_mod.Node);
 
     gpa: Allocator,
     cfg: Config,
     spec: config.Node,
-    bus: *bus_mod.Bus,
-    nb: ?bus_mod.NodeBus = null,
+    bus: ?*bus_mod.Bus,
+    nb: ?Transport = null,
     nd: ?*node_mod.Node = null,
     worker: ?W = null,
     thread: ?std.Thread = null,
@@ -157,7 +199,7 @@ pub const NodeRunner = struct {
     node_err: [200]u8 = undefined,
     node_err_len: usize = 0,
 
-    pub fn init(gpa: Allocator, cfg: Config, spec: config.Node, bus: *bus_mod.Bus) NodeRunner {
+    pub fn init(gpa: Allocator, cfg: Config, spec: config.Node, bus: ?*bus_mod.Bus) NodeRunner {
         return .{ .gpa = gpa, .cfg = cfg, .spec = spec, .bus = bus, .err_mu = sync.Mutex.init() };
     }
 
@@ -174,7 +216,7 @@ pub const NodeRunner = struct {
     /// Dừng thread (kể cả khi đang bootstrap) rồi giải phóng kết nối của node.
     pub fn stop(self: *NodeRunner) void {
         self.stop_flag.store(true, .release);
-        self.bus.wake();
+        if (self.bus) |b| b.wake();
         if (self.thread) |t| t.join();
         self.thread = null;
         self.teardown();
@@ -182,8 +224,10 @@ pub const NodeRunner = struct {
 
     fn runLoop(self: *NodeRunner) void {
         while (!self.stop_flag.load(.acquire)) {
-            const seen = self.bus.generation();
-            if (!self.tick(relay.nowMs())) self.bus.waitGen(seen, 50);
+            const seen = if (self.bus) |b| b.generation() else 0;
+            if (!self.tick(relay.nowMs())) {
+                if (self.bus) |b| b.waitGen(seen, 50) else _ = c.usleep(50 * 1000);
+            }
         }
     }
 
@@ -205,7 +249,7 @@ pub const NodeRunner = struct {
     fn teardown(self: *NodeRunner) void {
         if (self.worker) |*w| w.deinit();
         self.worker = null;
-        if (self.nb) |*nb| nb.deinit();
+        if (self.nb) |*t| t.deinit();
         self.nb = null;
         if (self.nd) |n| {
             n.close();
@@ -259,16 +303,23 @@ pub const NodeRunner = struct {
         }
         try nd.ensureOffsetTable();
         const off = try nd.readOffset();
-        const removed = self.bus.isRemoved(self.spec.name);
+        const removed = if (self.bus) |b| b.isRemoved(self.spec.name) else false;
+        if (self.cfg.wal) self.nb = .{ .wal = try walfeed.Feed.open(self.gpa, self.cfg.pg_conninfo, self.cfg.slot, self.spec.name) };
         if (off.streamId().len == 0 or removed) {
-            try self.bus.report(self.spec.name, 0, "0-0", now_ms);
-            if (removed) try self.bus.clearRemoved(self.spec.name);
+            if (self.bus) |b| {
+                try b.report(self.spec.name, 0, "0-0", now_ms);
+                if (removed) try b.clearRemoved(self.spec.name);
+            }
             var rp = Report{ .bus = self.bus, .name = self.spec.name, .now = relay.nowMs, .stop = &self.stop_flag };
             try bootstrap.run(self.gpa, self.cfg.pg_conninfo, nd, .{ .ctx = &rp, .beat = beat });
             self.bootstraps += 1;
         }
         self.nd = nd;
-        self.nb = bus_mod.NodeBus.init(self.bus);
+        if (self.cfg.wal) {
+            try self.nb.?.wal.start(self.cfg.publication);
+        } else {
+            self.nb = .{ .file = bus_mod.NodeBus.init(self.bus.?) };
+        }
         self.worker = W.init(self.gpa, self.spec.name, &self.nb.?, nd, nd.sqlCatalog());
         self.worker.?.clock = relay.nowMs;
         try self.worker.?.resync();
@@ -291,7 +342,7 @@ pub const NodeRunner = struct {
         }
         if (now_ms - self.last_removed_check_ms >= 2000) {
             self.last_removed_check_ms = now_ms;
-            if (self.bus.isRemoved(self.spec.name)) {
+            if (self.bus != null and self.bus.?.isRemoved(self.spec.name)) {
                 self.teardown();
                 self.retry_at_ms = 0;
                 return false;
@@ -492,9 +543,9 @@ test "end-to-end: hàng đợi parquet, thư mục bị mất giữa chừng: re
     queue_mod.removeTree(std.testing.allocator, qpath);
     e.rd = try RelayDriver.open(env.a, env.cfg, "dbname=duck_test replication=database");
     if (e.runner.worker) |*old| old.deinit();
-    if (e.runner.nb) |*nb| nb.deinit();
+    if (e.runner.nb) |*t| t.deinit();
     e.runner.bus = &e.rd.bus;
-    e.runner.nb = bus_mod.NodeBus.init(&e.rd.bus);
+    e.runner.nb = .{ .file = bus_mod.NodeBus.init(&e.rd.bus) };
     e.runner.worker = NodeRunner.W.init(env.a, "e2e", &e.runner.nb.?, e.runner.nd.?, e.runner.nd.?.sqlCatalog());
     try e.runner.worker.?.resync();
 
