@@ -1,5 +1,6 @@
 #include <duckdb.h>
 #include <libpq-fe.h>
+#include <yaml.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>

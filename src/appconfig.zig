@@ -687,7 +687,7 @@ test "từ chối cấu hình sai" {
     try expectInvalid("nodes:\n  - name: n1\n" ++ ok_tail, "uri");
     try expectInvalid("nodes:\n  - name: n1\n    uri: x\n  - name: n1\n    uri: y\n" ++ ok_tail, "trùng");
     try expectInvalid("node_timeout_s: 0\n" ++ ok_tail, "node_timeout_s");
-    try expectInvalid("queue: [\n" ++ ok_tail, "dòng 1");
+    try expectInvalid("queue: [\n" ++ ok_tail, "flow sequence");
 }
 
 test "đọc file không tồn tại" {

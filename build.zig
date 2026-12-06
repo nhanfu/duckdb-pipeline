@@ -28,6 +28,7 @@ pub fn build(b: *std.Build) void {
     core.addRPath(.{ .cwd_relative = duckdb_dir });
     core.linkSystemLibrary("duckdb", .{});
     core.linkSystemLibrary("pq", .{});
+    core.linkSystemLibrary("yaml", .{});
 
     // duckctl: công cụ dòng lệnh điều khiển extension
     const cli_mod = b.createModule(.{
@@ -81,6 +82,7 @@ pub fn build(b: *std.Build) void {
         ext_mod.addRPath(.{ .cwd_relative = duckdb_dir });
         ext_mod.linkSystemLibrary("duckdb", .{});
         ext_mod.linkSystemLibrary("pq", .{});
+        ext_mod.linkSystemLibrary("yaml", .{});
         ext_mod.addIncludePath(.{ .cwd_relative = inc });
         ext_mod.addCSourceFile(.{ .file = b.path("ext/duck.c"), .flags = &.{ "-fPIC", "-fno-strict-aliasing", "-fwrapv" } });
         const lib = b.addLibrary(.{ .name = "duck", .linkage = .dynamic, .root_module = ext_mod });
