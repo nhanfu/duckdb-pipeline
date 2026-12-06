@@ -53,6 +53,13 @@ Ghi chú về bước 1: kế hoạch ban đầu là bỏ `node_flag` và `scope
 1. Bỏ chế độ RAM khỏi production. Giữ một đường file duy nhất; test dùng thư mục tạm.
 2. Đổi trigger ghi từ số message sang kích thước (ví dụ 8 MB hoặc 64k message), để giảm số file mà không cần compaction thường xuyên.
 3. Đơn giản hóa compaction: một ngưỡng theo số file, một cửa sổ, không cần chọn cửa sổ theo số dòng nếu không đo được lợi ích.
+4. **Bộ ghi và bộ đọc Parquet tự viết** thay cho DuckDB (`COPY ... TO`, `read_parquet`). DuckDB vẫn dùng cho DB của node, chỉ bỏ khỏi đường I/O của queue. Phạm vi tối thiểu:
+   - Ghi: một row group, ba cột bắt buộc (`seq` INT64, `lsn` INT64, `msg` BYTE_ARRAY), mã hóa PLAIN, không có definition level (cột `REQUIRED`), footer thrift compact theo đặc tả Parquet.
+   - Đọc: chỉ đọc đúng định dạng trên (file do chính ta ghi) và kiểm tra magic `PAR1`, số dòng, kiểu cột; từ chối mọi thứ khác bằng lỗi rõ ràng.
+   - Nén: bắt đầu không nén. Quyết định ZSTD sau khi đo kích thước file và thời gian ghi. Nếu cần ZSTD, dùng thư viện hệ thống như libyaml (liên kết qua `c.h`).
+   - Module đề xuất: `src/parquet.zig` (ghi, đọc, thrift), tách khỏi `queue.zig` (chính sách segment, trim, compaction).
+   - Kiểm chứng: DuckDB đọc được file do bộ ghi của ta sinh ra (`SELECT count(*), md5(...)`), dùng làm test tương thích; và ngược lại bộ đọc của ta đọc được file mẫu do DuckDB ghi với cùng schema.
+   - `rels.parquet` và các `read_parquet` trong `compact()` và `readAfter()` đổi sang bộ đọc mới.
 
 **Rủi ro**
 - Một node sẽ ghi file Parquet, tốn I/O hơn RAM. Đo trước khi bỏ: thời gian từ commit tới node có dữ liệu, một node và ba node.
@@ -75,6 +82,7 @@ Ghi chú về bước 1: kế hoạch ban đầu là bỏ `node_flag` và `scope
 1. Tách mỗi node thành một thread (hoặc một vòng lặp riêng) với hàng đợi lệnh. Relay chỉ đọc slot và đẩy vào queue; thread của node đọc queue và áp dụng.
 2. Heartbeat được gửi từ thread của node, độc lập với các node khác. Expire chỉ đánh dấu node không gửi heartbeat trong `node_timeout_ms`, không phải node đang bị vòng lặp chung chặn.
 3. Chốt cách chia sẻ trạng thái giữa thread: bus hiện không thread-safe. Đề xuất: mutex (pthread, theo quy ước đã dùng trong `src/client/`) cho `bus` và `nodes`; queue chỉ có một ghi viên (relay).
+4. **Mỗi node có một bộ đọc queue riêng** (con trỏ, bộ đệm đọc 8192 dòng, arena scratch). Các thread đọc chung các file segment bất biến, nên không cần khóa khi đọc. Trạng thái dùng chung hiện nằm trong struct `Queue` (`cache`, `scratch`) phải chuyển sang `Reader`. Chỉ `Queue` (relay) được ghi và thay đổi danh sách segment; khi đó thread đọc phải lấy snapshot danh sách segment dưới mutex ngắn.
 4. Tắt `touchAll` sau khi bước này xong, và xóa phần test liên quan nếu không còn cần.
 
 **Rủi ro**
