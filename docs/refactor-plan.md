@@ -1,0 +1,137 @@
+# Kế hoạch refactor duck
+
+Ngày: 2026-12-06. Nhánh: `feat/duckdb-queue`.
+
+Tài liệu này là kế hoạch làm việc. Mục tiêu: giảm code thừa, chốt một đường xử lý cho mỗi việc, và tách vòng lặp relay khỏi các thao tác chặn (bootstrap, áp chunk) để một node không làm các node khác hết hạn heartbeat.
+
+## Nguyên tắc
+
+- Mỗi bước là một commit riêng, có test (`zig build test`, 124 test hiện tại) và, khi đụng replication, có kiểm chứng đầu-cuối: số dòng và md5 khớp Postgres trên cả 3 node, cờ `removed` đều `false`.
+- Mọi thao tác thay đổi publication hoặc cài lại extension làm trên hệ thống đang chạy phải kiểm tra trước: không có walsender đang dùng, và đã có sẵn đường khôi phục. Đã có một lần `DROP PUBLICATION` làm `duck_pub` biến mất trong vài giây khi relay đang chạy.
+- Không thêm comment vào code (quy tắc của dự án).
+- Không dùng `EXCEPT` trong `CREATE PUBLICATION ... FOR ALL TABLES`: PostgreSQL 18 ở máy này không hỗ trợ.
+- Phụ thuộc hệ thống: `libyaml-dev` (build), `libpq`, `libduckdb`. Ghi rõ khi triển khai máy mới.
+
+## Trạng thái hiện tại
+
+| Bước | Nội dung | Trạng thái |
+|---|---|---|
+| 1 | Loại `duck_ctl` khỏi luồng replicate | Xong, commit `1c5900c`, lọc ở relay (không đổi publication) |
+| 2 | Chốt một nguồn cấu hình, bỏ đường bootstrap thừa | Đang làm: parser YAML đã thay bằng libyaml (`f50df55`); phần còn lại chưa làm |
+| 3 | Gộp hàng đợi về một đường file | Chưa làm |
+| 4 | Worker theo node, heartbeat không phụ thuộc vòng lặp | Chưa làm |
+| 5 | Refactor `client/node.zig`, `nodesrv.zig`, gom bộ xử lý text | Chưa làm |
+
+Ghi chú về bước 1: kế hoạch ban đầu là bỏ `node_flag` và `scope` khỏi `duck_pub`. Không làm được vì PG 18 không có `EXCEPT`. Lọc ở relay đạt cùng kết quả cho hàng đợi (message `U` của `duck_ctl` về 0), nhưng WAL của các bảng này vẫn được sinh ra. Nếu muốn bỏ hẳn, cần đổi publication sang danh sách bảng tường minh, và phải làm trong một bước riêng có kế hoạch rollout.
+
+## Bước 2: một nguồn cấu hình, một đường bootstrap
+
+**Vấn đề**
+- Danh sách node đến từ ba nơi: GUC `duck.nodes`, file YAML qua `duck.config_file` (`appconfig.zig`, 804 dòng, kèm `yaml.zig`, 313 dòng), và bảng `duck_ctl.scope`.
+- `bootstrap.zig` có ba chế độ: `fetch_sql`, `copy_sql`, `copy_append`. Chỉ `copy_append` là đường chuẩn cho node từ xa. `fetch_sql` và `copy_sql` còn dùng cho node cục bộ và benchmark.
+
+**Việc cần làm**
+1. Chốt nguồn sự thật: đề xuất YAML là nguồn duy nhất; GUC `duck.nodes` và `duck.queue_path` chỉ còn là giá trị dự phòng hoặc bị bỏ. Ghi rõ quyết định vào một ADR mới.
+2. Xác định ai còn đọc GUC `duck.nodes` (ext.zig, e2e.sh) và chuyển sang YAML.
+3. Bootstrap: giữ `copy_append` cho node từ xa. Node cục bộ dùng đường `copy_sql` hiện có, hoặc chuyển test sang node từ xa rồi bỏ `copy_sql` nếu bench không cần. Quyết định sau khi đo: bench có dùng `fetch_sql` không.
+
+**Rủi ro**
+- Bootstrap bọc transaction cho node từ xa đã từng làm hỏng bootstrap (commit `9ec83e9`, đã revert ở `8b8704e`). Mọi thay đổi bootstrap phải có test trên node từ xa, không chỉ node cục bộ.
+
+**Kiểm chứng**
+- Test bootstrap pass cả hai đường còn lại.
+- Reset đầy đủ, bootstrap 3 node, số dòng và md5 của `rw.big1`, `rw.big2` khớp Postgres.
+
+## Bước 3: hàng đợi một đường file
+
+**Vấn đề**
+- `queue.zig` có 6 chỗ rẽ theo `mem` (RAM), `bus.zig` và `relay.zig` cũng phải biết hai chế độ. Mỗi chế độ có test riêng.
+- Chế độ RAM chỉ dùng khi có một node. Chế độ file đã đủ nhanh để dùng luôn cho một node (đo trong ADR 0006).
+- Số file segment lớn: mỗi commit (256 message) tạo một file. Compaction (`mergeWindow`) phải gánh việc này.
+
+**Việc cần làm**
+1. Bỏ chế độ RAM khỏi production. Giữ một đường file duy nhất; test dùng thư mục tạm.
+2. Đổi trigger ghi từ số message sang kích thước (ví dụ 8 MB hoặc 64k message), để giảm số file mà không cần compaction thường xuyên.
+3. Đơn giản hóa compaction: một ngưỡng theo số file, một cửa sổ, không cần chọn cửa sổ theo số dòng nếu không đo được lợi ích.
+
+**Rủi ro**
+- Một node sẽ ghi file Parquet, tốn I/O hơn RAM. Đo trước khi bỏ: thời gian từ commit tới node có dữ liệu, một node và ba node.
+- Queue có trạng thái trên đĩa (`meta`, `rels.parquet`). Khi đổi định dạng trigger, cần reset queue, không đọc tiếp file cũ.
+
+**Kiểm chứng**
+- Test queue (`queue.test`, `pipeline.test` các trường hợp hàng đợi file) pass.
+- Đo lại 3M dòng một transaction: thời gian và số file tạo ra, so với trước.
+
+## Bước 4: worker theo node, heartbeat không phụ thuộc vòng lặp
+
+Đây là bước quan trọng nhất và có rủi ro cao nhất.
+
+**Vấn đề đã thấy trong thực tế**
+- Bootstrap và áp chunk chạy đồng bộ trong vòng lặp `relayLoop` (`ext.zig`). Khi một node bootstrap ~3M dòng, các node khác không được phục vụ và có thể hết hạn `node_timeout_ms` (30 s), bị đánh dấu `removed`, rồi bootstrap lại.
+- Đã vá bằng `Bus.touchAll` (commit `9c72227`). Đây là vá triệu chứng: node không được phục vụ vẫn được coi là còn sống, nên một node chết thật trong lúc các node khác bootstrap sẽ không bị phát hiện cho tới khi bootstrap xong.
+- Đường áp chunk (không phải bootstrap) có cùng vấn đề và chưa được sửa.
+
+**Việc cần làm**
+1. Tách mỗi node thành một thread (hoặc một vòng lặp riêng) với hàng đợi lệnh. Relay chỉ đọc slot và đẩy vào queue; thread của node đọc queue và áp dụng.
+2. Heartbeat được gửi từ thread của node, độc lập với các node khác. Expire chỉ đánh dấu node không gửi heartbeat trong `node_timeout_ms`, không phải node đang bị vòng lặp chung chặn.
+3. Chốt cách chia sẻ trạng thái giữa thread: bus hiện không thread-safe. Đề xuất: mutex (pthread, theo quy ước đã dùng trong `src/client/`) cho `bus` và `nodes`; queue chỉ có một ghi viên (relay).
+4. Tắt `touchAll` sau khi bước này xong, và xóa phần test liên quan nếu không còn cần.
+
+**Rủi ro**
+- Thread hóa dễ gây race trên `Bus`, `Queue` (DuckDB và Parquet chỉ một ghi viên), và trạng thái `duck_ctl`.
+- Trạng thái DuckDB của relay (`queue.zig`) không được truy cập từ nhiều thread.
+- Postgres bgworker (`ext.zig`) là một tiến trình; thread phải được tạo và dừng đúng cách khi `duck_stop`.
+
+**Kiểm chứng**
+- Test trường hợp: một node bootstrap 3M dòng trong khi hai node khác vẫn nhận dữ liệu; không node nào bị `removed`.
+- Test trường hợp: một node dừng thật; node đó bị đánh dấu `removed` trong `node_timeout_ms`, các node khác không bị ảnh hưởng.
+- Đo độ trễ từ commit tới node cho 3M dòng (đã định làm nhưng bị gián đoạn).
+
+## Bước 5: refactor module lớn
+
+Chỉ làm sau khi bước 2–4 ổn định, để tránh thay đổi hai việc cùng lúc.
+
+1. `client/node.zig` (718 dòng, 12 nhánh remote/local): tách interface transport (DuckDB cục bộ, wire tới node từ xa). Mỗi nhánh `if (self.remote)` được chuyển thành một implementation.
+2. `nodesrv.zig` (645 dòng): tách handler append (parse block, list value, staging upsert) khỏi dispatch request.
+3. Ba bộ xử lý text Postgres (`typemap.zig` escape và mảng, `pgarray.zig`, `copy_text.zig`): gom thành một module (ví dụ `pgtext.zig`), giữ nguyên test.
+4. `dispatcher.zig`: hàm `step` (khoảng 100 dòng) trộn đường chunk và đường final. Tách thành hai hàm.
+5. `bus.zig` (338 dòng): tách trạng thái điều khiển (`duck_ctl`) khỏi facade của queue.
+
+Mỗi mục là một commit riêng. Không gộp.
+
+## Mục loại bỏ (over-engineering)
+
+Mỗi mục ghi hành động, điều kiện để làm, và rủi ro. Mục có "quyết định" thì chưa xóa cho tới khi bạn chốt.
+
+| # | Đối tượng | Hành động | Điều kiện | Rủi ro / ghi chú |
+|---|---|---|---|---|
+| L1 | Hàng đợi RAM (`queue.zig`, 6 nhánh `mem`) | Xóa khỏi production (bước 3) | Đo một node chế độ file: thời gian từ commit tới node có dữ liệu không kém quá mức chấp nhận được | Test cần thư mục tạm. ADR 0005 đặt RAM cho một node, cần đổi ADR |
+| L2 | Bootstrap `fetch_sql` | Xóa nhánh và tham số `bench/bootstrap_bench.zig` | Bench không còn cần để so sánh | Chỉ dùng trong bench và test; không có node nào dùng |
+| L3 | Bootstrap `copy_sql` | **Quyết định.** Xóa nếu node cục bộ được thay bằng node từ xa trong test; giữ nếu test cục bộ cần | Bạn chốt cách test node cục bộ | Node cục bộ không có appender, nên `copy_sql` là đường duy nhất cho nó |
+| L4 | GUC `duck.nodes`, `duck.queue_path`, `duck.config_file` | Xóa sau khi chốt YAML là nguồn duy nhất (bước 2) | Đã chuyển `test/e2e.sh` (dùng `ALTER SYSTEM SET duck.nodes`) sang YAML | Nếu không chọn YAML thì L4 bị hủy |
+| L5 | Parser YAML tự viết (`yaml.zig`, 313 dòng) | **Đã làm** (commit `f50df55`): giữ YAML, dùng libyaml. `yaml.zig` còn ~160 dòng, API không đổi | Cần `libyaml-dev` trên máy build (đã cài) | Anchor và block scalar nay được đọc; alias vẫn bị từ chối |
+| L6 | `duck.tunnel` (stream DataRow, `ext.zig`, `appconfig.zig`, e2e mục 13) | **Quyết định.** Xóa nếu không có workload dùng | Bạn xác nhận không dùng; có số đo chứng minh lợi ích thì giữ | Hiện chỉ e2e kiểm tra. Xóa thì đổi e2e mục 13 |
+| L7 | Bộ đệm đọc 8192 (`cache_window`, `queue.zig`) | **Giữ.** Không xóa | — | ADR 0006: không có bộ đệm, đọc theo lô chậm gấp 4 lần |
+| L8 | `flush_every`, `safePoint` (`relay.zig`) | **Giữ**, thay `flush_every` bằng ngưỡng kích thước ở bước 3 | Bước 3 đổi trigger ghi | Là phần của đường bền, không phải nhánh thừa |
+| L9 | Chọn cửa sổ compaction theo số dòng (`mergeWindow`) | Thay bằng 16 segment cũ nhất nếu đo không thấy lợi ích | Đo backlog lớn: số lần ghi lại dữ liệu cũ | Chính `mergeWindow` đã sửa lỗi ghi lại cùng dữ liệu (commit `c17c56e`). Chỉ bỏ khi có số đo thay thế |
+| L10 | `Bus.touchAll` | Xóa | Bước 4 xong và test trường hợp node chết thật pass | Hiện là vá triệu chứng (commit `9c72227`) |
+| L11 | Control plane trong publication (`duck_ctl` vẫn có WAL) | Giữ phần lọc ở relay. Chỉ đổi publication khi có kế hoạch rollout | Bạn chấp nhận WAL của bảng điều khiển; hoặc chuyển publication sang danh sách tường minh | PG 18 không có `EXCEPT` cho `FOR ALL TABLES` |
+| L12 | Tài liệu cũ: ADR 0001, 0002, `docs/duck-architecture.*.json`, `.archify/` | Gom ADR, xóa file sinh ra | Bạn xác nhận không cần giữ | Chưa theo dõi bởi git, không ảnh hưởng code |
+
+Thứ tự xử lý: L4 và L5 cùng bước 2, sau khi chốt L3 và L5 là quyết định của bạn. L1 cùng bước 3. L10 sau bước 4. L6, L11, L12 là quyết định độc lập, làm bất cứ lúc nào sau khi có câu trả lời.
+
+## Tài liệu
+
+- Gom ADR 0001 (Redis) và 0002 vào một ghi chú lịch sử; ghi rõ trạng thái hiện hành trong một ADR mới (kiến trúc hiện tại sau bước 2–4).
+- Cập nhật README: danh sách module, lệnh build/test.
+- Xóa `.archify/` và các file `docs/duck-architecture.*.json` nếu không cần giữ (hiện là file chưa theo dõi, không phải code).
+
+## Việc chưa biết
+
+- Chưa đo độ trễ 3M dòng trên code hiện tại. Số đo cuối cùng cho thấy 30 giây, nhưng chưa phân tích được thời gian tiêu ở relay, queue, dispatcher hay node.
+- Chưa rõ `duck.tunnel` (stream DataRow) có được dùng thật không. Nếu không, bỏ nó trong bước 2.
+- Chưa rõ bench có cần `fetch_sql` không.
+
+## Thứ tự đề xuất
+
+Bước 2 → đo lại → bước 3 → đo lại → bước 4 (trước khi làm, viết test trường hợp node chết thật) → bước 5.
