@@ -2,20 +2,13 @@ const std = @import("std");
 const c = @import("c");
 const ack = @import("ack.zig");
 const queue = @import("queue.zig");
+const control = @import("control.zig");
 const sync = @import("sync.zig");
-const bufZ = queue.bufZ;
 const Allocator = std.mem.Allocator;
 
 pub const max_id = 96;
 
-pub const control_sql =
-    \\CREATE SCHEMA IF NOT EXISTS duck_ctl;
-    \\CREATE UNLOGGED TABLE IF NOT EXISTS duck_ctl.node_status(name text PRIMARY KEY, applied bigint NOT NULL DEFAULT 0,
-    \\  seen_ms bigint NOT NULL DEFAULT 0, pos bigint NOT NULL DEFAULT 0);
-    \\CREATE UNLOGGED TABLE IF NOT EXISTS duck_ctl.relay_status(k text PRIMARY KEY, v text NOT NULL);
-    \\CREATE TABLE IF NOT EXISTS duck_ctl.node_flag(name text PRIMARY KEY, removed boolean NOT NULL DEFAULT false);
-    \\CREATE TABLE IF NOT EXISTS duck_ctl.scope(k text PRIMARY KEY, v text NOT NULL);
-;
+pub const control_sql = control.control_sql;
 
 pub const Error = error{ ControlDown, QueueDown, OutOfMemory, OpenFailed };
 
@@ -41,9 +34,7 @@ pub const Bus = struct {
     safe: u64 = 0,
     confirmed: u64 = 0,
     timeout_ms: i64 = 30_000,
-    ctl: ?*c.PGconn = null,
-    ctl_err: [256]u8 = undefined,
-    ctl_err_len: usize = 0,
+    ctl: control.Control,
 
     pub fn init(gpa: Allocator, queue_path: [:0]const u8) Error!Bus {
         return .{
@@ -51,80 +42,28 @@ pub const Bus = struct {
             .q = queue.Queue.open(gpa, queue_path) catch return error.OpenFailed,
             .mu = sync.Mutex.init(),
             .cv = sync.Cond.init(),
+            .ctl = .{ .gpa = gpa },
         };
     }
 
     pub fn deinit(self: *Bus) void {
         for (self.nodes.items) |n| self.gpa.free(n.name);
         self.nodes.deinit(self.gpa);
-        if (self.ctl) |cn| c.PQfinish(cn);
-        self.ctl = null;
+        self.ctl.deinit();
         self.q.deinit();
         self.cv.deinit();
         self.mu.deinit();
     }
 
-    fn setCtlErr(self: *Bus, msg: [*c]const u8) void {
-        const s = std.mem.trim(u8, std.mem.span(msg), " \n");
-        const k = @min(s.len, self.ctl_err.len);
-        @memcpy(self.ctl_err[0..k], s[0..k]);
-        self.ctl_err_len = k;
-    }
-
-    fn ctlFail(self: *Bus, conn: *c.PGconn, r: ?*c.PGresult) Error {
-        if (r) |res| self.setCtlErr(c.PQresultErrorMessage(res)) else self.setCtlErr(c.PQerrorMessage(conn));
-        return error.ControlDown;
-    }
-
     pub fn attachControl(self: *Bus, conninfo: [:0]const u8) Error!void {
         self.mu.lock();
         defer self.mu.unlock();
-        self.ctl_err_len = 0;
-        const conn = c.PQconnectdb(conninfo.ptr) orelse return error.ControlDown;
-        if (c.PQstatus(conn) != c.CONNECTION_OK) {
-            self.setCtlErr(c.PQerrorMessage(conn));
-            c.PQfinish(conn);
-            return error.ControlDown;
-        }
-        self.ctl = conn;
-        try self.ctlExec("SELECT set_config('duck.route_reads', 'off', false)", &.{});
-        try self.ctlExec(control_sql, &.{});
+        try self.ctl.attach(conninfo);
     }
 
     pub fn errorMessage(self: *const Bus) []const u8 {
-        if (self.ctl_err_len > 0) return self.ctl_err[0..self.ctl_err_len];
+        if (self.ctl.errorMessage().len > 0) return self.ctl.errorMessage();
         return self.q.errorMessage();
-    }
-
-    /// Gọi khi đang giữ `mu`.
-    fn ctlExec(self: *Bus, sql: [:0]const u8, params: []const []const u8) Error!void {
-        const conn = self.ctl orelse return;
-        self.ctl_err_len = 0;
-        if (params.len == 0) {
-            const r = c.PQexec(conn, sql.ptr);
-            defer if (r) |res| c.PQclear(res);
-            if (r == null) return self.ctlFail(conn, null);
-            switch (c.PQresultStatus(r.?)) {
-                c.PGRES_COMMAND_OK, c.PGRES_TUPLES_OK => return,
-                else => return self.ctlFail(conn, r),
-            }
-        }
-        var zs: [8][:0]u8 = undefined;
-        var vals: [8][*c]const u8 = undefined;
-        var made: usize = 0;
-        defer for (zs[0..made]) |z| self.gpa.free(z);
-        for (params, 0..) |p, i| {
-            zs[i] = std.fmt.allocPrintSentinel(self.gpa, "{s}", .{p}, 0) catch return error.OutOfMemory;
-            vals[i] = zs[i].ptr;
-            made += 1;
-        }
-        const r = c.PQexecParams(conn, sql.ptr, @intCast(params.len), null, if (params.len > 0) &vals else null, null, null, 0);
-        defer if (r) |res| c.PQclear(res);
-        if (r == null) return self.ctlFail(conn, null);
-        switch (c.PQresultStatus(r.?)) {
-            c.PGRES_COMMAND_OK, c.PGRES_TUPLES_OK => {},
-            else => return self.ctlFail(conn, r),
-        }
     }
 
     /// Gọi khi đang giữ `mu`.
@@ -230,42 +169,27 @@ pub const Bus = struct {
         defer self.mu.unlock();
         const n = try self.node(name);
         n.removed = true;
-        try self.ctlExec("INSERT INTO duck_ctl.node_flag(name, removed) VALUES ($1, true) ON CONFLICT (name) DO UPDATE SET removed = true", &.{name});
+        try self.ctl.setFlag(name, true);
     }
 
     pub fn setConfirmed(self: *Bus, lsn: u64) Error!void {
         self.mu.lock();
         defer self.mu.unlock();
         self.confirmed = lsn;
-        var b: [24]u8 = undefined;
-        const s = bufZ(&b, "{d}", .{lsn}) catch unreachable;
-        try self.ctlExec("INSERT INTO duck_ctl.relay_status(k, v) VALUES ('confirmed', $1) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v", &.{s});
+        try self.ctl.setConfirmed(lsn);
     }
 
     pub fn syncControl(self: *Bus) Error!void {
         self.mu.lock();
         defer self.mu.unlock();
-        for (self.nodes.items) |n| {
-            var a: [24]u8 = undefined;
-            var s: [24]u8 = undefined;
-            var p: [24]u8 = undefined;
-            const av = bufZ(&a, "{d}", .{n.applied}) catch unreachable;
-            const sv = bufZ(&s, "{d}", .{n.seen_ms}) catch unreachable;
-            const pv = bufZ(&p, "{d}", .{n.pos}) catch unreachable;
-            try self.ctlExec(
-                \\INSERT INTO duck_ctl.node_status(name, applied, seen_ms, pos) VALUES ($1, $2, $3, $4)
-                \\ON CONFLICT (name) DO UPDATE SET applied = EXCLUDED.applied, seen_ms = EXCLUDED.seen_ms, pos = EXCLUDED.pos
-            , &.{ n.name, av, sv, pv });
+        for (self.nodes.items) |n| try self.ctl.writeStatus(n.name, n.applied, n.seen_ms, n.pos);
+        const names = try self.ctl.removedNames(self.gpa);
+        defer {
+            for (names) |nm| self.gpa.free(nm);
+            self.gpa.free(names);
         }
-        const conn = self.ctl orelse return;
-        self.ctl_err_len = 0;
-        const r = c.PQexec(conn, "SELECT name FROM duck_ctl.node_flag WHERE removed");
-        defer if (r) |res| c.PQclear(res);
-        if (r == null) return self.ctlFail(conn, null);
-        if (c.PQresultStatus(r.?) != c.PGRES_TUPLES_OK) return self.ctlFail(conn, r);
-        for (0..@intCast(c.PQntuples(r.?))) |i| {
-            const name = std.mem.span(c.PQgetvalue(r.?, @intCast(i), 0));
-            if (self.findNode(name)) |n| n.removed = true;
+        for (names) |nm| {
+            if (self.findNode(nm)) |n| n.removed = true;
         }
     }
 
@@ -306,7 +230,7 @@ pub const Bus = struct {
         defer self.mu.unlock();
         const n = try self.node(name);
         n.removed = false;
-        try self.ctlExec("UPDATE duck_ctl.node_flag SET removed = false WHERE name = $1", &.{name});
+        try self.ctl.setFlag(name, false);
     }
 
     /// Node báo tiến độ. Gọi từ thread của node đó, độc lập với node khác.
