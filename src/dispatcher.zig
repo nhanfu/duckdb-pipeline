@@ -403,9 +403,10 @@ test "điểm an toàn: stream cạn thì offset nhảy tới đó, replay cũ v
     try std.testing.expect(w.lsn < 900);
 }
 
-test "Bus RAM + worker: áp transaction, báo cáo vị trí, cắt hàng đợi khi node đã áp hết" {
+test "Bus file + worker: áp transaction, báo cáo vị trí, cắt hàng đợi khi node đã áp hết" {
     const a = std.testing.allocator;
-    var bus = try bus_mod.Bus.init(a, null);
+    queue.removeTree(a, "/tmp/duck_dispatch_bus");
+    var bus = try bus_mod.Bus.init(a, "/tmp/duck_dispatch_bus");
     defer bus.deinit();
     const rel = try tu.relation(a, 7, "public", "users", 'd', &user_cols);
     defer a.free(rel);
@@ -433,5 +434,6 @@ test "Bus RAM + worker: áp transaction, báo cáo vị trí, cắt hàng đợi
     }
     try std.testing.expectEqual(@as(u64, 100), nodes[0].applied);
     try std.testing.expectEqual(@as(i64, 5000), nodes[0].last_seen_ms);
+    try bus.trim(5000);
     try std.testing.expectEqual(@as(usize, 0), bus.q.backlog());
 }

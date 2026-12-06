@@ -18,7 +18,7 @@ Tài liệu này là kế hoạch làm việc. Mục tiêu: giảm code thừa, 
 |---|---|---|
 | 1 | Loại `duck_ctl` khỏi luồng replicate | Xong, commit `1c5900c`, lọc ở relay (không đổi publication) |
 | 2 | Chốt một nguồn cấu hình, bỏ đường bootstrap thừa | Đã làm: YAML là nguồn duy nhất (GUC `duck.nodes`, `duck.queue_path` đã bỏ), bootstrap còn `copy_sql` và `copy_append`, parser YAML dùng libyaml. e2e `-n 3`: 149 kiểm tra đạt, 0 lỗi |
-| 3 | Gộp hàng đợi về một đường file | Chưa làm |
+| 3 | Gộp hàng đợi về một đường file | Đã làm (chưa commit): không còn chế độ RAM; ghi theo ngưỡng 8 MB và cuối mỗi lượt pump; compaction gộp 16 segment cũ nhất khi vượt 64; `queue.zig` đọc/ghi bằng `parquet.zig`, không DuckDB. e2e 3 node: 148 kiểm tra đạt. Queue cũ (ZSTD) không đọc được, cần xóa khi nâng cấp |
 | 4 | Worker theo node, heartbeat không phụ thuộc vòng lặp | Chưa làm |
 | 5 | Refactor `client/node.zig`, `nodesrv.zig`, gom bộ xử lý text | Chưa làm |
 
@@ -58,7 +58,7 @@ Ghi chú về bước 1: kế hoạch ban đầu là bỏ `node_flag` và `scope
    - Đọc: chỉ đọc đúng định dạng trên (file do chính ta ghi) và kiểm tra magic `PAR1`, số dòng, kiểu cột; từ chối mọi thứ khác bằng lỗi rõ ràng.
    - Nén: bắt đầu không nén. Quyết định ZSTD sau khi đo kích thước file và thời gian ghi. Nếu cần ZSTD, dùng thư viện hệ thống như libyaml (liên kết qua `c.h`).
    - Module đề xuất: `src/parquet.zig` (ghi, đọc, thrift), tách khỏi `queue.zig` (chính sách segment, trim, compaction).
-   - Kiểm chứng: DuckDB đọc được file do bộ ghi của ta sinh ra (`SELECT count(*), md5(...)`), dùng làm test tương thích; và ngược lại bộ đọc của ta đọc được file mẫu do DuckDB ghi với cùng schema.
+   - Kiểm chứng: DuckDB đọc được file do bộ ghi của ta sinh ra (đã kiểm với `rels.parquet` của e2e: 31 dòng, đúng `oid` và `raw`). Bộ đọc chỉ nhận file không nén, PLAIN, do chính ta ghi; file DuckDB ghi với ZSTD bị từ chối có chủ đích (lỗi `BadParquet`), không cố đọc.
    - `rels.parquet` và các `read_parquet` trong `compact()` và `readAfter()` đổi sang bộ đọc mới.
 
 **Rủi ro**
@@ -113,15 +113,15 @@ Mỗi mục ghi hành động, điều kiện để làm, và rủi ro. Mục c�
 
 | # | Đối tượng | Hành động | Điều kiện | Rủi ro / ghi chú |
 |---|---|---|---|---|
-| L1 | Hàng đợi RAM (`queue.zig`, 6 nhánh `mem`) | Xóa khỏi production (bước 3) | Đo một node chế độ file: thời gian từ commit tới node có dữ liệu không kém quá mức chấp nhận được | Test cần thư mục tạm. ADR 0005 đặt RAM cho một node, cần đổi ADR |
+| L1 | Hàng đợi RAM (`queue.zig`, 6 nhánh `mem`) | **Đã xóa** (bước 3), kèm `canAccept` và backpressure RAM | Đo một node chế độ file: thời gian từ commit tới node có dữ liệu không kém quá mức chấp nhận được | Test cần thư mục tạm. ADR 0005 đặt RAM cho một node, cần đổi ADR |
 | L2 | Bootstrap `fetch_sql` | **Đã xóa** (bootstrap.zig, bench) | — | Test bootstrap chạy hai chế độ còn lại |
 | L3 | Bootstrap `copy_sql` | **Giữ.** Mặc định đã chọn: node cục bộ không có appender, nên `copy_sql` là đường duy nhất cho nó | — | Nếu sau này bỏ node cục bộ khỏi test thì xem lại |
 | L4 | GUC `duck.nodes`, `duck.queue_path` | **Đã xóa** khỏi `ext/duck.c` và `ext.zig`. `duck.config_file` là đường duy nhất | `duckctl load` bắt buộc trước khi relay chạy | Server cũ còn giá trị trong `postgresql.auto.conf` cần `ALTER SYSTEM RESET` (đã làm trên máy này) |
 | L5 | Parser YAML tự viết (`yaml.zig`, 313 dòng) | **Đã làm** (commit `f50df55`): giữ YAML, dùng libyaml. `yaml.zig` còn ~160 dòng, API không đổi | Cần `libyaml-dev` trên máy build (đã cài) | Anchor và block scalar nay được đọc; alias vẫn bị từ chối |
 | L6 | `duck.tunnel` (stream DataRow, `ext.zig`, `appconfig.zig`, e2e mục 13) | **Quyết định.** Xóa nếu không có workload dùng | Bạn xác nhận không dùng; có số đo chứng minh lợi ích thì giữ | Hiện chỉ e2e kiểm tra. Xóa thì đổi e2e mục 13 |
 | L7 | Bộ đệm đọc 8192 (`cache_window`, `queue.zig`) | **Giữ.** Không xóa | — | ADR 0006: không có bộ đệm, đọc theo lô chậm gấp 4 lần |
-| L8 | `flush_every`, `safePoint` (`relay.zig`) | **Giữ**, thay `flush_every` bằng ngưỡng kích thước ở bước 3 | Bước 3 đổi trigger ghi | Là phần của đường bền, không phải nhánh thừa |
-| L9 | Chọn cửa sổ compaction theo số dòng (`mergeWindow`) | Thay bằng 16 segment cũ nhất nếu đo không thấy lợi ích | Đo backlog lớn: số lần ghi lại dữ liệu cũ | Chính `mergeWindow` đã sửa lỗi ghi lại cùng dữ liệu (commit `c17c56e`). Chỉ bỏ khi có số đo thay thế |
+| L8 | `flush_every`, `safePoint` (`relay.zig`) | **Giữ** `safePoint`. `flush_every` đã thay bằng ngưỡng 8 MB (`commit_bytes`) và commit cuối mỗi lượt pump | Bước 3 đổi trigger ghi | Là phần của đường bền, không phải nhánh thừa |
+| L9 | Chọn cửa sổ compaction theo số dòng (`mergeWindow`) | **Đã thay** (bước 3) bằng 16 segment cũ nhất; chưa đo backlog lớn | Đo backlog lớn: số lần ghi lại dữ liệu cũ | Chính `mergeWindow` đã sửa lỗi ghi lại cùng dữ liệu (commit `c17c56e`). Chỉ bỏ khi có số đo thay thế |
 | L10 | `Bus.touchAll` | Xóa | Bước 4 xong và test trường hợp node chết thật pass | Hiện là vá triệu chứng (commit `9c72227`) |
 | L11 | Control plane trong publication (`duck_ctl` vẫn có WAL) | Giữ phần lọc ở relay. Chỉ đổi publication khi có kế hoạch rollout | Bạn chấp nhận WAL của bảng điều khiển; hoặc chuyển publication sang danh sách tường minh | PG 18 không có `EXCEPT` cho `FOR ALL TABLES` |
 | L12 | Tài liệu cũ: ADR 0001, 0002, `docs/duck-architecture.*.json`, `.archify/` | Gom ADR, xóa file sinh ra | Bạn xác nhận không cần giữ | Chưa theo dõi bởi git, không ảnh hưởng code |

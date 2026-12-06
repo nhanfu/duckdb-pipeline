@@ -14,7 +14,7 @@ pub const Config = struct {
     pg_conninfo: [:0]const u8 = "dbname=postgres",
     slot: []const u8 = "duck_slot",
     publication: []const u8 = "duck_pub",
-    queue_path: ?[:0]const u8 = null,
+    queue_path: [:0]const u8,
     node_timeout_ms: i64 = 30_000,
     io_timeout_ms: u32 = 5_000,
 };
@@ -67,7 +67,7 @@ pub const RelayDriver = struct {
     pub fn pump(self: *RelayDriver, now_ms: i64, max_msgs: usize) !bool {
         var got = false;
         var i: usize = 0;
-        while (i < max_msgs and (self.r.in_tx or self.bus.canAccept())) : (i += 1) {
+        while (i < max_msgs) : (i += 1) {
             switch (try self.sess.next()) {
                 .data => |d| {
                     got = true;
@@ -77,7 +77,7 @@ pub const RelayDriver = struct {
                 .ended => return error.StreamEnded,
             }
         }
-        if (!got or self.r.pending >= self.r.flush_every) try self.r.flushBus();
+        try self.r.flushBus();
         if (self.r.safePoint()) |sp| {
             if (sp > self.last_safe and now_ms - self.last_safe_ms >= 50) {
                 self.bus.setSafe(sp);
@@ -308,19 +308,14 @@ const Env = struct {
     cfg: Config,
     e: E2E,
 
-    fn init(a: Allocator, node_uri: []const u8, node_timeout_ms: i64, queue_path: ?[:0]const u8) !*Env {
+    fn init(a: Allocator, node_uri: []const u8, node_timeout_ms: i64, queue_path: [:0]const u8) !*Env {
         const self = try a.create(Env);
         errdefer a.destroy(self);
         self.a = a;
         self.conn = connTest();
         errdefer c.PQfinish(self.conn);
         if (c.PQstatus(self.conn) != c.CONNECTION_OK) return error.SkipZigTest;
-        if (queue_path) |p| {
-            _ = c.unlink(p.ptr);
-            var w: [300]u8 = undefined;
-            _ = std.fmt.bufPrint(&w, "{s}.wal\x00", .{p}) catch unreachable;
-            _ = c.unlink(&w);
-        }
+        queue_mod.removeTree(a, queue_path);
         try pgx(self.conn, "SET client_min_messages = warning");
         try pgx(self.conn, objects_sql);
         try pgx(self.conn, bus_mod.control_sql);
@@ -377,8 +372,8 @@ const Env = struct {
     }
 };
 
-test "end-to-end: bootstrap, DML, DDL, xác nhận slot (hàng đợi RAM)" {
-    const env = try Env.init(std.testing.allocator, ":memory:", 60_000, null);
+test "end-to-end: bootstrap, DML, DDL, xác nhận slot (hàng đợi file)" {
+    const env = try Env.init(std.testing.allocator, ":memory:", 60_000, "/tmp/duck_e2e_queue_mem");
     defer env.deinit();
     const e = &env.e;
     var b: [64]u8 = undefined;
@@ -446,8 +441,8 @@ test "end-to-end: hàng đợi parquet, thư mục bị mất giữa chừng: re
     try std.testing.expect((try env.slotConfirmed()) >= confirmed_before);
 }
 
-test "end-to-end: hàng đợi RAM, node ngừng thì relay dừng đọc (backpressure), slot không tiến" {
-    const env = try Env.init(std.testing.allocator, ":memory:", 600_000, null);
+test "end-to-end: hàng đợi file, node ngừng thì relay vẫn ghi xuống đĩa, slot không tiến" {
+    const env = try Env.init(std.testing.allocator, ":memory:", 600_000, "/tmp/duck_e2e_queue_mem");
     defer env.deinit();
     const e = &env.e;
     try e.settle(60);
@@ -478,7 +473,7 @@ test "end-to-end: node bị loại khỏi nhóm thì bootstrap lại; cờ remov
     _ = c.unlink(path);
     _ = c.unlink(path ++ ".wal");
     defer _ = c.unlink(path);
-    const env = try Env.init(std.testing.allocator, path, 60_000, null);
+    const env = try Env.init(std.testing.allocator, path, 60_000, "/tmp/duck_e2e_queue_mem");
     defer env.deinit();
     const e = &env.e;
     var b: [64]u8 = undefined;

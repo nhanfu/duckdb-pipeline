@@ -177,7 +177,7 @@ pub const Ctl = struct {
         if (app.nodes.len > 1) {
             try o.print("  queue    : {s}\n", .{app.queue_path orelse "(thiếu queue.path)"});
         } else {
-            try o.writeAll("  queue    : trong RAM (một node)\n");
+            try o.writeAll("  queue    : không dùng (một node)\n");
         }
         for (app.nodes) |n| try o.print("  node     : {s} -> {s}\n", .{ n.name, n.uri });
         if (app.nodes.len == 0) try o.writeAll("  node     : (chưa khai báo)\n");

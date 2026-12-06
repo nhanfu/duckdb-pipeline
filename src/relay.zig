@@ -72,7 +72,6 @@ pub fn Relay(comptime Bus: type) type {
         wal_end: u64 = 0,
         confirmed: u64 = 0,
         pending: usize = 0,
-        flush_every: usize = 256,
         ctl_oids: [max_ctl_oids]u32 = undefined,
         ctl_len: usize = 0,
 
@@ -130,17 +129,20 @@ pub fn Relay(comptime Bus: type) type {
                     }
                     const lsn = if (tag == 'C') self.last_commit else x.wal_start;
                     try self.bus.push(lsn, x.payload);
-                    self.pending += 1;
-                    if (self.pending >= self.flush_every) try self.flushBus();
+                    try self.bus.flushIfFull();
+                    self.pending = self.bus.unflushed();
                     return false;
                 },
             }
         }
 
         pub fn flushBus(self: *Self) !void {
-            if (self.pending == 0) return;
+            if (self.bus.unflushed() == 0) {
+                self.pending = 0;
+                return;
+            }
             try self.bus.flush();
-            self.pending = 0;
+            self.pending = self.bus.unflushed();
         }
 
         pub fn safePoint(self: *const Self) ?u64 {
@@ -320,6 +322,7 @@ const FakeBus = struct {
     tags: std.ArrayList(u8) = .empty,
     rels: usize = 0,
     flushes: usize = 0,
+    flushed: usize = 0,
     fail_flush: bool = false,
     fn deinit(self: *FakeBus) void {
         self.pushed.deinit(self.gpa);
@@ -337,6 +340,13 @@ const FakeBus = struct {
     pub fn flush(self: *FakeBus) !void {
         if (self.fail_flush) return error.QueueDown;
         self.flushes += 1;
+        self.flushed = self.pushed.items.len;
+    }
+    pub fn flushIfFull(self: *FakeBus) !void {
+        _ = self;
+    }
+    pub fn unflushed(self: *const FakeBus) usize {
+        return self.pushed.items.len - self.flushed;
     }
 };
 

@@ -33,12 +33,11 @@ pub const Bus = struct {
     safe: u64 = 0,
     confirmed: u64 = 0,
     timeout_ms: i64 = 30_000,
-    cap: usize = 256,
     ctl: ?*c.PGconn = null,
     ctl_err: [256]u8 = undefined,
     ctl_err_len: usize = 0,
 
-    pub fn init(gpa: Allocator, queue_path: ?[:0]const u8) Error!Bus {
+    pub fn init(gpa: Allocator, queue_path: [:0]const u8) Error!Bus {
         return .{ .gpa = gpa, .q = queue.Queue.open(gpa, queue_path) catch return error.OpenFailed };
     }
 
@@ -135,8 +134,12 @@ pub const Bus = struct {
         self.q.commit() catch |e| return mapQueue(e);
     }
 
-    pub fn canAccept(self: *const Bus) bool {
-        return !self.q.mem or self.q.backlog() < self.cap;
+    pub fn flushIfFull(self: *Bus) Error!void {
+        self.q.commitIfFull() catch |e| return mapQueue(e);
+    }
+
+    pub fn unflushed(self: *const Bus) usize {
+        return self.q.unflushed();
     }
 
     pub fn setSafe(self: *Bus, lsn: u64) void {
@@ -256,7 +259,6 @@ pub const Bus = struct {
         n.applied = lsn;
         n.seen_ms = now_ms;
         n.pos = self.seqOf(pos_id);
-        if (self.q.mem) try self.trim(now_ms);
     }
 };
 
@@ -268,13 +270,20 @@ fn mapQueue(e: queue.Error) Error {
     };
 }
 
-test "bus RAM: cắt theo node chậm nhất, bỏ node hết hạn" {
+fn openTestBus(a: Allocator, dir: [:0]const u8) !Bus {
+    queue.removeTree(a, dir);
+    return Bus.init(a, dir);
+}
+
+test "bus: cắt theo node chậm nhất, bỏ node hết hạn" {
     const a = std.testing.allocator;
-    var b = try Bus.init(a, null);
+    var b = try openTestBus(a, "/tmp/duck_bus_test");
     defer b.deinit();
     b.timeout_ms = 1000;
     try b.push(10, "m1");
+    try b.flush();
     try b.push(20, "m2");
+    try b.flush();
     try b.push(30, "m3");
     try b.flush();
     try std.testing.expectEqual(@as(usize, 3), b.q.backlog());
@@ -284,16 +293,19 @@ test "bus RAM: cắt theo node chậm nhất, bỏ node hết hạn" {
     const pos1 = try std.fmt.bufPrint(&id1, "{s}-1", .{epoch[0..]});
     const pos3 = try std.fmt.bufPrint(&id3, "{s}-3", .{epoch[0..]});
     try b.report("slow", 10, pos1, 100);
+    try b.trim(100);
     try std.testing.expectEqual(@as(usize, 2), b.q.backlog());
     try b.report("fast", 30, pos3, 150);
+    try b.trim(150);
     try std.testing.expectEqual(@as(usize, 2), b.q.backlog());
     try b.report("fast", 30, pos3, 4900);
+    try b.trim(4900);
     try std.testing.expectEqual(@as(usize, 0), b.q.backlog());
 }
 
 test "id từ epoch khác bị coi là đọc từ đầu" {
     const a = std.testing.allocator;
-    var b = try Bus.init(a, null);
+    var b = try openTestBus(a, "/tmp/duck_bus_test");
     defer b.deinit();
     try b.push(10, "m1");
     try b.flush();
@@ -305,20 +317,9 @@ test "id từ epoch khác bị coi là đọc từ đầu" {
     try std.testing.expectEqual(@as(u64, 7), b.seqOf(cur));
 }
 
-test "canAccept: chế độ RAM dừng khi đầy" {
-    const a = std.testing.allocator;
-    var b = try Bus.init(a, null);
-    defer b.deinit();
-    b.cap = 2;
-    try std.testing.expect(b.canAccept());
-    try b.push(1, "a");
-    try b.push(2, "b");
-    try std.testing.expect(!b.canAccept());
-}
-
 test "bus cờ removed và điểm xác nhận" {
     const a = std.testing.allocator;
-    var b = try Bus.init(a, null);
+    var b = try openTestBus(a, "/tmp/duck_bus_test");
     defer b.deinit();
     try b.report("n1", 100, "0-0", 1000);
     try b.report("n2", 50, "0-0", 900);

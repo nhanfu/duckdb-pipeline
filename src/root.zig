@@ -19,6 +19,7 @@ pub const bus = @import("bus.zig");
 pub const ack = @import("ack.zig");
 pub const config = @import("config.zig");
 pub const yaml = @import("yaml.zig");
+pub const parquet = @import("parquet.zig");
 pub const appconfig = @import("appconfig.zig");
 pub const scope = @import("scope.zig");
 pub const ctl = @import("ctl.zig");

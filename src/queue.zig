@@ -1,5 +1,6 @@
 const std = @import("std");
 const c = @import("c");
+const parquet = @import("parquet.zig");
 const Allocator = std.mem.Allocator;
 
 pub fn bufZ(buf: []u8, comptime fmt: []const u8, args: anytype) error{NoSpaceLeft}![:0]const u8 {
@@ -24,29 +25,18 @@ const Stored = struct { seq: u64, lsn: u64, msg: []u8 };
 pub const max_segments: usize = 64;
 pub const merge_count: usize = 16;
 pub const cache_window: usize = 8192;
+pub const commit_bytes: usize = 8 << 20;
 
 const Seg = struct { first: u64, last: u64, name: [:0]u8 };
 
+const Rows = struct {
+    seq: []const i64,
+    lsn: []const i64,
+    msg: []const []const u8,
+};
+
 fn lessSeg(_: void, a: Seg, b: Seg) bool {
     return a.first < b.first;
-}
-
-fn sqlQuote(gpa: Allocator, s: []const u8) Allocator.Error![]u8 {
-    var n: usize = 2;
-    for (s) |ch| n += if (ch == '\'') 2 else 1;
-    const out = try gpa.alloc(u8, n);
-    out[0] = '\'';
-    var k: usize = 1;
-    for (s) |ch| {
-        if (ch == '\'') {
-            out[k] = '\'';
-            k += 1;
-        }
-        out[k] = ch;
-        k += 1;
-    }
-    out[k] = '\'';
-    return out;
 }
 
 fn ensureDir(p: [:0]const u8) Error!void {
@@ -62,40 +52,32 @@ pub const Queue = struct {
     scratch: std.heap.ArenaAllocator,
     epoch: [16]u8 = undefined,
     next_seq: u64 = 1,
-    mem: bool,
-    items: std.ArrayList(Stored) = .empty,
     pending: std.ArrayList(Stored) = .empty,
+    pending_bytes: usize = 0,
     cache: std.ArrayList(Stored) = .empty,
     rels: std.AutoHashMapUnmanaged(u32, []u8) = .empty,
-    dir: ?[:0]u8 = null,
+    dir: [:0]u8,
     segs: std.ArrayList(Seg) = .empty,
-    db: c.duckdb_database = null,
-    conn: c.duckdb_connection = null,
     err: [256]u8 = undefined,
     err_len: usize = 0,
 
-    pub fn open(gpa: Allocator, path: ?[:0]const u8) Error!Queue {
-        var q = Queue{ .gpa = gpa, .scratch = std.heap.ArenaAllocator.init(gpa), .mem = path == null };
+    pub fn open(gpa: Allocator, path: [:0]const u8) Error!Queue {
+        var q = Queue{
+            .gpa = gpa,
+            .scratch = std.heap.ArenaAllocator.init(gpa),
+            .dir = gpa.dupeSentinel(u8, path, 0) catch return error.OutOfMemory,
+        };
         errdefer q.deinit();
         randomBytes(&q.epoch);
-        if (path) |p| {
-            try ensureDir(p);
-            q.dir = gpa.dupeSentinel(u8, p, 0) catch return error.OutOfMemory;
-            if (c.duckdb_open(null, &q.db) != c.DuckDBSuccess) return error.OpenFailed;
-            if (c.duckdb_connect(q.db, &q.conn) != c.DuckDBSuccess) return error.OpenFailed;
-            try q.exec("CREATE TABLE pend(seq BIGINT, lsn UBIGINT, msg BLOB)");
-            try q.exec("CREATE TABLE rels_t(oid UBIGINT, raw BLOB)");
-            try q.loadMeta();
-            try q.scanSegments();
-            try q.loadRels();
-            try q.saveMeta();
-        }
+        try ensureDir(q.dir);
+        try q.loadMeta();
+        try q.scanSegments();
+        try q.loadRels();
+        try q.saveMeta();
         return q;
     }
 
     pub fn deinit(self: *Queue) void {
-        for (self.items.items) |s| self.gpa.free(s.msg);
-        self.items.deinit(self.gpa);
         for (self.pending.items) |s| self.gpa.free(s.msg);
         self.pending.deinit(self.gpa);
         for (self.cache.items) |s| self.gpa.free(s.msg);
@@ -105,9 +87,7 @@ pub const Queue = struct {
         self.rels.deinit(self.gpa);
         for (self.segs.items) |sg| self.gpa.free(sg.name);
         self.segs.deinit(self.gpa);
-        if (self.dir) |d| self.gpa.free(d);
-        if (self.conn != null) c.duckdb_disconnect(&self.conn);
-        if (self.db != null) c.duckdb_close(&self.db);
+        self.gpa.free(self.dir);
         self.scratch.deinit();
     }
 
@@ -130,23 +110,8 @@ pub const Queue = struct {
         return error.QueryFailed;
     }
 
-    fn exec(self: *Queue, sql: [:0]const u8) Error!void {
-        var r: c.duckdb_result = undefined;
-        try self.query(sql, &r);
-        c.duckdb_destroy_result(&r);
-    }
-
-    fn query(self: *Queue, sql: [:0]const u8, out: *c.duckdb_result) Error!void {
-        if (c.duckdb_query(self.conn, sql.ptr, out) != c.DuckDBSuccess) {
-            const m = c.duckdb_result_error(out);
-            self.setErr(if (m != null) std.mem.span(m) else "lỗi không rõ");
-            c.duckdb_destroy_result(out);
-            return error.QueryFailed;
-        }
-    }
-
     fn join(self: *Queue, name: []const u8) Error![:0]u8 {
-        return std.fmt.allocPrintSentinel(self.gpa, "{s}/{s}", .{ self.dir.?, name }, 0) catch return error.OutOfMemory;
+        return std.fmt.allocPrintSentinel(self.gpa, "{s}/{s}", .{ self.dir, name }, 0) catch return error.OutOfMemory;
     }
 
     fn writeAtomic(self: *Queue, name: []const u8, bytes: []const u8) Error!void {
@@ -162,19 +127,52 @@ pub const Queue = struct {
         if (!ok or c.rename(tmp.ptr, final.ptr) != 0) return error.OpenFailed;
     }
 
-    fn writeParquet(self: *Queue, select_sql: []const u8, name: []const u8) Error!void {
-        const tmp_name = try std.fmt.allocPrint(self.gpa, ".tmp-{s}", .{name});
-        defer self.gpa.free(tmp_name);
-        const tmp = try self.join(tmp_name);
-        defer self.gpa.free(tmp);
-        const final = try self.join(name);
-        defer self.gpa.free(final);
-        const q = sqlQuote(self.gpa, tmp) catch return error.OutOfMemory;
-        defer self.gpa.free(q);
-        const sql = std.fmt.allocPrintSentinel(self.gpa, "COPY ({s}) TO {s} (FORMAT PARQUET, COMPRESSION ZSTD)", .{ select_sql, q }, 0) catch return error.OutOfMemory;
-        defer self.gpa.free(sql);
-        try self.exec(sql);
-        if (c.rename(tmp.ptr, final.ptr) != 0) return error.OpenFailed;
+    fn readFile(self: *Queue, path: [:0]const u8) Error![]u8 {
+        const f = c.fopen(path.ptr, "rb") orelse return self.fail("không mở được file hàng đợi");
+        defer _ = c.fclose(f);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.gpa);
+        var buf: [64 * 1024]u8 = undefined;
+        while (true) {
+            const n = c.fread(&buf, 1, buf.len, f);
+            out.appendSlice(self.gpa, buf[0..n]) catch return error.OutOfMemory;
+            if (n < buf.len) break;
+        }
+        return out.toOwnedSlice(self.gpa) catch return error.OutOfMemory;
+    }
+
+    fn decodeFile(self: *Queue, a: Allocator, path: [:0]const u8) Error!parquet.Decoded {
+        const bytes = try self.readFile(path);
+        defer self.gpa.free(bytes);
+        const d = parquet.decode(a, bytes) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadParquet => return self.fail("file parquet hỏng"),
+        };
+        for (d.names) |*n| n.* = a.dupe(u8, n.*) catch return error.OutOfMemory;
+        for (d.values) |*v| switch (v.*) {
+            .i64s => {},
+            .blobs => |bs| {
+                const copy = a.alloc([]const u8, bs.len) catch return error.OutOfMemory;
+                for (bs, copy) |src, *dst| dst.* = a.dupe(u8, src) catch return error.OutOfMemory;
+                v.* = .{ .blobs = copy };
+            },
+        };
+        return d;
+    }
+
+    fn loadRows(self: *Queue, a: Allocator, name: []const u8) Error!Rows {
+        const p = try self.join(name);
+        defer self.gpa.free(p);
+        const d = try self.decodeFile(a, p);
+        if (d.names.len != 3 or !std.mem.eql(u8, d.names[0], "seq") or !std.mem.eql(u8, d.names[1], "lsn") or !std.mem.eql(u8, d.names[2], "msg")) {
+            return self.fail("segment sai schema");
+        }
+        const seq = d.values[0];
+        const lsn = d.values[1];
+        const msg = d.values[2];
+        if (std.meta.activeTag(seq) != .i64s or std.meta.activeTag(lsn) != .i64s or std.meta.activeTag(msg) != .blobs) return self.fail("segment sai kiểu cột");
+        if (seq.i64s.len != lsn.i64s.len or seq.i64s.len != msg.blobs.len) return self.fail("segment lệch số dòng");
+        return .{ .seq = seq.i64s, .lsn = lsn.i64s, .msg = msg.blobs };
     }
 
     fn loadMeta(self: *Queue) Error!void {
@@ -205,7 +203,7 @@ pub const Queue = struct {
             for (out.items) |n| self.gpa.free(n);
             out.deinit(self.gpa);
         }
-        const d = c.opendir(self.dir.?.ptr) orelse return error.OpenFailed;
+        const d = c.opendir(self.dir.ptr) orelse return error.OpenFailed;
         defer _ = c.closedir(d);
         while (c.readdir(d)) |ent| {
             const name = std.mem.sliceTo(&ent.*.d_name, 0);
@@ -265,20 +263,14 @@ pub const Queue = struct {
         const p = try self.join("rels.parquet");
         defer self.gpa.free(p);
         if (c.access(p.ptr, c.F_OK) != 0) return;
-        const q = sqlQuote(self.gpa, p) catch return error.OutOfMemory;
-        defer self.gpa.free(q);
-        const sql = std.fmt.allocPrintSentinel(self.gpa, "SELECT oid, raw FROM read_parquet({s})", .{q}, 0) catch return error.OutOfMemory;
-        defer self.gpa.free(sql);
-        var r: c.duckdb_result = undefined;
-        try self.query(sql, &r);
-        defer c.duckdb_destroy_result(&r);
-        const n: usize = @intCast(c.duckdb_row_count(&r));
-        for (0..n) |i| {
-            const oid: u32 = @intCast(c.duckdb_value_uint64(&r, 0, i));
-            const b = c.duckdb_value_blob(&r, 1, i);
-            defer c.duckdb_free(b.data);
-            const copy = self.gpa.dupe(u8, @as([*]const u8, @ptrCast(b.data))[0..@intCast(b.size)]) catch return error.OutOfMemory;
-            self.rels.put(self.gpa, oid, copy) catch {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const d = try self.decodeFile(arena.allocator(), p);
+        if (d.names.len != 2 or !std.mem.eql(u8, d.names[0], "oid") or !std.mem.eql(u8, d.names[1], "raw")) return self.fail("rels sai schema");
+        if (std.meta.activeTag(d.values[0]) != .i64s or std.meta.activeTag(d.values[1]) != .blobs) return self.fail("rels sai kiểu cột");
+        for (d.values[0].i64s, d.values[1].blobs) |oid, raw| {
+            const copy = self.gpa.dupe(u8, raw) catch return error.OutOfMemory;
+            self.rels.put(self.gpa, @intCast(oid), copy) catch {
                 self.gpa.free(copy);
                 return error.OutOfMemory;
             };
@@ -288,83 +280,81 @@ pub const Queue = struct {
     pub fn append(self: *Queue, lsn: u64, msg: []const u8) Error!void {
         const copy = self.gpa.dupe(u8, msg) catch return error.OutOfMemory;
         const s = Stored{ .seq = self.next_seq, .lsn = lsn, .msg = copy };
-        self.next_seq += 1;
-        const list = if (self.mem) &self.items else &self.pending;
-        list.append(self.gpa, s) catch {
+        self.pending.append(self.gpa, s) catch {
             self.gpa.free(copy);
             return error.OutOfMemory;
         };
+        self.next_seq += 1;
+        self.pending_bytes += msg.len + 24;
     }
 
-    fn fillPend(self: *Queue) Error!void {
-        try self.exec("DELETE FROM pend");
-        var app: c.duckdb_appender = null;
-        if (c.duckdb_appender_create(self.conn, null, "pend", &app) != c.DuckDBSuccess) return self.fail("appender");
-        defer _ = c.duckdb_appender_destroy(&app);
-        for (self.pending.items) |s| {
-            if (c.duckdb_appender_begin_row(app) != c.DuckDBSuccess or
-                c.duckdb_append_int64(app, @intCast(s.seq)) != c.DuckDBSuccess or
-                c.duckdb_append_uint64(app, s.lsn) != c.DuckDBSuccess or
-                c.duckdb_append_blob(app, s.msg.ptr, s.msg.len) != c.DuckDBSuccess or
-                c.duckdb_appender_end_row(app) != c.DuckDBSuccess) return self.fail("append");
-        }
-        if (c.duckdb_appender_flush(app) != c.DuckDBSuccess) return self.fail("flush");
+    pub fn unflushed(self: *const Queue) usize {
+        return self.pending.items.len;
+    }
+
+    pub fn commitIfFull(self: *Queue) Error!void {
+        if (self.pending_bytes >= commit_bytes) try self.commit();
     }
 
     pub fn commit(self: *Queue) Error!void {
-        if (self.mem or self.pending.items.len == 0) return;
-        try self.fillPend();
+        const n = self.pending.items.len;
+        if (n == 0) return;
+        const seqs = self.gpa.alloc(i64, n) catch return error.OutOfMemory;
+        defer self.gpa.free(seqs);
+        const lsns = self.gpa.alloc(i64, n) catch return error.OutOfMemory;
+        defer self.gpa.free(lsns);
+        const msgs = self.gpa.alloc([]const u8, n) catch return error.OutOfMemory;
+        defer self.gpa.free(msgs);
+        for (self.pending.items, 0..) |s, i| {
+            seqs[i] = @intCast(s.seq);
+            lsns[i] = @bitCast(s.lsn);
+            msgs[i] = s.msg;
+        }
         const first = self.pending.items[0].seq;
-        const last = self.pending.items[self.pending.items.len - 1].seq;
+        const last = self.pending.items[n - 1].seq;
+        const bytes = parquet.encode(self.gpa, &.{
+            .{ .name = "seq", .values = .{ .i64s = seqs } },
+            .{ .name = "lsn", .values = .{ .i64s = lsns } },
+            .{ .name = "msg", .values = .{ .blobs = msgs } },
+        }) catch return self.fail("không ghi được segment");
+        defer self.gpa.free(bytes);
         const name = std.fmt.allocPrint(self.gpa, "seg-{d:0>20}-{d:0>20}.parquet", .{ first, last }) catch return error.OutOfMemory;
         defer self.gpa.free(name);
-        try self.writeParquet("SELECT seq, lsn, msg FROM pend ORDER BY seq", name);
+        try self.writeAtomic(name, bytes);
         try self.segs.append(self.gpa, .{ .first = first, .last = last, .name = self.gpa.dupeSentinel(u8, name, 0) catch return error.OutOfMemory });
         for (self.pending.items) |s| self.gpa.free(s.msg);
         self.pending.clearRetainingCapacity();
+        self.pending_bytes = 0;
         try self.saveMeta();
-        try self.compact();
+        while (self.segs.items.len > max_segments) try self.mergeOldest();
     }
 
-    fn mergeWindow(self: *Queue) usize {
-        var best: usize = 0;
-        var best_rows: u64 = std.math.maxInt(u64);
-        var start: usize = 0;
-        while (start + merge_count <= self.segs.items.len) : (start += 1) {
-            var rows: u64 = 0;
-            for (self.segs.items[start .. start + merge_count]) |sg| rows += sg.last - sg.first + 1;
-            if (rows < best_rows) {
-                best_rows = rows;
-                best = start;
-            }
-        }
-        return best;
-    }
-
-    fn compact(self: *Queue) Error!void {
-        if (self.segs.items.len <= max_segments) return;
-        const start = self.mergeWindow();
+    fn mergeOldest(self: *Queue) Error!void {
         const n = merge_count;
-        var list: std.ArrayList(u8) = .empty;
-        defer list.deinit(self.gpa);
-        list.append(self.gpa, '[') catch return error.OutOfMemory;
-        for (self.segs.items[start .. start + n], 0..) |sg, i| {
-            const p = try self.join(sg.name);
-            defer self.gpa.free(p);
-            const q = sqlQuote(self.gpa, p) catch return error.OutOfMemory;
-            defer self.gpa.free(q);
-            if (i > 0) list.append(self.gpa, ',') catch return error.OutOfMemory;
-            list.appendSlice(self.gpa, q) catch return error.OutOfMemory;
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var seqs: std.ArrayList(i64) = .empty;
+        var lsns: std.ArrayList(i64) = .empty;
+        var msgs: std.ArrayList([]const u8) = .empty;
+        for (self.segs.items[0..n]) |sg| {
+            const rows = try self.loadRows(a, sg.name);
+            seqs.appendSlice(a, rows.seq) catch return error.OutOfMemory;
+            lsns.appendSlice(a, rows.lsn) catch return error.OutOfMemory;
+            msgs.appendSlice(a, rows.msg) catch return error.OutOfMemory;
         }
-        list.append(self.gpa, ']') catch return error.OutOfMemory;
-        const first = self.segs.items[start].first;
-        const last = self.segs.items[start + n - 1].last;
+        const bytes = parquet.encode(self.gpa, &.{
+            .{ .name = "seq", .values = .{ .i64s = seqs.items } },
+            .{ .name = "lsn", .values = .{ .i64s = lsns.items } },
+            .{ .name = "msg", .values = .{ .blobs = msgs.items } },
+        }) catch return self.fail("không ghi được segment gộp");
+        defer self.gpa.free(bytes);
+        const first = self.segs.items[0].first;
+        const last = self.segs.items[n - 1].last;
         const name = std.fmt.allocPrint(self.gpa, "seg-{d:0>20}-{d:0>20}.parquet", .{ first, last }) catch return error.OutOfMemory;
         defer self.gpa.free(name);
-        const sel = std.fmt.allocPrint(self.gpa, "SELECT seq, lsn, msg FROM read_parquet({s}) ORDER BY seq", .{list.items}) catch return error.OutOfMemory;
-        defer self.gpa.free(sel);
-        try self.writeParquet(sel, name);
-        for (self.segs.items[start .. start + n]) |sg| {
+        try self.writeAtomic(name, bytes);
+        for (self.segs.items[0..n]) |sg| {
             if (std.mem.eql(u8, sg.name, name)) continue;
             const p = try self.join(sg.name);
             defer self.gpa.free(p);
@@ -372,12 +362,11 @@ pub const Queue = struct {
             self.gpa.free(sg.name);
         }
         const merged = Seg{ .first = first, .last = last, .name = self.gpa.dupeSentinel(u8, name, 0) catch return error.OutOfMemory };
-        self.segs.replaceRange(self.gpa, start, n, &.{merged}) catch return error.OutOfMemory;
+        self.segs.replaceRange(self.gpa, 0, n, &.{merged}) catch return error.OutOfMemory;
     }
 
     pub fn backlog(self: *const Queue) usize {
-        if (self.mem) return self.items.items.len;
-        var n: usize = 0;
+        var n: usize = self.pending.items.len;
         for (self.segs.items) |sg| n += @intCast(sg.last - sg.first + 1);
         return n;
     }
@@ -386,14 +375,6 @@ pub const Queue = struct {
         _ = self.scratch.reset(.retain_capacity);
         const a = self.scratch.allocator();
         var out: std.ArrayList(Entry) = .empty;
-        if (self.mem) {
-            for (self.items.items) |s| {
-                if (s.seq <= after) continue;
-                if (out.items.len >= count) break;
-                try out.append(a, try self.entry(a, s));
-            }
-            return out.toOwnedSlice(a);
-        }
         if (self.cache.items.len == 0 or self.cache.items[0].seq > after + 1 or self.cacheFirstAfter(after) >= self.cache.items.len) {
             try self.refill(after);
         }
@@ -422,28 +403,19 @@ pub const Queue = struct {
         var room: usize = cache_window;
         for (self.segs.items) |sg| {
             if (sg.last <= after or room == 0) continue;
-            const p = try self.join(sg.name);
-            defer self.gpa.free(p);
-            const q = sqlQuote(self.gpa, p) catch return error.OutOfMemory;
-            defer self.gpa.free(q);
-            const sql = std.fmt.allocPrintSentinel(self.gpa, "SELECT seq, lsn::UBIGINT, msg FROM read_parquet({s}) WHERE seq > {d} ORDER BY seq LIMIT {d}", .{ q, after, room }, 0) catch return error.OutOfMemory;
-            defer self.gpa.free(sql);
-            var r: c.duckdb_result = undefined;
-            try self.query(sql, &r);
-            defer c.duckdb_destroy_result(&r);
-            const n: usize = @intCast(c.duckdb_row_count(&r));
-            for (0..n) |i| {
-                const seq: u64 = @intCast(c.duckdb_value_int64(&r, 0, i));
-                const lsn = c.duckdb_value_uint64(&r, 1, i);
-                const b = c.duckdb_value_blob(&r, 2, i);
-                defer c.duckdb_free(b.data);
-                const msg = self.gpa.dupe(u8, @as([*]const u8, @ptrCast(b.data))[0..@intCast(b.size)]) catch return error.OutOfMemory;
-                self.cache.append(self.gpa, .{ .seq = seq, .lsn = lsn, .msg = msg }) catch {
-                    self.gpa.free(msg);
+            var arena = std.heap.ArenaAllocator.init(self.gpa);
+            defer arena.deinit();
+            const rows = try self.loadRows(arena.allocator(), sg.name);
+            for (rows.seq, rows.lsn, rows.msg) |seq, lsn, msg| {
+                if (room == 0) break;
+                if (@as(u64, @intCast(seq)) <= after) continue;
+                const copy = self.gpa.dupe(u8, msg) catch return error.OutOfMemory;
+                self.cache.append(self.gpa, .{ .seq = @intCast(seq), .lsn = @bitCast(lsn), .msg = copy }) catch {
+                    self.gpa.free(copy);
                     return error.OutOfMemory;
                 };
+                room -= 1;
             }
-            room -= n;
         }
     }
 
@@ -454,17 +426,6 @@ pub const Queue = struct {
     }
 
     pub fn trimBefore(self: *Queue, upto: u64) Error!void {
-        if (self.mem) {
-            var k: usize = 0;
-            while (k < self.items.items.len and self.items.items[k].seq <= upto) : (k += 1) {
-                self.gpa.free(self.items.items[k].msg);
-            }
-            if (k == 0) return;
-            const rest = self.items.items.len - k;
-            std.mem.copyForwards(Stored, self.items.items[0..rest], self.items.items[k..]);
-            self.items.shrinkRetainingCapacity(rest);
-            return;
-        }
         var i: usize = 0;
         while (i < self.segs.items.len) {
             const sg = self.segs.items[i];
@@ -488,22 +449,23 @@ pub const Queue = struct {
         };
         if (gop.found_existing) self.gpa.free(gop.value_ptr.*);
         gop.value_ptr.* = copy;
-        if (self.mem) return;
-        try self.exec("DELETE FROM rels_t");
-        var app: c.duckdb_appender = null;
-        if (c.duckdb_appender_create(self.conn, null, "rels_t", &app) != c.DuckDBSuccess) return self.fail("appender");
-        {
-            defer _ = c.duckdb_appender_destroy(&app);
-            var it = self.rels.iterator();
-            while (it.next()) |kv| {
-                if (c.duckdb_appender_begin_row(app) != c.DuckDBSuccess or
-                    c.duckdb_append_uint64(app, kv.key_ptr.*) != c.DuckDBSuccess or
-                    c.duckdb_append_blob(app, kv.value_ptr.*.ptr, kv.value_ptr.*.len) != c.DuckDBSuccess or
-                    c.duckdb_appender_end_row(app) != c.DuckDBSuccess) return self.fail("append rel");
-            }
-            if (c.duckdb_appender_flush(app) != c.DuckDBSuccess) return self.fail("flush rel");
+        const n = self.rels.count();
+        const oids = self.gpa.alloc(i64, n) catch return error.OutOfMemory;
+        defer self.gpa.free(oids);
+        const raws = self.gpa.alloc([]const u8, n) catch return error.OutOfMemory;
+        defer self.gpa.free(raws);
+        var it = self.rels.iterator();
+        var i: usize = 0;
+        while (it.next()) |kv| : (i += 1) {
+            oids[i] = kv.key_ptr.*;
+            raws[i] = kv.value_ptr.*;
         }
-        try self.writeParquet("SELECT oid, raw FROM rels_t", "rels.parquet");
+        const bytes = parquet.encode(self.gpa, &.{
+            .{ .name = "oid", .values = .{ .i64s = oids } },
+            .{ .name = "raw", .values = .{ .blobs = raws } },
+        }) catch return self.fail("không ghi được rels");
+        defer self.gpa.free(bytes);
+        try self.writeAtomic("rels.parquet", bytes);
     }
 
     pub fn loadRel(self: *Queue, oid: u32) Error!?[]const u8 {
@@ -524,9 +486,12 @@ pub fn removeTree(gpa: Allocator, dir: [:0]const u8) void {
     _ = c.rmdir(dir.ptr);
 }
 
-test "chế độ RAM: append, readAfter theo seq, trim, rel" {
+test "append, readAfter theo seq, trim, rel trên đĩa" {
     const a = std.testing.allocator;
-    var q = try Queue.open(a, null);
+    const dir: [:0]const u8 = "/tmp/duck_queue_basic";
+    removeTree(a, dir);
+    defer removeTree(a, dir);
+    var q = try Queue.open(a, dir);
     defer q.deinit();
     try q.append(10, "m1");
     try q.append(20, "m2");
@@ -540,13 +505,13 @@ test "chế độ RAM: append, readAfter theo seq, trim, rel" {
     try std.testing.expectEqual(@as(usize, 1), e2.len);
     try std.testing.expectEqual(@as(u64, 30), e2[0].lsn);
     try q.trimBefore(2);
-    try std.testing.expectEqual(@as(usize, 1), q.backlog());
+    try std.testing.expectEqual(@as(usize, 3), q.backlog());
     try q.setRel(7, "rel7");
     try std.testing.expectEqualStrings("rel7", (try q.loadRel(7)).?);
     try std.testing.expect((try q.loadRel(8)) == null);
 }
 
-test "chế độ parquet: bền qua mở lại, seq không lặp sau khi trim hết" {
+test "bền qua mở lại, seq không lặp sau khi trim hết" {
     const a = std.testing.allocator;
     const dir: [:0]const u8 = "/tmp/duck_queue_pq_test";
     removeTree(a, dir);
@@ -586,7 +551,27 @@ test "chế độ parquet: bền qua mở lại, seq không lặp sau khi trim h
     try std.testing.expect(std.mem.endsWith(u8, rest[0].id, "-4"));
 }
 
-test "parquet: gộp segment khi vượt giới hạn, không mất hay lặp dòng" {
+test "commitIfFull chỉ ghi khi đủ ngưỡng byte" {
+    const a = std.testing.allocator;
+    const dir: [:0]const u8 = "/tmp/duck_queue_threshold";
+    removeTree(a, dir);
+    defer removeTree(a, dir);
+    var q = try Queue.open(a, dir);
+    defer q.deinit();
+    try q.append(1, "nhỏ");
+    try q.commitIfFull();
+    try std.testing.expectEqual(@as(usize, 0), q.segs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), q.unflushed());
+    const big = try a.alloc(u8, commit_bytes);
+    defer a.free(big);
+    @memset(big, 'x');
+    try q.append(2, big);
+    try q.commitIfFull();
+    try std.testing.expectEqual(@as(usize, 1), q.segs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), q.unflushed());
+}
+
+test "gộp segment khi vượt giới hạn, không mất hay lặp dòng" {
     const a = std.testing.allocator;
     const dir: [:0]const u8 = "/tmp/duck_queue_pq_merge";
     removeTree(a, dir);
@@ -605,7 +590,7 @@ test "parquet: gộp segment khi vượt giới hạn, không mất hay lặp d�
     try std.testing.expectEqual(@as(usize, max_segments + 4), q.backlog());
 }
 
-test "parquet: file tạm bỏ dở được dọn khi mở" {
+test "file tạm bỏ dở được dọn khi mở" {
     const a = std.testing.allocator;
     const dir: [:0]const u8 = "/tmp/duck_queue_pq_clean";
     removeTree(a, dir);
@@ -625,4 +610,25 @@ test "parquet: file tạm bỏ dở được dọn khi mở" {
     defer q.deinit();
     try std.testing.expect(c.access(tmp.ptr, c.F_OK) != 0);
     try std.testing.expectEqual(@as(usize, 2), (try q.readAfter(0, 10)).len);
+}
+
+test "segment hỏng báo lỗi, không trả dữ liệu rác" {
+    const a = std.testing.allocator;
+    const dir: [:0]const u8 = "/tmp/duck_queue_corrupt";
+    removeTree(a, dir);
+    defer removeTree(a, dir);
+    {
+        var q = try Queue.open(a, dir);
+        defer q.deinit();
+        try q.append(1, "a");
+        try q.commit();
+    }
+    const seg = try std.fmt.allocPrintSentinel(a, "{s}/seg-{d:0>20}-{d:0>20}.parquet", .{ dir, 1, 1 }, 0);
+    defer a.free(seg);
+    const f = c.fopen(seg.ptr, "wb").?;
+    _ = c.fwrite("không phải parquet", 1, 18, f);
+    _ = c.fclose(f);
+    var q = try Queue.open(a, dir);
+    defer q.deinit();
+    try std.testing.expectError(error.QueryFailed, q.readAfter(0, 10));
 }
