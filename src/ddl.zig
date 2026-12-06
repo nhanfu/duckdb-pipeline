@@ -2,7 +2,7 @@
 //! Chỉ forward các thao tác DuckDB làm được; phần còn lại bị bỏ qua có chủ đích.
 const std = @import("std");
 const sqlgen = @import("sqlgen.zig");
-const typemap = @import("typemap.zig");
+const pgtext = @import("pgtext.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Column = struct {
@@ -52,7 +52,7 @@ fn createTable(a: Allocator, ctx: sqlgen.Ctx, spec: Spec, out: *sqlgen.StmtList)
     for (spec.columns, 0..) |c, i| {
         if (i > 0) try w.writeAll(", ");
         try sqlgen.ident(w, c.name);
-        const t = try typemap.duckType(a, c.type);
+        const t = try pgtext.duckType(a, c.type);
         defer a.free(t);
         try w.print(" {s}", .{t});
         if (c.notnull) try w.writeAll(" NOT NULL");

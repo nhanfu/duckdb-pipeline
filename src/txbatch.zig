@@ -5,7 +5,7 @@ const pg = @import("pgoutput.zig");
 const sqlgen = @import("sqlgen.zig");
 const ddl = @import("ddl.zig");
 const append_mod = @import("append.zig");
-const typemap = @import("typemap.zig");
+const pgtext = @import("pgtext.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ddl_log_table = "_ddl_log";
@@ -149,7 +149,7 @@ fn flushRun(self: *Assembler, ta: Allocator) Error!void {
             const line = try ta.alloc(?[]const u8, row.len);
             for (row, rel.columns, kinds, line) |v, col, kind, *cell| cell.* = switch (v) {
                 .null => null,
-                .text => |t| if (kind == append_mod.kind_text_array) t else if (typemap.kindOf(col.type_oid) == .array) try typemap.arrayCell(ta, t) else t,
+                .text => |t| if (kind == append_mod.kind_text_array) t else if (pgtext.kindOf(col.type_oid) == .array) try pgtext.arrayCell(ta, t) else t,
                 .unchanged, .binary => return error.BinaryUnsupported,
             };
             out.* = line;

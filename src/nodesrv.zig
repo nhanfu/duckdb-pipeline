@@ -1,8 +1,8 @@
 const std = @import("std");
+const pgtext = @import("pgtext.zig");
 const c = @import("c");
 const wire = @import("client/wire.zig");
 const append_mod = @import("append.zig");
-const pgarray = @import("pgarray.zig");
 const Allocator = std.mem.Allocator;
 
 pub const queue_cap: usize = 256;
@@ -282,7 +282,7 @@ pub const Server = struct {
                     _ = arena.reset(.retain_capacity);
                     const aa = arena.allocator();
                     var elems: std.ArrayList(?[]const u8) = .empty;
-                    pgarray.parseText(aa, cell.?, &elems) catch return sendStreamErr(fd, "mảng không hợp lệ");
+                    pgtext.parseText(aa, cell.?, &elems) catch return sendStreamErr(fd, "mảng không hợp lệ");
                     const dvals = aa.alloc(c.duckdb_value, elems.items.len) catch return;
                     for (elems.items, dvals) |e, *d| {
                         d.* = if (e) |t| c.duckdb_create_varchar_length(t.ptr, t.len) else c.duckdb_create_null_value();

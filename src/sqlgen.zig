@@ -1,8 +1,8 @@
 //! Sinh câu lệnh DuckDB từ thay đổi pgoutput. Mọi câu lệnh gắn vào catalog `ctx.catalog`
-//! (node được ATTACH). Giá trị được render theo OID cột (typemap.zig).
+//! (node được ATTACH). Giá trị được render theo OID cột (pgtext.zig).
 const std = @import("std");
 const pg = @import("pgoutput.zig");
-const typemap = @import("typemap.zig");
+const pgtext = @import("pgtext.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Ctx = struct {
@@ -10,7 +10,7 @@ pub const Ctx = struct {
     catalog: []const u8 = "node",
 };
 
-pub const Error = error{ NoKey, BinaryUnsupported, ArityMismatch } || typemap.LiteralError || Allocator.Error;
+pub const Error = error{ NoKey, BinaryUnsupported, ArityMismatch } || pgtext.LiteralError || Allocator.Error;
 
 pub fn ident(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
@@ -37,7 +37,7 @@ fn table(w: *std.Io.Writer, ctx: Ctx, rel: pg.Relation) !void {
 fn value(w: *std.Io.Writer, col: pg.Column, v: pg.Value) Error!void {
     switch (v) {
         .null => try w.writeAll("NULL"),
-        .text => |s| try typemap.writeLiteral(w, col.type_oid, s),
+        .text => |s| try pgtext.writeLiteral(w, col.type_oid, s),
         .unchanged, .binary => return error.BinaryUnsupported,
     }
 }

@@ -8,13 +8,12 @@ const std = @import("std");
 const c = @import("c");
 const ddl = @import("ddl.zig");
 const sqlgen = @import("sqlgen.zig");
-const typemap = @import("typemap.zig");
-const copy_text = @import("copy_text.zig");
+const pgtext = @import("pgtext.zig");
 const append_mod = @import("append.zig");
 const node_mod = @import("client/node.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Error = error{ PgConnectFailed, PgQueryFailed, BadRow, Cancelled } || node_mod.Error || ddl.Error || typemap.LiteralError || std.Io.Writer.Error;
+pub const Error = error{ PgConnectFailed, PgQueryFailed, BadRow, Cancelled } || node_mod.Error || ddl.Error || pgtext.LiteralError || std.Io.Writer.Error;
 
 pub const Heartbeat = struct {
     ctx: ?*anyopaque = null,
@@ -193,7 +192,7 @@ const CopySink = struct {
 
     fn row(self: *CopySink, body: []const u8) Error!void {
         const ncols = self.spec.columns.len;
-        var sp = copy_text.Splitter{ .line = body };
+        var sp = pgtext.Splitter{ .line = body };
         var col: usize = 0;
         if (self.mode == .copy_sql and self.sql_rows == 0) {
             self.sql.clearRetainingCapacity();
@@ -206,7 +205,7 @@ const CopySink = struct {
             if (col >= ncols) return error.BadRow;
             if (col > 0 and self.mode == .copy_sql) try self.sql.writer.writeAll(", ");
             const oid = self.oids[col];
-            if (copy_text.isNull(raw)) {
+            if (pgtext.isNull(raw)) {
                 switch (self.mode) {
                     .copy_sql => try self.sql.writer.writeAll("NULL"),
                     .copy_append => try self.batch.spans.append(self.a, .{ .start = 0, .end = 0, .is_null = true }),
@@ -216,27 +215,27 @@ const CopySink = struct {
             switch (self.mode) {
                 .copy_sql => {
                     self.scratch.clearRetainingCapacity();
-                    try copy_text.unescapeTo(&self.scratch.writer, raw);
-                    try typemap.writeLiteral(&self.sql.writer, oid, self.scratch.written());
+                    try pgtext.unescapeTo(&self.scratch.writer, raw);
+                    try pgtext.writeLiteral(&self.sql.writer, oid, self.scratch.written());
                 },
                 .copy_append => {
                     const start = self.batch.bytes.written().len;
                     const plain = std.mem.indexOfScalar(u8, raw, '\\') == null;
-                    const kind = typemap.kindOf(oid);
+                    const kind = pgtext.kindOf(oid);
                     if (isTextArray(oid)) {
                         if (plain) {
                             try self.batch.bytes.writer.writeAll(raw);
                         } else {
                             self.scratch.clearRetainingCapacity();
-                            try copy_text.unescapeTo(&self.scratch.writer, raw);
+                            try pgtext.unescapeTo(&self.scratch.writer, raw);
                             try self.batch.bytes.writer.writeAll(self.scratch.written());
                         }
                     } else if (plain and (kind == .text or kind == .boolean)) {
                         try self.batch.bytes.writer.writeAll(raw);
                     } else {
                         self.scratch.clearRetainingCapacity();
-                        try copy_text.unescapeTo(&self.scratch.writer, raw);
-                        try typemap.writeCell(&self.batch.bytes.writer, oid, self.scratch.written());
+                        try pgtext.unescapeTo(&self.scratch.writer, raw);
+                        try pgtext.writeCell(&self.batch.bytes.writer, oid, self.scratch.written());
                     }
                     try self.batch.spans.append(self.a, .{ .start = start, .end = self.batch.bytes.written().len, .is_null = false });
                 },
@@ -361,9 +360,9 @@ pub fn runWith(a: Allocator, pg_conninfo: [:0]const u8, nd: *node_mod.Node, hb: 
         const aa = arena.allocator();
         var qb = std.Io.Writer.Allocating.init(aa);
         try qb.writer.writeAll("SELECT duck_table_spec((quote_ident(");
-        try typemap.writeLiteral(&qb.writer, 25, tb.schema);
+        try pgtext.writeLiteral(&qb.writer, 25, tb.schema);
         try qb.writer.writeAll(") || '.' || quote_ident(");
-        try typemap.writeLiteral(&qb.writer, 25, tb.name);
+        try pgtext.writeLiteral(&qb.writer, 25, tb.name);
         try qb.writer.writeAll("))::regclass)::text");
         const sr = try pg.query(qb.written());
         defer c.PQclear(sr);

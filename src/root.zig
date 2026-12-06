@@ -1,8 +1,7 @@
 pub const lsn = @import("lsn.zig");
 pub const pgoutput = @import("pgoutput.zig");
 pub const sqlgen = @import("sqlgen.zig");
-pub const typemap = @import("typemap.zig");
-pub const pgarray = @import("pgarray.zig");
+pub const pgtext = @import("pgtext.zig");
 pub const ddl = @import("ddl.zig");
 pub const txbatch = @import("txbatch.zig");
 pub const node = @import("client/node.zig");
@@ -11,7 +10,6 @@ pub const nodesrv = @import("nodesrv.zig");
 pub const dispatcher = @import("dispatcher.zig");
 pub const relay = @import("relay.zig");
 pub const bootstrap = @import("bootstrap.zig");
-pub const copy_text = @import("copy_text.zig");
 pub const pipeline = @import("pipeline.zig");
 pub const route = @import("route.zig");
 pub const queue = @import("queue.zig");
