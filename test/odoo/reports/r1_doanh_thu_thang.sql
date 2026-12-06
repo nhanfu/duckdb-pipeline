@@ -5,7 +5,7 @@ SELECT count(*) AS n,
 FROM (
   SELECT date_trunc('month', so.date_order)::date::text AS m,
          u.login AS login,
-         pc.complete_name AS cat,
+         pc.name AS cat,
          count(DISTINCT so.id) AS orders,
          sum(sol.price_subtotal) AS revenue
   FROM sale_order so

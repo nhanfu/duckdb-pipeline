@@ -28,7 +28,7 @@ for i in range(1, 6):
         u = Users.with_context(no_reset_password=True).create({
             "name": f"Sales {i}",
             "login": login,
-            "groups_id": [(6, 0, [salesman.id, env.ref("base.group_user").id])],
+            "group_ids": [(6, 0, [salesman.id, env.ref("base.group_user").id])],
         })
     salespeople.append(u)
 
