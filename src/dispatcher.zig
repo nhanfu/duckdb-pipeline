@@ -89,78 +89,88 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
             self.started = true;
         }
 
+        const Batch = struct {
+            arena: Allocator,
+            stmts: std.ArrayList([]const u8) = .empty,
+            apps: std.ArrayList(append_mod.Append) = .empty,
+            new_lsn: u64,
+            last_commit: ?[]const u8 = null,
+        };
+
         pub fn step(self: *Self, now_ms: i64) !usize {
             if (!self.started) try self.resync();
             const safe = self.bus.safeLsn();
             const entries = try self.bus.readAfter(self.read_buf[0..self.read_len], self.batch_size);
-            if (entries.len == 0) {
-                if (safe > self.lsn and !self.asm_.in_tx and now_ms - self.last_safe_write_ms >= self.safe_write_every_ms) {
-                    try self.sink.setOffset(safe, self.commitId());
-                    self.lsn = safe;
-                    self.last_safe_write_ms = now_ms;
-                    try self.bus.report(self.name, self.lsn, self.commitId(), now_ms);
-                    self.last_report_ms = now_ms;
-                    return 0;
-                }
-                if (now_ms - self.last_report_ms >= self.heartbeat_ms) {
-                    try self.bus.report(self.name, self.lsn, self.commitId(), now_ms);
-                    self.last_report_ms = now_ms;
-                }
-                return 0;
-            }
+            if (entries.len == 0) return self.idle(safe, now_ms);
             var arena = std.heap.ArenaAllocator.init(self.gpa);
             defer arena.deinit();
-            const aa = arena.allocator();
-            var stmts: std.ArrayList([]const u8) = .empty;
-            var apps: std.ArrayList(append_mod.Append) = .empty;
-            var new_lsn = self.lsn;
-            var last_commit: ?[]const u8 = null;
+            var b = Batch{ .arena = arena.allocator(), .new_lsn = self.lsn };
             self.asm_.skip_before = self.lsn;
             for (entries) |e| {
                 const maybe = self.asm_.feed(e.msg) catch |err| {
                     self.discard();
                     return err;
                 };
-                if (maybe) |tx| {
-                    if (!tx.final) {
-                        if (last_commit) |id| {
-                            try self.commitPending(stmts.items, apps.items, new_lsn, id);
-                            last_commit = null;
-                        }
-                        stmts = .empty;
-                        apps = .empty;
-                        self.sink.applyPart(tx.stmts, tx.apps, !self.chunk_open, false, 0, "") catch |err| {
-                            self.discard();
-                            return err;
-                        };
-                        self.chunk_open = true;
-                        self.beat();
-                        continue;
-                    }
-                    if (tx.end_lsn > new_lsn) {
-                        const base = stmts.items.len;
-                        for (tx.stmts) |s2| try stmts.append(aa, try aa.dupe(u8, s2));
-                        for (tx.apps) |ap| {
-                            const cells = try aa.alloc([]const ?[]const u8, ap.cells.len);
-                            for (ap.cells, cells) |row, *out| {
-                                const line = try aa.alloc(?[]const u8, row.len);
-                                for (row, line) |cell, *dst| dst.* = if (cell) |t| try aa.dupe(u8, t) else null;
-                                out.* = line;
-                            }
-                            const kinds = try aa.dupe(u8, ap.kinds);
-                            try apps.append(aa, .{ .at = ap.at + base, .schema = ap.schema, .table = ap.table, .ncols = ap.ncols, .cells = cells, .kinds = kinds, .upsert = ap.upsert });
-                        }
-                        new_lsn = tx.end_lsn;
-                    }
-                    last_commit = e.id;
+                const tx = maybe orelse continue;
+                if (!tx.final) {
+                    try self.applyChunk(&b, tx);
+                    continue;
                 }
+                if (tx.end_lsn > b.new_lsn) try absorbFinal(&b, tx);
+                b.last_commit = e.id;
             }
-            const last_read = entries[entries.len - 1].id;
-            if (last_commit) |id| try self.commitPending(stmts.items, apps.items, new_lsn, id);
-            setId(&self.read_buf, &self.read_len, last_read);
+            if (b.last_commit) |id| try self.commitPending(b.stmts.items, b.apps.items, b.new_lsn, id);
+            setId(&self.read_buf, &self.read_len, entries[entries.len - 1].id);
             try self.bus.report(self.name, self.lsn, self.commitId(), now_ms);
             self.last_report_ms = now_ms;
             return entries.len;
+        }
+
+        fn idle(self: *Self, safe: u64, now_ms: i64) !usize {
+            if (safe > self.lsn and !self.asm_.in_tx and now_ms - self.last_safe_write_ms >= self.safe_write_every_ms) {
+                try self.sink.setOffset(safe, self.commitId());
+                self.lsn = safe;
+                self.last_safe_write_ms = now_ms;
+                try self.bus.report(self.name, self.lsn, self.commitId(), now_ms);
+                self.last_report_ms = now_ms;
+                return 0;
+            }
+            if (now_ms - self.last_report_ms >= self.heartbeat_ms) {
+                try self.bus.report(self.name, self.lsn, self.commitId(), now_ms);
+                self.last_report_ms = now_ms;
+            }
+            return 0;
+        }
+
+        fn applyChunk(self: *Self, b: *Batch, tx: anytype) !void {
+            if (b.last_commit) |id| {
+                try self.commitPending(b.stmts.items, b.apps.items, b.new_lsn, id);
+                b.last_commit = null;
+            }
+            b.stmts = .empty;
+            b.apps = .empty;
+            self.sink.applyPart(tx.stmts, tx.apps, !self.chunk_open, false, 0, "") catch |err| {
+                self.discard();
+                return err;
+            };
+            self.chunk_open = true;
+            self.beat();
+        }
+
+        fn absorbFinal(b: *Batch, tx: anytype) !void {
+            const base = b.stmts.items.len;
+            for (tx.stmts) |s2| try b.stmts.append(b.arena, try b.arena.dupe(u8, s2));
+            for (tx.apps) |ap| {
+                const cells = try b.arena.alloc([]const ?[]const u8, ap.cells.len);
+                for (ap.cells, cells) |row, *out| {
+                    const line = try b.arena.alloc(?[]const u8, row.len);
+                    for (row, line) |cell, *dst| dst.* = if (cell) |t| try b.arena.dupe(u8, t) else null;
+                    out.* = line;
+                }
+                const kinds = try b.arena.dupe(u8, ap.kinds);
+                try b.apps.append(b.arena, .{ .at = ap.at + base, .schema = ap.schema, .table = ap.table, .ncols = ap.ncols, .cells = cells, .kinds = kinds, .upsert = ap.upsert });
+            }
+            b.new_lsn = tx.end_lsn;
         }
 
         fn discard(self: *Self) void {
