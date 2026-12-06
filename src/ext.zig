@@ -202,7 +202,14 @@ fn relayLoop() !void {
     g_runners = runners;
     defer {
         g_runners = null;
-        for (runners) |*r| r.deinit();
+        const t0 = relay.nowMs();
+        for (runners) |*r| {
+            const s = relay.nowMs();
+            r.deinit();
+            const d = relay.nowMs() - s;
+            if (d > 500) logf(WARNING, "duck relay: node {s} dừng mất {d} ms", .{ r.spec.name, d });
+        }
+        logf(LOG, "duck relay: đã dừng {d} node sau {d} ms", .{ runners.len, relay.nowMs() - t0 });
     }
     for (runners) |*r| try r.start();
     logf(LOG, "duck relay: đang đọc slot {s}, {d} node, hàng đợi {s}", .{ cfg.slot, lc.nodes.len, cfg.queue_path });
@@ -213,6 +220,8 @@ fn relayLoop() !void {
             logf(WARNING, "duck relay: {s} (bus: {s}; pg: {s})", .{ @errorName(e), drv.bus.errorMessage(), drv.sess.errorMessage() });
             return e;
         };
+        const pumped = relay.nowMs() - now;
+        if (pumped > 2000) logf(WARNING, "duck relay: pump mất {d} ms", .{pumped});
         for (runners) |*r| {
             if (r.takeFailure()) |f| {
                 logf(WARNING, "duck dispatcher: node {s}: {s}", .{ r.spec.name, f.msg[0..f.len] });
@@ -220,7 +229,10 @@ fn relayLoop() !void {
             }
         }
         _ = duck_c_wait(if (got) -1 else drv.socket(), if (got) 0 else 50);
-        if (!enabled() or lc.stale()) return;
+        if (!enabled() or lc.stale()) {
+            logf(LOG, "duck relay: cấu hình đổi (thế hệ {d}), dựng lại vòng relay", .{duck_c_guc_int(Guc.config_gen)});
+            return;
+        }
     }
 }
 

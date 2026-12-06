@@ -333,6 +333,8 @@ pub fn readResponse(gpa: Allocator, fd: c_int) Error!Response {
     return .{ .rows = rows };
 }
 
+pub const client_io_timeout_s: c_long = 30;
+
 pub fn connectTcp(host_ip: [4]u8, port: u16) Error!c_int {
     const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
     if (fd < 0) return error.IoFailed;
@@ -342,6 +344,9 @@ pub fn connectTcp(host_ip: [4]u8, port: u16) Error!c_int {
     addr.sin_port = std.mem.nativeToBig(u16, port);
     @memcpy(std.mem.asBytes(&addr.sin_addr)[0..4], &host_ip);
     if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_in)) != 0) return error.IoFailed;
+    const tv = c.struct_timeval{ .tv_sec = client_io_timeout_s, .tv_usec = 0 };
+    _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.struct_timeval));
+    _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv, @sizeOf(c.struct_timeval));
     return fd;
 }
 

@@ -71,7 +71,7 @@ waitlsn() {
   done
   bad "$1 (node n$fi_)" "1" "${v:-0}"
 }
-waitfor() { for i in $(seq 1 ${4:-100}); do v=$(eval "$2"); [ "$v" = "$3" ] && { ok "$1"; return; }; sleep 0.2; done; bad "$1" "$3" "$v"; }
+waitfor() { for i in $(seq 1 ${4:-100}); do v=$(eval "$2"); [ "$v" = "$3" ] && { ok "$1"; return; }; sleep 0.2; done; bad "$1" "$3" "$v (sau $i lần thăm dò, lúc $(date +%T.%N))"; }
 workers() { $PSQL -c "SELECT count(*) FROM duck_workers()"; }
 disable_relay() {
   $PSQL -c "ALTER SYSTEM SET duck.enabled = off" -c "SELECT pg_reload_conf()" >/dev/null
