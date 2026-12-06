@@ -18,9 +18,9 @@ Tài liệu này là kế hoạch làm việc. Mục tiêu: giảm code thừa, 
 |---|---|---|
 | 1 | Loại `duck_ctl` khỏi luồng replicate | Xong, commit `1c5900c`, lọc ở relay (không đổi publication) |
 | 2 | Chốt một nguồn cấu hình, bỏ đường bootstrap thừa | Đã làm: YAML là nguồn duy nhất (GUC `duck.nodes`, `duck.queue_path` đã bỏ), bootstrap còn `copy_sql` và `copy_append`, parser YAML dùng libyaml. e2e `-n 3`: 149 kiểm tra đạt, 0 lỗi |
-| 3 | Gộp hàng đợi về một đường file | Đã làm (chưa commit): không còn chế độ RAM; ghi theo ngưỡng 8 MB và cuối mỗi lượt pump; compaction gộp 16 segment cũ nhất khi vượt 64; `queue.zig` đọc/ghi bằng `parquet.zig`, không DuckDB. e2e 3 node: 148 kiểm tra đạt. Queue cũ (ZSTD) không đọc được, cần xóa khi nâng cấp |
-| 4 | Worker theo node, heartbeat không phụ thuộc vòng lặp | Đã làm (chưa commit): mỗi node một thread với `Reader` riêng; `Bus` có mutex và cờ wake; `touchAll` đã xóa. Unit 130/130, e2e 3 node 148 kiểm tra đạt, `test/isolation.sh` 10/10 |
-| 5 | Refactor `client/node.zig`, `nodesrv.zig`, gom bộ xử lý text | Chưa làm |
+| 3 | Gộp hàng đợi về một đường file | Đã làm (`8ba659b`): không còn chế độ RAM; ghi theo ngưỡng 8 MB và cuối mỗi lượt pump; compaction gộp 16 segment cũ nhất khi vượt 64; `queue.zig` đọc/ghi bằng `parquet.zig`, không DuckDB. e2e 3 node: 148 kiểm tra đạt. Queue cũ (ZSTD) không đọc được, cần xóa khi nâng cấp |
+| 4 | Worker theo node, heartbeat không phụ thuộc vòng lặp | Đã làm (`5adca01`): mỗi node một thread với `Reader` riêng; `Bus` có mutex và cờ wake; `touchAll` đã xóa. Unit 130/130, e2e 3 node 148 kiểm tra đạt, `test/isolation.sh` 10/10 |
+| 5 | Refactor `client/node.zig`, `nodesrv.zig`, gom bộ xử lý text | Đã làm, năm mục, mỗi mục một commit (`20b4af2`, `591c9aa`, `594deae`, `d06dec5`, `7dacc3a`). Chi tiết ở phần bước 5 |
 
 Ghi chú về bước 1: kế hoạch ban đầu là bỏ `node_flag` và `scope` khỏi `duck_pub`. Không làm được vì PG 18 không có `EXCEPT`. Lọc ở relay đạt cùng kết quả cho hàng đợi (message `U` của `duck_ctl` về 0), nhưng WAL của các bảng này vẫn được sinh ra. Nếu muốn bỏ hẳn, cần đổi publication sang danh sách bảng tường minh, và phải làm trong một bước riêng có kế hoạch rollout.
 
