@@ -158,6 +158,8 @@ Thứ tự xử lý: L4 và L5 cùng bước 2, sau khi chốt L3 và L5 là quy
 - Commit trên Postgres: 2,4 s. Node đủ dữ liệu: n1 172 s, n2 175 s, n3 179 s. Lưu ý: vòng poll đếm 6M dòng mỗi 0,2 s có thể cộng thêm thời gian đáng kể vào số này.
 - Dựng lại một node từ snapshot 3M dòng (kịch bản cách ly): khoảng 6 s.
 - Chi phí replay khi dựng lại (offset `0-0`, replay hàng đợi giữ lại) chưa đo riêng; số trên là luồng bình thường.
+- **Nguyên nhân độ trễ đã xác định (log Postgres):** khi một transaction 3M dòng (xóa hàng loạt) đến, một lần gọi `RelayDriver.pump` xử lý tối đa `max_msgs` message và `flushBus` rồi mới gọi `sync`. `sync` là nơi duy nhất gửi standby status cho Postgres. Khoảng đó vượt `wal_sender_timeout` (1 phút), Postgres báo `terminating walsender process due to replication timeout`, relay kết nối lại và nhận lại transaction. Hệ quả: n1 chỉ tiến được vài trăm nghìn dòng mỗi lần kết nối, n2 và n3 chưa bắt đầu.
+- **Chưa sửa.** Hướng sửa: gửi `sendStatus` trong vòng xử lý message và sau `flushBus` khi đã quá vài giây kể từ lần gửi trước, không chờ `sync`. Cần thêm test cho đường này.
 - Chưa rõ `duck.tunnel` (stream DataRow) có được dùng thật không. Nếu không, bỏ nó trong bước 2.
 - Chưa rõ bench có cần `fetch_sql` không.
 
