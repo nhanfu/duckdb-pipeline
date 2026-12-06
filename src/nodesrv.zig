@@ -236,80 +236,113 @@ pub const Server = struct {
         return false;
     }
 
-    fn append(self: *Server, fd: c_int, req: *wire.Request) void {
-        const rows = &(req.block orelse return sendStreamErr(fd, "thiếu dòng để append"));
-        const sep = std.mem.indexOfScalar(u8, req.sql, 0) orelse return sendStreamErr(fd, "tên bảng không hợp lệ");
-        const schema = self.gpa.dupeSentinel(u8, req.sql[0..sep], 0) catch return;
-        defer self.gpa.free(schema);
-        const table = self.gpa.dupeSentinel(u8, req.sql[sep + 1 ..], 0) catch return;
-        defer self.gpa.free(table);
-        const upsert = req.op == wire.op_append_upsert;
-        var stage_sql: []u8 = &.{};
-        defer if (stage_sql.len > 0) self.gpa.free(stage_sql);
-        var target: []u8 = &.{};
-        defer if (target.len > 0) self.gpa.free(target);
-        if (upsert) {
-            const qschema = quoteIdent(self.gpa, req.sql[0..sep]) catch return;
-            defer self.gpa.free(qschema);
-            const qtable = quoteIdent(self.gpa, req.sql[sep + 1 ..]) catch return;
-            defer self.gpa.free(qtable);
-            target = std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ qschema, qtable }) catch return;
-            stage_sql = std.fmt.allocPrint(self.gpa, "CREATE OR REPLACE TEMP TABLE {s} AS SELECT * FROM {s} LIMIT 0", .{ stage_name, target }) catch return;
-            if (!self.execOrFail(fd, stage_sql)) return;
+    fn failAppend(fd: c_int, app: *c.duckdb_appender, msg: []const u8) bool {
+        appendFail(fd, app, msg);
+        return false;
+    }
+
+    fn writeArray(fd: c_int, app: *c.duckdb_appender, list_type: c.duckdb_logical_type, arena: *std.heap.ArenaAllocator, cell: []const u8) bool {
+        _ = arena.reset(.retain_capacity);
+        const aa = arena.allocator();
+        var elems: std.ArrayList(?[]const u8) = .empty;
+        pgtext.parseText(aa, cell, &elems) catch return failAppend(fd, app, "mảng không hợp lệ");
+        const dvals = aa.alloc(c.duckdb_value, elems.items.len) catch return false;
+        for (elems.items, dvals) |e, *d| {
+            d.* = if (e) |t| c.duckdb_create_varchar_length(t.ptr, t.len) else c.duckdb_create_null_value();
         }
-        const app_schema: ?[*:0]const u8 = if (upsert) null else schema.ptr;
-        const app_table: [*:0]const u8 = if (upsert) stage_name else table.ptr;
-        var app: c.duckdb_appender = null;
-        if (c.duckdb_appender_create(self.conn, app_schema, app_table, &app) != c.DuckDBSuccess) {
-            return appendFail(fd, &app, "không mở được appender");
-        }
-        if (rows.ncols != @as(usize, @intCast(c.duckdb_appender_column_count(app)))) {
-            return appendFail(fd, &app, "số cột không khớp với bảng");
-        }
+        const lv = c.duckdb_create_list_value(list_type, dvals.ptr, @intCast(dvals.len));
+        for (dvals) |*v| c.duckdb_destroy_value(v);
+        var lv_mut = lv;
+        const ok = c.duckdb_append_value(app.*, lv) == c.DuckDBSuccess;
+        c.duckdb_destroy_value(&lv_mut);
+        return ok or failAppend(fd, app, "append");
+    }
+
+    /// Ghi mọi dòng của khối vào appender. Khi lỗi, đã gửi lỗi cho client và hủy appender.
+    fn writeRows(self: *Server, fd: c_int, app: *c.duckdb_appender, rows: *wire.Block) bool {
         var list_type: c.duckdb_logical_type = c.duckdb_create_logical_type(c.DUCKDB_TYPE_VARCHAR);
         defer c.duckdb_destroy_logical_type(&list_type);
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         for (0..rows.nrows) |r| {
-            if (c.duckdb_appender_begin_row(app) != c.DuckDBSuccess) return appendFail(fd, &app, "append");
+            if (c.duckdb_appender_begin_row(app.*) != c.DuckDBSuccess) return failAppend(fd, app, "append");
             for (0..rows.ncols) |col| {
                 const cell = rows.at(col, r);
                 if (cell == null) {
-                    if (c.duckdb_append_null(app) != c.DuckDBSuccess) return appendFail(fd, &app, "append");
+                    if (c.duckdb_append_null(app.*) != c.DuckDBSuccess) return failAppend(fd, app, "append");
                     continue;
                 }
                 if (rows.kinds[col] == append_mod.kind_text_array) {
-                    _ = arena.reset(.retain_capacity);
-                    const aa = arena.allocator();
-                    var elems: std.ArrayList(?[]const u8) = .empty;
-                    pgtext.parseText(aa, cell.?, &elems) catch return sendStreamErr(fd, "mảng không hợp lệ");
-                    const dvals = aa.alloc(c.duckdb_value, elems.items.len) catch return;
-                    for (elems.items, dvals) |e, *d| {
-                        d.* = if (e) |t| c.duckdb_create_varchar_length(t.ptr, t.len) else c.duckdb_create_null_value();
-                    }
-                    const lv = c.duckdb_create_list_value(list_type, dvals.ptr, @intCast(dvals.len));
-                    for (dvals) |*v| c.duckdb_destroy_value(v);
-                    var lv_mut = lv;
-                    const ok = c.duckdb_append_value(app, lv) == c.DuckDBSuccess;
-                    c.duckdb_destroy_value(&lv_mut);
-                    if (!ok) return appendFail(fd, &app, "append");
-                } else {
-                    if (c.duckdb_append_varchar_length(app, cell.?.ptr, cell.?.len) != c.DuckDBSuccess) return appendFail(fd, &app, "append");
+                    if (!writeArray(fd, app, list_type, &arena, cell.?)) return false;
+                } else if (c.duckdb_append_varchar_length(app.*, cell.?.ptr, cell.?.len) != c.DuckDBSuccess) {
+                    return failAppend(fd, app, "append");
                 }
             }
-            if (c.duckdb_appender_end_row(app) != c.DuckDBSuccess) return appendFail(fd, &app, "append");
+            if (c.duckdb_appender_end_row(app.*) != c.DuckDBSuccess) return failAppend(fd, app, "append");
         }
-        if (c.duckdb_appender_flush(app) != c.DuckDBSuccess) return appendFail(fd, &app, "flush");
-        _ = c.duckdb_appender_destroy(&app);
-        if (upsert) {
-            const ins = std.fmt.allocPrint(self.gpa, "INSERT OR REPLACE INTO {s} SELECT * FROM {s}", .{ target, stage_name }) catch return;
-            defer self.gpa.free(ins);
-            if (!self.execOrFail(fd, ins)) return;
-            if (!self.execOrFail(fd, "DROP TABLE IF EXISTS " ++ stage_name)) return;
+        return true;
+    }
+
+    /// Kiểm tra số cột, ghi dòng, flush rồi hủy appender. Khi lỗi, đã gửi lỗi cho client.
+    fn fillAndFlush(self: *Server, fd: c_int, app: *c.duckdb_appender, rows: *wire.Block) bool {
+        if (rows.ncols != @as(usize, @intCast(c.duckdb_appender_column_count(app.*)))) {
+            return failAppend(fd, app, "số cột không khớp với bảng");
         }
+        if (!self.writeRows(fd, app, rows)) return false;
+        if (c.duckdb_appender_flush(app.*) != c.DuckDBSuccess) return failAppend(fd, app, "flush");
+        _ = c.duckdb_appender_destroy(app);
+        return true;
+    }
+
+    fn sendTotal(fd: c_int, n: usize) void {
         var total: [8]u8 = undefined;
-        std.mem.writeInt(u64, &total, @intCast(rows.nrows), .big);
+        std.mem.writeInt(u64, &total, @intCast(n), .big);
         wire.writeFrame(fd, wire.frame_end, &total) catch {};
+    }
+
+    fn appendDirect(self: *Server, fd: c_int, rows: *wire.Block, schema: []const u8, table: []const u8) void {
+        const zs = self.gpa.dupeSentinel(u8, schema, 0) catch return;
+        defer self.gpa.free(zs);
+        const zt = self.gpa.dupeSentinel(u8, table, 0) catch return;
+        defer self.gpa.free(zt);
+        var app: c.duckdb_appender = null;
+        if (c.duckdb_appender_create(self.conn, zs.ptr, zt.ptr, &app) != c.DuckDBSuccess) {
+            return appendFail(fd, &app, "không mở được appender");
+        }
+        if (!self.fillAndFlush(fd, &app, rows)) return;
+        sendTotal(fd, rows.nrows);
+    }
+
+    /// Upsert: ghi vào bảng tạm rồi `INSERT OR REPLACE` vào bảng đích trong một lệnh.
+    fn appendUpsert(self: *Server, fd: c_int, rows: *wire.Block, schema: []const u8, table: []const u8) void {
+        const qschema = quoteIdent(self.gpa, schema) catch return;
+        defer self.gpa.free(qschema);
+        const qtable = quoteIdent(self.gpa, table) catch return;
+        defer self.gpa.free(qtable);
+        const target = std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ qschema, qtable }) catch return;
+        defer self.gpa.free(target);
+        const stage_sql = std.fmt.allocPrint(self.gpa, "CREATE OR REPLACE TEMP TABLE {s} AS SELECT * FROM {s} LIMIT 0", .{ stage_name, target }) catch return;
+        defer self.gpa.free(stage_sql);
+        if (!self.execOrFail(fd, stage_sql)) return;
+        var app: c.duckdb_appender = null;
+        if (c.duckdb_appender_create(self.conn, null, stage_name, &app) != c.DuckDBSuccess) {
+            return appendFail(fd, &app, "không mở được appender");
+        }
+        if (!self.fillAndFlush(fd, &app, rows)) return;
+        const ins = std.fmt.allocPrint(self.gpa, "INSERT OR REPLACE INTO {s} SELECT * FROM {s}", .{ target, stage_name }) catch return;
+        defer self.gpa.free(ins);
+        if (!self.execOrFail(fd, ins)) return;
+        if (!self.execOrFail(fd, "DROP TABLE IF EXISTS " ++ stage_name)) return;
+        sendTotal(fd, rows.nrows);
+    }
+
+    fn append(self: *Server, fd: c_int, req: *wire.Request) void {
+        const rows = &(req.block orelse return sendStreamErr(fd, "thiếu dòng để append"));
+        const sep = std.mem.indexOfScalar(u8, req.sql, 0) orelse return sendStreamErr(fd, "tên bảng không hợp lệ");
+        const schema = req.sql[0..sep];
+        const table = req.sql[sep + 1 ..];
+        if (req.op == wire.op_append_upsert) return self.appendUpsert(fd, rows, schema, table);
+        self.appendDirect(fd, rows, schema, table);
     }
 
     fn execLoop(self: *Server, q: *Queue) void {
