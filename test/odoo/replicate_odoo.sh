@@ -28,9 +28,11 @@ mkdir -p $DIR; sudo -n chgrp postgres $DIR 2>/dev/null; chmod 775 $DIR
 log "== 0. Relay trỏ tới $DB"
 PQD "ALTER SYSTEM SET duck.enabled = off" >/dev/null; PQD "SELECT pg_reload_conf()" >/dev/null
 for t in $(seq 1 100); do [ "$(PQD 'SELECT count(*) FROM duck_workers()')" = 0 ] && break; sleep 0.2; done
+for t in $(seq 1 100); do [ "$(PQD "SELECT count(*) FROM pg_replication_slots WHERE slot_name='duck_slot' AND active")" = 0 ] && break; sleep 0.3; done
 for d in $(PQD "SELECT DISTINCT database FROM pg_replication_slots WHERE slot_name='duck_slot'"); do
-  $SUDO psql -d $d -Atq -c "SELECT pg_drop_replication_slot('duck_slot')" >/dev/null
+  $SUDO psql -d $d -Atq -c "SELECT pg_drop_replication_slot('duck_slot')" >/dev/null || exit 1
 done
+sudo -n rm -rf $DIR/queue
 $SUDO psql -d $DB -Atq -c "CREATE EXTENSION IF NOT EXISTS duck" >/dev/null
 $SUDO psql -d $DB -Atq -c "DELETE FROM duck_ctl.node_status" -c "DELETE FROM duck_ctl.relay_status" -c "DELETE FROM duck_ctl.node_flag" -c "DELETE FROM duck_ctl.scope" >/dev/null 2>&1
 PQD "ALTER SYSTEM RESET duck.enabled" >/dev/null; PQD "SELECT pg_reload_conf()" >/dev/null

@@ -55,37 +55,47 @@ env.cr.commit()
 print(f"master data: {len(products)} sản phẩm, {len(partners)} khách, {len(salespeople)} nhân viên ({time.time()-t0:.1f}s)", flush=True)
 
 plist = products.ids
+prices = dict(zip(products.ids, products.mapped("list_price")))
 pcount = partners.ids
 ucount = [u.id for u in salespeople]
 start = date(2025, 1, 1)
 span = (date(2026, 11, 30) - start).days
+dry = os.environ.get("ODOO_DRY") == "1"
 created = confirmed = invoiced = 0
 t_orders = time.time()
 for b in range(0, N, BATCH):
-    for _ in range(min(BATCH, N - b)):
+    n = min(BATCH, N - b)
+    vals = []
+    for _ in range(n):
         lines = []
         for _ in range(rnd.randint(1, 5)):
-            p = env["product.product"].browse(rnd.choice(plist))
+            pid = rnd.choice(plist)
             lines.append((0, 0, {
-                "product_id": p.id,
+                "product_id": pid,
                 "product_uom_qty": rnd.randint(1, 10),
-                "price_unit": round(p.list_price * rnd.uniform(0.8, 1.1), 2),
+                "price_unit": round(prices[pid] * rnd.uniform(0.8, 1.1), 2),
                 "discount": rnd.choice([0, 0, 0, 5, 10]),
             }))
-        order = Order.create({
+        vals.append({
             "partner_id": rnd.choice(pcount),
             "user_id": rnd.choice(ucount),
             "date_order": f"{start + timedelta(days=rnd.randint(0, span))} 10:00:00",
             "order_line": lines,
         })
-        created += 1
-        if rnd.random() < 0.7:
-            order.action_confirm()
-            confirmed += 1
-            if rnd.random() < 0.6:
-                moves = order._create_invoices()
-                moves.action_post()
-                invoiced += len(moves)
-    env.cr.commit()
+    orders = Order.create(vals)
+    created += n
+    to_confirm = orders.filtered(lambda o: rnd.random() < 0.7)
+    if to_confirm:
+        to_confirm.action_confirm()
+        confirmed += len(to_confirm)
+        to_invoice = to_confirm.filtered(lambda o: rnd.random() < 0.6)
+        if to_invoice:
+            moves = to_invoice._create_invoices()
+            moves.action_post()
+            invoiced += len(moves)
+    if dry:
+        env.cr.rollback()
+    else:
+        env.cr.commit()
     print(f"{created}/{N} đơn, xác nhận {confirmed}, hóa đơn ghi sổ {invoiced} ({time.time()-t_orders:.1f}s)", flush=True)
-print(f"XONG: {created} đơn, {confirmed} đã xác nhận, {invoiced} hóa đơn, {time.time()-t0:.1f}s", flush=True)
+print(f"XONG: {created} đơn, {confirmed} đã xác nhận, {invoiced} hóa đơn, {time.time()-t0:.1f}s{' (DRY, rollback)' if dry else ''}", flush=True)
