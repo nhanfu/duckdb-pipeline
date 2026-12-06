@@ -31,6 +31,8 @@ const scalar_map = [_]Pair{
     .{ "name", "VARCHAR" },           .{ "inet", "VARCHAR" },            .{ "cidr", "VARCHAR" },
 };
 
+const numeric_default = "DECIMAL(38,12)";
+
 /// Chuyển tên kiểu từ `format_type()` sang DuckDB. Kiểu lạ (enum, domain, ...) thành VARCHAR.
 pub fn duckType(a: Allocator, pg: []const u8) Allocator.Error![]u8 {
     var t = std.mem.trim(u8, pg, " ");
@@ -56,11 +58,11 @@ pub fn duckType(a: Allocator, pg: []const u8) Allocator.Error![]u8 {
     }
     t = base;
     if (std.mem.eql(u8, t, "numeric") or std.mem.eql(u8, t, "decimal")) {
-        if (params.len == 0) return a.dupe(u8, "DOUBLE");
+        if (params.len == 0) return a.dupe(u8, numeric_default);
         // DuckDB giới hạn độ chính xác 38
         var it = std.mem.tokenizeAny(u8, params, "(), ");
         const p = std.fmt.parseInt(u32, it.next() orelse "0", 10) catch 0;
-        if (p == 0 or p > 38) return a.dupe(u8, "DOUBLE");
+        if (p == 0 or p > 38) return a.dupe(u8, numeric_default);
         return std.fmt.allocPrint(a, "DECIMAL{s}", .{params});
     }
     if (std.mem.eql(u8, t, "character varying") or std.mem.eql(u8, t, "varchar") or std.mem.eql(u8, t, "character") or std.mem.eql(u8, t, "char"))
@@ -215,8 +217,8 @@ test "duckType cơ bản" {
         .{ "integer", "INTEGER" },
         .{ "character varying(20)", "VARCHAR" },
         .{ "numeric(10,2)", "DECIMAL(10,2)" },
-        .{ "numeric", "DOUBLE" },
-        .{ "numeric(60,2)", "DOUBLE" },
+        .{ "numeric", "DECIMAL(38,12)" },
+        .{ "numeric(60,2)", "DECIMAL(38,12)" },
         .{ "timestamp with time zone", "TIMESTAMPTZ" },
         .{ "timestamp(3) with time zone", "TIMESTAMPTZ" },
         .{ "jsonb", "JSON" },
