@@ -28,3 +28,11 @@ Node offline lâu thì offset cũ nằm xa. Đọc từ vị trí đó chỉ c�
 - Sửa lỗi cũ: `next_seq` được lưu trong `meta`. Trước đây seq tính từ `max(seq)` nên sau khi trim hết, seq bắt đầu lại từ 1 và node có offset lớn sẽ bỏ qua event mới.
 - Mỗi commit tạo một file. Với lô nhỏ, số file lớn, nên có compaction. Commit mỗi 256 message vẫn tạo nhiều file (1172 file trong lần đo), chi phí chủ yếu là từng lệnh COPY.
 - Chưa có cơ chế nào gom commit lại để giảm số file. Đó là hướng tối ưu tiếp theo.
+
+## Cập nhật (bước 3 của refactor)
+Phần triển khai ở trên đã đổi. Hiện tại:
+- Segment là Parquet PLAIN, không nén, do `src/parquet.zig` ghi và đọc. Không còn gọi DuckDB để đọc Parquet. Reader từ chối file ZSTD của DuckDB có chủ đích.
+- Đọc theo `readAfter` qua `queue.Reader`, mỗi node có một reader với bộ đệm 8192 dòng.
+- Commit theo ngưỡng 8 MB (`commit_bytes`) và cuối mỗi lượt pump, thay cho `flush_every`.
+- Gộp: 16 segment cũ nhất khi có hơn 64 segment.
+Xem ADR 0007 cho bố cục hiện tại.

@@ -113,6 +113,15 @@ Chỉ làm sau khi bước 2–4 ổn định, để tránh thay đổi hai vi�
 
 Mỗi mục là một commit riêng. Không gộp.
 
+**Trạng thái bước 5 (đã làm, mỗi mục một commit, e2e 3 node 148/0 sau từng mục)**
+1. `client/node.zig`: `Local` và `Remote` sau `Transport` (`d06dec5`). Mười hai nhánh `remote` còn là các `switch` theo capability; phần offset và trình tự áp dùng chung ở `Node`. Các chỗ gọi dùng `isRemote()`.
+2. `nodesrv.zig`: `append` tách thành `appendDirect`, `appendUpsert`, `fillAndFlush`, `writeRows` (`7dacc3a`). Sửa một lỗi rò rỉ: mảng lỗi không còn bỏ qua việc hủy appender.
+3. Text Postgres gom vào `pgtext.zig` (`20b4af2`).
+4. `dispatcher.step` tách thành `idle`, `applyChunk`, `absorbFinal` (`591c9aa`).
+5. Trạng thái `duck_ctl` tách khỏi `Bus` vào `control.zig` (`594deae`). `Bus` giữ nguyên API.
+
+Chưa làm và cần bạn quyết định: xóa ADR 0001/0002 và `docs/duck-architecture.*.json`, `.archify/` (L12). Chưa xóa gì.
+
 ## Mục loại bỏ (over-engineering)
 
 Mỗi mục ghi hành động, điều kiện để làm, và rủi ro. Mục có "quyết định" thì chưa xóa cho tới khi bạn chốt.

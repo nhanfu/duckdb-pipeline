@@ -1,11 +1,11 @@
 # duck
 
-Đồng bộ Postgres -> DuckDB, viết bằng Zig. Postgres là nguồn sự thật, hàng đợi là file DuckDB (hoặc RAM khi chỉ có một node), mỗi node DuckDB (tiến trình `duck-node`, giao thức khung nhị phân của `src/client/wire.zig`) là bản chiếu để đọc.
-Thiết kế: `docs/adr/0002-postgres-source-redis-bus.md`, thay bus Redis bằng hàng đợi: `docs/adr/0005-duckdb-queue.md`, chuyển sang segment Parquet: `docs/adr/0006-parquet-queue.md`. Phát hiện khi triển khai: `docs/adr/0003-implementation-notes.md`.
+Đồng bộ Postgres -> DuckDB, viết bằng Zig. Postgres là nguồn sự thật, hàng đợi là các segment Parquet trong một thư mục, mỗi node DuckDB (tiến trình `duck-node`, giao thức khung nhị phân của `src/client/wire.zig`) là bản chiếu để đọc.
+Kiến trúc hiện tại: `docs/adr/0007-kien-truc-hien-tai.md`. Lịch sử các quyết định đã thay thế: `docs/adr/0004-lich-su-thiet-ke.md`. Nền tảng: `docs/adr/0002-postgres-source-redis-bus.md`, hàng đợi: `docs/adr/0006-parquet-queue.md`. Phát hiện khi triển khai: `docs/adr/0003-implementation-notes.md`.
 
 ## Module (`src/`)
-- Lõi: `lsn`, `pgoutput` (giải mã B/C/R/I/U/D/T), `typemap`, `sqlgen`, `ddl`, `txbatch` (ghép giao dịch), `ack`, `config`.
-- Chạy: `queue` (hàng đợi: thư mục segment Parquet hoặc RAM), `bus` (hàng đợi + trạng thái node + bảng `duck_ctl`), `relay` (slot -> hàng đợi, xác nhận slot = min(applied)), `dispatcher` (hàng đợi -> node, một batch + `_sync_offset` một transaction), `node` (DuckDB local hoặc `node:host:port` tới `duck-node`), `client/wire` (giao thức), `nodesrv` (máy chủ của `duck-node`), `bootstrap` (snapshot REPEATABLE READ), `pipeline` (vòng chạy + test e2e).
+- Lõi: `lsn`, `pgoutput` (giải mã B/C/R/I/U/D/T), `pgtext` (OID, mảng và dòng COPY ở dạng text), `sqlgen`, `ddl`, `txbatch` (ghép giao dịch), `ack`, `config`, `parquet` (đọc và ghi Parquet, không nén).
+- Chạy: `queue` (segment Parquet, `Reader` riêng cho từng node), `sync` (mutex và condvar pthread), `bus` (điểm nối giữa relay và các node, khóa `Bus.mu`), `control` (kết nối và câu lệnh `duck_ctl`), `relay` (slot -> hàng đợi, xác nhận slot = min(applied)), `dispatcher` (hàng đợi -> node: đường chunk, đường final), `client/node` (`Local` là DuckDB trong tiến trình, `Remote` là `node:host:port` tới `duck-node`), `client/wire` (giao thức), `nodesrv` (máy chủ của `duck-node`), `bootstrap` (snapshot REPEATABLE READ), `pipeline` (mỗi node một thread, `NodeRunner`).
 - Cấu hình và điều khiển: `yaml` (bộ phân tích tối thiểu), `appconfig` (file YAML -> cấu hình, publication), `scope` (áp phạm vi lên Postgres và `duck_ctl`), `ctl` (lệnh của `duckctl`).
 - Đọc: `route` (phân loại câu lệnh, chờ LSN, pool), `ext` (hàm xuất cho C).
 - `duck_objects.sql`: `_ddl_log`, `duck_table_spec`, event trigger, publication. Nguồn duy nhất cho script extension và test.
@@ -16,7 +16,8 @@ Thiết kế: `docs/adr/0002-postgres-source-redis-bus.md`, thay bus Redis bằn
 zig build                           # duckctl -> zig-out/bin/duckctl
 zig build test                      # cần Postgres (db duck_test) cho test e2e, libduckdb; không cần Redis
 ext/install.sh                      # build duck.so, cài script extension 0.2 (và nâng cấp 0.1 -> 0.2)
-test/e2e.sh                         # end-to-end trên hệ thống chạy thật (mục 11 kiểm thử duckctl)
+test/e2e.sh -n 3                    # end-to-end trên hệ thống chạy thật, ba node (mục 11 kiểm thử duckctl)
+test/isolation.sh [3000000]         # n3 bootstrap lại trong lúc n1, n2 vẫn nhận dữ liệu (chạy sau e2e)
 ```
 
 ## File cấu hình và `duckctl`
@@ -42,13 +43,12 @@ Relay tạo lại publication `duck_pub` theo `replicate` (băm phạm vi lưu t
 Phạm vi đổi nghĩa là node đang giữ tập bảng khác, nên mọi node được đánh dấu dựng lại từ snapshot.
 Bảng ngoài phạm vi không được replicate, không bị event trigger ghi DDL và không được định tuyến đọc tới node.
 `stop` đặt `duck.enabled=off` (giữ qua restart Postgres), worker tự thoát và định tuyến đọc tắt; `start` bật lại và đăng ký worker còn thiếu.
-Không đặt `duck.config_file` thì extension dùng các GUC `duck.*` như trước.
+`duck.config_file` là bắt buộc: rỗng thì relay không chạy. Các GUC `duck.nodes` và `duck.queue_path` đã bỏ, mọi cấu hình node nằm trong YAML.
 
 ## Cấu hình
 `shared_preload_libraries='duck'`, `wal_level=logical`, rồi `CREATE EXTENSION duck`. GUC:
-`config_file`, `config_generation`, `enabled`, `autostart` (do `duckctl` quản lý), `slot`, `publication`, `wait_timeout_ms`, `route_reads`;
-khi không dùng YAML: `queue_path` (bắt buộc khi có nhiều node), `conninfo`, `nodes` (`name=uri#token,...`), `node_timeout_s`, `tunnel` (GUC `duck.tunnel`, mặc định false).
-YAML: `queue: { path: ... }` là một thư mục, bắt buộc khi có nhiều node; một node thì hàng đợi nằm trong RAM.
+`config_file` (bắt buộc), `config_generation`, `enabled`, `autostart` (do `duckctl` quản lý), `conninfo`, `slot`, `publication`, `node_timeout_s` (30), `wait_timeout_ms`, `route_reads`, `tunnel` (mặc định false).
+YAML: `queue: { path: ... }` là một thư mục, bắt buộc khi có bất kỳ node nào (hàng đợi RAM đã bỏ).
 
 Môi trường: Zig 0.17.1 (`/opt/zig`), Postgres 18, libduckdb v2.0.1 (`/opt/duckdb`).
 
