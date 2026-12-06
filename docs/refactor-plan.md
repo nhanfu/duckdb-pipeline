@@ -19,7 +19,7 @@ Tài liệu này là kế hoạch làm việc. Mục tiêu: giảm code thừa, 
 | 1 | Loại `duck_ctl` khỏi luồng replicate | Xong, commit `1c5900c`, lọc ở relay (không đổi publication) |
 | 2 | Chốt một nguồn cấu hình, bỏ đường bootstrap thừa | Đã làm: YAML là nguồn duy nhất (GUC `duck.nodes`, `duck.queue_path` đã bỏ), bootstrap còn `copy_sql` và `copy_append`, parser YAML dùng libyaml. e2e `-n 3`: 149 kiểm tra đạt, 0 lỗi |
 | 3 | Gộp hàng đợi về một đường file | Đã làm (chưa commit): không còn chế độ RAM; ghi theo ngưỡng 8 MB và cuối mỗi lượt pump; compaction gộp 16 segment cũ nhất khi vượt 64; `queue.zig` đọc/ghi bằng `parquet.zig`, không DuckDB. e2e 3 node: 148 kiểm tra đạt. Queue cũ (ZSTD) không đọc được, cần xóa khi nâng cấp |
-| 4 | Worker theo node, heartbeat không phụ thuộc vòng lặp | Chưa làm |
+| 4 | Worker theo node, heartbeat không phụ thuộc vòng lặp | Đã làm (chưa commit): mỗi node một thread với `Reader` riêng; `Bus` có mutex và cờ wake; `touchAll` đã xóa. Unit 130/130, e2e 3 node 148 kiểm tra đạt, `test/isolation.sh` 10/10 |
 | 5 | Refactor `client/node.zig`, `nodesrv.zig`, gom bộ xử lý text | Chưa làm |
 
 Ghi chú về bước 1: kế hoạch ban đầu là bỏ `node_flag` và `scope` khỏi `duck_pub`. Không làm được vì PG 18 không có `EXCEPT`. Lọc ở relay đạt cùng kết quả cho hàng đợi (message `U` của `duck_ctl` về 0), nhưng WAL của các bảng này vẫn được sinh ra. Nếu muốn bỏ hẳn, cần đổi publication sang danh sách bảng tường minh, và phải làm trong một bước riêng có kế hoạch rollout.
@@ -83,7 +83,13 @@ Ghi chú về bước 1: kế hoạch ban đầu là bỏ `node_flag` và `scope
 2. Heartbeat được gửi từ thread của node, độc lập với các node khác. Expire chỉ đánh dấu node không gửi heartbeat trong `node_timeout_ms`, không phải node đang bị vòng lặp chung chặn.
 3. Chốt cách chia sẻ trạng thái giữa thread: bus hiện không thread-safe. Đề xuất: mutex (pthread, theo quy ước đã dùng trong `src/client/`) cho `bus` và `nodes`; queue chỉ có một ghi viên (relay).
 4. **Mỗi node có một bộ đọc queue riêng** (con trỏ, bộ đệm đọc 8192 dòng, arena scratch). Các thread đọc chung các file segment bất biến, nên không cần khóa khi đọc. Trạng thái dùng chung hiện nằm trong struct `Queue` (`cache`, `scratch`) phải chuyển sang `Reader`. Chỉ `Queue` (relay) được ghi và thay đổi danh sách segment; khi đó thread đọc phải lấy snapshot danh sách segment dưới mutex ngắn.
-4. Tắt `touchAll` sau khi bước này xong, và xóa phần test liên quan nếu không còn cần.
+5. Tắt `touchAll`. **Đã làm** cùng bước 4: hàm và lời gọi đã xóa, không còn test phụ thuộc.
+
+**Kết quả đã đo (bước 4)**
+- Mỗi node chạy trên thread riêng (`pipeline.NodeRunner`), `relay` chỉ pump slot, commit queue, sync trạng thái và cắt hàng đợi. `duck_stop` dừng thread (kể cả khi đang bootstrap, nhờ `Heartbeat` trả `error.Cancelled`) rồi mới giải phóng bus.
+- `Bus` có mutex (`src/sync.zig`, pthread như `nodesrv.zig`). `Queue` có khóa riêng cho danh sách segment và rels; bộ đọc chụp snapshot dưới khóa và đọc file bất biến ngoài khóa, thử lại khi compaction vừa xóa file.
+- Đã kiểm: `test/isolation.sh` (n3 bị đánh dấu bootstrap lại, dữ liệu đã xóa trên n3 được khôi phục đủ 3M dòng trong ~6 s; n1, n2 không bị removed và marker trên n1, n2 không trễ quá 5 giây).
+- Phát hiện: sau bootstrap `_sync_offset` về `0-0` (ADR 0002), nên node replay toàn bộ queue còn giữ. Khi có transaction lớn trong cửa sổ giữ lại, replay mất nhiều phút. Đổi phạm vi replicate (DROP/CREATE bảng) làm **mọi** node dựng lại và replay, nên node khác cũng chậm. Chưa xử lý; cần quyết định: giới hạn cửa sổ giữ lại theo thời gian, hoặc ghi LSN snapshot vào `_sync_offset`.
 
 **Rủi ro**
 - Thread hóa dễ gây race trên `Bus`, `Queue` (DuckDB và Parquet chỉ một ghi viên), và trạng thái `duck_ctl`.
@@ -122,7 +128,7 @@ Mỗi mục ghi hành động, điều kiện để làm, và rủi ro. Mục c�
 | L7 | Bộ đệm đọc 8192 (`cache_window`, `queue.zig`) | **Giữ.** Không xóa | — | ADR 0006: không có bộ đệm, đọc theo lô chậm gấp 4 lần |
 | L8 | `flush_every`, `safePoint` (`relay.zig`) | **Giữ** `safePoint`. `flush_every` đã thay bằng ngưỡng 8 MB (`commit_bytes`) và commit cuối mỗi lượt pump | Bước 3 đổi trigger ghi | Là phần của đường bền, không phải nhánh thừa |
 | L9 | Chọn cửa sổ compaction theo số dòng (`mergeWindow`) | **Đã thay** (bước 3) bằng 16 segment cũ nhất; chưa đo backlog lớn | Đo backlog lớn: số lần ghi lại dữ liệu cũ | Chính `mergeWindow` đã sửa lỗi ghi lại cùng dữ liệu (commit `c17c56e`). Chỉ bỏ khi có số đo thay thế |
-| L10 | `Bus.touchAll` | Xóa | Bước 4 xong và test trường hợp node chết thật pass | Hiện là vá triệu chứng (commit `9c72227`) |
+| L10 | `Bus.touchAll` | **Đã xóa** (bước 4). Test node chết thật (e2e mục 10) và cách ly bootstrap (`test/isolation.sh`) đạt | — | Là vá triệu chứng cũ (commit `9c72227`) |
 | L11 | Control plane trong publication (`duck_ctl` vẫn có WAL) | Giữ phần lọc ở relay. Chỉ đổi publication khi có kế hoạch rollout | Bạn chấp nhận WAL của bảng điều khiển; hoặc chuyển publication sang danh sách tường minh | PG 18 không có `EXCEPT` cho `FOR ALL TABLES` |
 | L12 | Tài liệu cũ: ADR 0001, 0002, `docs/duck-architecture.*.json`, `.archify/` | Gom ADR, xóa file sinh ra | Bạn xác nhận không cần giữ | Chưa theo dõi bởi git, không ảnh hưởng code |
 

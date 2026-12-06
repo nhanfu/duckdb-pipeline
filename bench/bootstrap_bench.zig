@@ -25,7 +25,7 @@ const digest_node_tmpl =
     \\  FROM {s}) t
 ;
 
-fn noBeat(_: ?*anyopaque) void {}
+fn noBeat(_: ?*anyopaque) error{Cancelled}!void {}
 
 fn pgSummary(conn: *c.PGconn, sql: [:0]const u8, buf: []u8) ![]const u8 {
     const r = c.PQexec(conn, sql.ptr) orelse return error.PgQueryFailed;

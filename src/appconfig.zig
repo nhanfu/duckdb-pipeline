@@ -422,8 +422,8 @@ pub fn parse(gpa: Allocator, text: []const u8, d: *Diag) Error!App {
         app.nodes = try list.toOwnedSlice(a);
         app.node_token_refs = try refs.toOwnedSlice(a);
     }
-    if (app.nodes.len > 1 and app.queue_path == null) {
-        d.set("queue.path là bắt buộc khi có nhiều node", .{});
+    if (app.nodes.len > 0 and app.queue_path == null) {
+        d.set("queue.path là bắt buộc khi có node", .{});
         return error.Invalid;
     }
 
@@ -769,7 +769,7 @@ test "từ chối bí mật sai: quyền rộng, thiếu, rỗng, biến chưa �
     try writeSecret("/tmp/duck_sec_empty", "  \n", 0o600);
     defer _ = c.unlink("/tmp/duck_sec_open");
     defer _ = c.unlink("/tmp/duck_sec_empty");
-    const n = "nodes:\n  - { name: n1, uri: \"node:h:1\", ";
+    const n = "queue: { path: /tmp/duck_sec_queue }\nnodes:\n  - { name: n1, uri: \"node:h:1\", ";
     try std.testing.expectError(error.Invalid, resolveText(a, n ++ "token_file: /tmp/duck_sec_open }\n" ++ tail, &d, true));
     try std.testing.expect(std.mem.indexOf(u8, d.message(), "cho người khác truy cập") != null);
     try std.testing.expectError(error.Invalid, resolveText(a, n ++ "token_file: /tmp/duck_sec_nope }\n" ++ tail, &d, true));
@@ -789,7 +789,7 @@ test "từ chối bí mật sai: quyền rộng, thiếu, rỗng, biến chưa �
 test "file cấu hình có bí mật inline không được cho người khác đọc" {
     const a = std.testing.allocator;
     var d: Diag = .{};
-    try writeSecret("/tmp/duck_sec_cfg", "nodes:\n  - { name: n1, uri: \"node:h:1\", token: abcd }\n" ++ tail, 0o644);
+    try writeSecret("/tmp/duck_sec_cfg", "queue: { path: /tmp/duck_sec_queue }\nnodes:\n  - { name: n1, uri: \"node:h:1\", token: abcd }\n" ++ tail, 0o644);
     defer _ = c.unlink("/tmp/duck_sec_cfg");
     try std.testing.expectError(error.Invalid, loadFile(a, "/tmp/duck_sec_cfg", &d));
     try std.testing.expect(std.mem.indexOf(u8, d.message(), "ai cũng đọc được") != null);
@@ -797,7 +797,7 @@ test "file cấu hình có bí mật inline không được cho người khác �
     var app = try loadFile(a, "/tmp/duck_sec_cfg", &d);
     app.deinit();
     // không có bí mật inline thì mode 644 vẫn được
-    try writeSecret("/tmp/duck_sec_cfg2", "nodes:\n  - { name: n1, uri: \"node:h:1\", token_env: X }\n" ++ tail, 0o644);
+    try writeSecret("/tmp/duck_sec_cfg2", "queue: { path: /tmp/duck_sec_queue }\nnodes:\n  - { name: n1, uri: \"node:h:1\", token_env: X }\n" ++ tail, 0o644);
     defer _ = c.unlink("/tmp/duck_sec_cfg2");
     var app2 = try loadFile(a, "/tmp/duck_sec_cfg2", &d);
     app2.deinit();

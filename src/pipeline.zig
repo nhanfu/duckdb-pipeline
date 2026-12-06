@@ -6,6 +6,7 @@ const relay = @import("relay.zig");
 const dispatcher = @import("dispatcher.zig");
 const bootstrap = @import("bootstrap.zig");
 const queue_mod = @import("queue.zig");
+const sync = @import("sync.zig");
 const node_mod = @import("client/node.zig");
 const bus_mod = @import("bus.zig");
 const Allocator = std.mem.Allocator;
@@ -115,38 +116,86 @@ pub const RelayDriver = struct {
     }
 };
 
-pub const Report = struct { bus: *bus_mod.Bus, name: []const u8, now: *const fn () i64 };
+pub const Report = struct {
+    bus: *bus_mod.Bus,
+    name: []const u8,
+    now: *const fn () i64,
+    stop: ?*const std.atomic.Value(bool) = null,
+};
 
-fn beat(ctx: ?*anyopaque) void {
+fn beat(ctx: ?*anyopaque) error{Cancelled}!void {
     const rp: *Report = @ptrCast(@alignCast(ctx.?));
+    if (rp.stop) |s| if (s.load(.acquire)) return error.Cancelled;
     rp.bus.report(rp.name, 0, "0-0", rp.now()) catch {};
-    rp.bus.touchAll(rp.now());
 }
 
+pub const Failure = struct { msg: [200]u8, len: usize, bus_down: bool };
+
+/// Một node chạy trên thread riêng: bootstrap, áp dụng queue, heartbeat.
+/// Thread relay không gọi các hàm của node; chỉ start, stop và takeFailure.
 pub const NodeRunner = struct {
-    const W = dispatcher.Worker(bus_mod.Bus, node_mod.Node);
+    const W = dispatcher.Worker(bus_mod.NodeBus, node_mod.Node);
 
     gpa: Allocator,
     cfg: Config,
     spec: config.Node,
+    bus: *bus_mod.Bus,
+    nb: ?bus_mod.NodeBus = null,
     nd: ?*node_mod.Node = null,
     worker: ?W = null,
+    thread: ?std.Thread = null,
+    stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    err_mu: sync.Mutex,
     failures: u32 = 0,
+    reported: u32 = 0,
+    bus_down: bool = false,
     retry_at_ms: i64 = 0,
     last_removed_check_ms: i64 = 0,
     last_error: [200]u8 = undefined,
     last_error_len: usize = 0,
     bootstraps: u32 = 0,
-    bus_down: bool = false,
     node_err: [200]u8 = undefined,
     node_err_len: usize = 0,
 
-    pub fn init(gpa: Allocator, cfg: Config, spec: config.Node) NodeRunner {
-        return .{ .gpa = gpa, .cfg = cfg, .spec = spec };
+    pub fn init(gpa: Allocator, cfg: Config, spec: config.Node, bus: *bus_mod.Bus) NodeRunner {
+        return .{ .gpa = gpa, .cfg = cfg, .spec = spec, .bus = bus, .err_mu = sync.Mutex.init() };
     }
 
     pub fn deinit(self: *NodeRunner) void {
+        self.stop();
+        self.err_mu.deinit();
+    }
+
+    pub fn start(self: *NodeRunner) !void {
+        self.stop_flag.store(false, .release);
+        self.thread = try std.Thread.spawn(.{}, runLoop, .{self});
+    }
+
+    /// Dừng thread (kể cả khi đang bootstrap) rồi giải phóng kết nối của node.
+    pub fn stop(self: *NodeRunner) void {
+        self.stop_flag.store(true, .release);
+        self.bus.wake();
+        if (self.thread) |t| t.join();
+        self.thread = null;
         self.teardown();
+    }
+
+    fn runLoop(self: *NodeRunner) void {
+        while (!self.stop_flag.load(.acquire)) {
+            const seen = self.bus.generation();
+            if (!self.tick(relay.nowMs())) self.bus.waitGen(seen, 50);
+        }
+    }
+
+    /// Lỗi mới của node kể từ lần lấy trước, để relay ghi log từ thread chính.
+    pub fn takeFailure(self: *NodeRunner) ?Failure {
+        self.err_mu.lock();
+        defer self.err_mu.unlock();
+        if (self.failures == self.reported) return null;
+        self.reported = self.failures;
+        var f = Failure{ .msg = undefined, .len = self.last_error_len, .bus_down = self.bus_down };
+        @memcpy(f.msg[0..self.last_error_len], self.last_error[0..self.last_error_len]);
+        return f;
     }
 
     pub fn lastError(self: *const NodeRunner) []const u8 {
@@ -156,6 +205,8 @@ pub const NodeRunner = struct {
     fn teardown(self: *NodeRunner) void {
         if (self.worker) |*w| w.deinit();
         self.worker = null;
+        if (self.nb) |*nb| nb.deinit();
+        self.nb = null;
         if (self.nd) |n| {
             n.close();
             self.gpa.destroy(n);
@@ -171,18 +222,27 @@ pub const NodeRunner = struct {
     }
 
     fn fail(self: *NodeRunner, now_ms: i64, e: anyerror, what: []const u8, detail: []const u8) void {
+        self.err_mu.lock();
+        defer self.err_mu.unlock();
         self.bus_down = isBusError(e);
         const head = std.fmt.bufPrint(&self.last_error, "{s}: ", .{what}) catch self.last_error[0..0];
         const d = detail[0..@min(detail.len, self.last_error.len - head.len)];
         @memcpy(self.last_error[head.len..][0..d.len], d);
         self.last_error_len = head.len + d.len;
-        self.teardown();
         self.failures +|= 1;
+        self.teardown();
         const shift: u5 = @intCast(@min(self.failures, 6));
         self.retry_at_ms = now_ms + @min(@as(i64, 30_000), @as(i64, 500) << shift);
     }
 
-    fn connect(self: *NodeRunner, bus: *bus_mod.Bus, now_ms: i64) !void {
+    fn succeeded(self: *NodeRunner) void {
+        self.err_mu.lock();
+        defer self.err_mu.unlock();
+        self.failures = 0;
+        self.bus_down = false;
+    }
+
+    fn connect(self: *NodeRunner, now_ms: i64) !void {
         self.node_err_len = 0;
         const nd = try self.gpa.create(node_mod.Node);
         errdefer self.gpa.destroy(nd);
@@ -199,24 +259,26 @@ pub const NodeRunner = struct {
         }
         try nd.ensureOffsetTable();
         const off = try nd.readOffset();
-        const removed = bus.isRemoved(self.spec.name);
+        const removed = self.bus.isRemoved(self.spec.name);
         if (off.streamId().len == 0 or removed) {
-            try bus.report(self.spec.name, 0, "0-0", now_ms);
-            if (removed) try bus.clearRemoved(self.spec.name);
-            var rp = Report{ .bus = bus, .name = self.spec.name, .now = relay.nowMs };
+            try self.bus.report(self.spec.name, 0, "0-0", now_ms);
+            if (removed) try self.bus.clearRemoved(self.spec.name);
+            var rp = Report{ .bus = self.bus, .name = self.spec.name, .now = relay.nowMs, .stop = &self.stop_flag };
             try bootstrap.run(self.gpa, self.cfg.pg_conninfo, nd, .{ .ctx = &rp, .beat = beat });
             self.bootstraps += 1;
         }
         self.nd = nd;
-        self.worker = W.init(self.gpa, self.spec.name, bus, nd, nd.sqlCatalog());
+        self.nb = bus_mod.NodeBus.init(self.bus);
+        self.worker = W.init(self.gpa, self.spec.name, &self.nb.?, nd, nd.sqlCatalog());
         self.worker.?.clock = relay.nowMs;
         try self.worker.?.resync();
     }
 
-    pub fn tick(self: *NodeRunner, bus: *bus_mod.Bus, now_ms: i64) bool {
+    /// Một bước của node. Trả về true nếu có việc đã làm. Gọi từ thread của node (hoặc từ test khi không có thread).
+    pub fn tick(self: *NodeRunner, now_ms: i64) bool {
         if (now_ms < self.retry_at_ms) return false;
         if (self.nd == null) {
-            self.connect(bus, now_ms) catch |e| {
+            self.connect(now_ms) catch |e| {
                 var buf: [260]u8 = undefined;
                 const detail = if (self.node_err_len > 0)
                     (std.fmt.bufPrint(&buf, "{s}: {s}", .{ @errorName(e), self.node_err[0..self.node_err_len] }) catch @errorName(e))
@@ -225,12 +287,11 @@ pub const NodeRunner = struct {
                 self.fail(now_ms, e, "kết nối/bootstrap", detail);
                 return false;
             };
-            self.failures = 0;
-            self.bus_down = false;
+            self.succeeded();
         }
         if (now_ms - self.last_removed_check_ms >= 2000) {
             self.last_removed_check_ms = now_ms;
-            if (bus.isRemoved(self.spec.name)) {
+            if (self.bus.isRemoved(self.spec.name)) {
                 self.teardown();
                 self.retry_at_ms = 0;
                 return false;
@@ -286,7 +347,7 @@ const E2E = struct {
             self.t += 1100;
             const a = try self.rd.pump(self.t, 1000);
             try self.rd.r.flushBus();
-            const b = self.runner.tick(&self.rd.bus, self.t);
+            const b = self.runner.tick(self.t);
             var pfd = c.struct_pollfd{ .fd = self.rd.socket(), .events = c.POLLIN, .revents = 0 };
             _ = c.poll(&pfd, 1, 20);
             if (a or b) idle = 0 else idle += 1;
@@ -328,8 +389,9 @@ const Env = struct {
         self.cfg = .{ .pg_conninfo = "dbname=duck_test", .slot = "duck_e2e", .node_timeout_ms = node_timeout_ms, .queue_path = queue_path };
         self.e = .{
             .rd = try RelayDriver.open(a, self.cfg, "dbname=duck_test replication=database"),
-            .runner = NodeRunner.init(a, self.cfg, .{ .name = "e2e", .uri = node_uri, .token = null }),
+            .runner = undefined,
         };
+        self.e.runner = NodeRunner.init(a, self.cfg, .{ .name = "e2e", .uri = node_uri, .token = null }, &self.e.rd.bus);
         return self;
     }
 
@@ -430,7 +492,10 @@ test "end-to-end: hàng đợi parquet, thư mục bị mất giữa chừng: re
     queue_mod.removeTree(std.testing.allocator, qpath);
     e.rd = try RelayDriver.open(env.a, env.cfg, "dbname=duck_test replication=database");
     if (e.runner.worker) |*old| old.deinit();
-    e.runner.worker = NodeRunner.W.init(env.a, "e2e", &e.rd.bus, e.runner.nd.?, e.runner.nd.?.sqlCatalog());
+    if (e.runner.nb) |*nb| nb.deinit();
+    e.runner.bus = &e.rd.bus;
+    e.runner.nb = bus_mod.NodeBus.init(&e.rd.bus);
+    e.runner.worker = NodeRunner.W.init(env.a, "e2e", &e.runner.nb.?, e.runner.nd.?, e.runner.nd.?.sqlCatalog());
     try e.runner.worker.?.resync();
 
     try e.settle(80);

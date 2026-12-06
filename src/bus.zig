@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const ack = @import("ack.zig");
 const queue = @import("queue.zig");
+const sync = @import("sync.zig");
 const bufZ = queue.bufZ;
 const Allocator = std.mem.Allocator;
 
@@ -26,9 +27,16 @@ const NodeRec = struct {
     removed: bool = false,
 };
 
+/// Trạng thái chia sẻ giữa relay và các thread node.
+/// `mu` bảo vệ: nodes, safe, confirmed, gen, ctl. Queue có khóa riêng cho segment và rels.
+/// Thứ tự khóa: Bus.mu rồi mới tới Queue.mu; Queue không bao giờ gọi ngược lại Bus.
+/// Chỉ relay được gọi push, flush, setRel, trim; node chỉ gọi report, readAfter (qua NodeBus), loadRel.
 pub const Bus = struct {
     gpa: Allocator,
     q: queue.Queue,
+    mu: sync.Mutex,
+    cv: sync.Cond,
+    gen: u64 = 0,
     nodes: std.ArrayList(NodeRec) = .empty,
     safe: u64 = 0,
     confirmed: u64 = 0,
@@ -38,7 +46,12 @@ pub const Bus = struct {
     ctl_err_len: usize = 0,
 
     pub fn init(gpa: Allocator, queue_path: [:0]const u8) Error!Bus {
-        return .{ .gpa = gpa, .q = queue.Queue.open(gpa, queue_path) catch return error.OpenFailed };
+        return .{
+            .gpa = gpa,
+            .q = queue.Queue.open(gpa, queue_path) catch return error.OpenFailed,
+            .mu = sync.Mutex.init(),
+            .cv = sync.Cond.init(),
+        };
     }
 
     pub fn deinit(self: *Bus) void {
@@ -47,6 +60,8 @@ pub const Bus = struct {
         if (self.ctl) |cn| c.PQfinish(cn);
         self.ctl = null;
         self.q.deinit();
+        self.cv.deinit();
+        self.mu.deinit();
     }
 
     fn setCtlErr(self: *Bus, msg: [*c]const u8) void {
@@ -62,6 +77,8 @@ pub const Bus = struct {
     }
 
     pub fn attachControl(self: *Bus, conninfo: [:0]const u8) Error!void {
+        self.mu.lock();
+        defer self.mu.unlock();
         self.ctl_err_len = 0;
         const conn = c.PQconnectdb(conninfo.ptr) orelse return error.ControlDown;
         if (c.PQstatus(conn) != c.CONNECTION_OK) {
@@ -79,6 +96,7 @@ pub const Bus = struct {
         return self.q.errorMessage();
     }
 
+    /// Gọi khi đang giữ `mu`.
     fn ctlExec(self: *Bus, sql: [:0]const u8, params: []const []const u8) Error!void {
         const conn = self.ctl orelse return;
         self.ctl_err_len = 0;
@@ -109,17 +127,45 @@ pub const Bus = struct {
         }
     }
 
+    /// Gọi khi đang giữ `mu`.
     fn findNode(self: *Bus, name: []const u8) ?*NodeRec {
         for (self.nodes.items) |*n| if (std.mem.eql(u8, n.name, name)) return n;
         return null;
     }
 
+    /// Gọi khi đang giữ `mu`.
     fn node(self: *Bus, name: []const u8) Error!*NodeRec {
         if (self.findNode(name)) |n| return n;
         const copy = self.gpa.dupe(u8, name) catch return error.OutOfMemory;
         errdefer self.gpa.free(copy);
         try self.nodes.append(self.gpa, .{ .name = copy });
         return &self.nodes.items[self.nodes.items.len - 1];
+    }
+
+    fn wakeLocked(self: *Bus) void {
+        self.gen += 1;
+        self.cv.broadcast();
+    }
+
+    /// Đánh thức mọi thread node đang chờ. Relay gọi sau mỗi lần commit hoặc đổi safe.
+    pub fn wake(self: *Bus) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.wakeLocked();
+    }
+
+    pub fn generation(self: *Bus) u64 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.gen;
+    }
+
+    /// Chờ tới khi có wake sau `seen` hoặc hết `timeout_ms`.
+    pub fn waitGen(self: *Bus, seen: u64, timeout_ms: i64) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.gen != seen) return;
+        self.cv.timedWait(&self.mu, timeout_ms);
     }
 
     pub fn push(self: *Bus, lsn: u64, msg: []const u8) Error!void {
@@ -132,10 +178,13 @@ pub const Bus = struct {
 
     pub fn flush(self: *Bus) Error!void {
         self.q.commit() catch |e| return mapQueue(e);
+        self.wake();
     }
 
     pub fn flushIfFull(self: *Bus) Error!void {
+        const before = self.q.unflushed();
         self.q.commitIfFull() catch |e| return mapQueue(e);
+        if (self.q.unflushed() != before) self.wake();
     }
 
     pub fn unflushed(self: *const Bus) usize {
@@ -143,10 +192,21 @@ pub const Bus = struct {
     }
 
     pub fn setSafe(self: *Bus, lsn: u64) void {
+        self.mu.lock();
+        defer self.mu.unlock();
         self.safe = lsn;
+        self.wakeLocked();
+    }
+
+    pub fn safeLsn(self: *Bus) u64 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.safe;
     }
 
     pub fn readNodes(self: *Bus, a: Allocator) Error![]ack.NodeState {
+        self.mu.lock();
+        defer self.mu.unlock();
         var list: std.ArrayList(ack.NodeState) = .empty;
         errdefer freeNodes(a, list.items);
         errdefer list.deinit(a);
@@ -161,23 +221,21 @@ pub const Bus = struct {
         return list.toOwnedSlice(a);
     }
 
-    pub fn touchAll(self: *Bus, now_ms: i64) void {
-        for (self.nodes.items) |*n| {
-            if (!n.removed) n.seen_ms = now_ms;
-        }
-    }
-
     pub fn freeNodes(a: Allocator, nodes: []ack.NodeState) void {
         for (nodes) |n| a.free(n.name);
     }
 
     pub fn markRemoved(self: *Bus, name: []const u8) Error!void {
+        self.mu.lock();
+        defer self.mu.unlock();
         const n = try self.node(name);
         n.removed = true;
         try self.ctlExec("INSERT INTO duck_ctl.node_flag(name, removed) VALUES ($1, true) ON CONFLICT (name) DO UPDATE SET removed = true", &.{name});
     }
 
     pub fn setConfirmed(self: *Bus, lsn: u64) Error!void {
+        self.mu.lock();
+        defer self.mu.unlock();
         self.confirmed = lsn;
         var b: [24]u8 = undefined;
         const s = bufZ(&b, "{d}", .{lsn}) catch unreachable;
@@ -185,6 +243,8 @@ pub const Bus = struct {
     }
 
     pub fn syncControl(self: *Bus) Error!void {
+        self.mu.lock();
+        defer self.mu.unlock();
         for (self.nodes.items) |n| {
             var a: [24]u8 = undefined;
             var s: [24]u8 = undefined;
@@ -210,12 +270,16 @@ pub const Bus = struct {
     }
 
     pub fn trim(self: *Bus, now_ms: i64) Error!void {
-        var min: ?u64 = null;
-        for (self.nodes.items) |n| {
-            if (n.removed or now_ms - n.seen_ms > self.timeout_ms) continue;
-            min = if (min) |m| @min(m, n.pos) else n.pos;
-        }
-        const upto = min orelse return;
+        const upto = blk: {
+            self.mu.lock();
+            defer self.mu.unlock();
+            var min: ?u64 = null;
+            for (self.nodes.items) |n| {
+                if (n.removed or now_ms - n.seen_ms > self.timeout_ms) continue;
+                min = if (min) |m| @min(m, n.pos) else n.pos;
+            }
+            break :blk min orelse return;
+        };
         if (upto == 0) return;
         self.q.trimBefore(upto) catch |e| return mapQueue(e);
     }
@@ -226,39 +290,64 @@ pub const Bus = struct {
         return std.fmt.parseInt(u64, id[dash + 1 ..], 10) catch 0;
     }
 
-    pub fn readAfter(self: *Bus, id: []const u8, count: usize) Error![]queue.Entry {
-        return self.q.readAfter(self.seqOf(id), count) catch |e| return mapQueue(e);
-    }
-
     pub fn loadRel(self: *Bus, oid: u32) ?[]const u8 {
         return self.q.loadRel(oid) catch null;
     }
 
-    pub fn safeLsn(self: *const Bus) u64 {
-        return self.safe;
-    }
-
-    pub fn isRemoved(self: *const Bus, name: []const u8) bool {
-        const n = self.findNodeConst(name) orelse return false;
+    pub fn isRemoved(self: *Bus, name: []const u8) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const n = self.findNode(name) orelse return false;
         return n.removed;
     }
 
-    fn findNodeConst(self: *const Bus, name: []const u8) ?*const NodeRec {
-        for (self.nodes.items) |*n| if (std.mem.eql(u8, n.name, name)) return n;
-        return null;
-    }
-
     pub fn clearRemoved(self: *Bus, name: []const u8) Error!void {
+        self.mu.lock();
+        defer self.mu.unlock();
         const n = try self.node(name);
         n.removed = false;
         try self.ctlExec("UPDATE duck_ctl.node_flag SET removed = false WHERE name = $1", &.{name});
     }
 
+    /// Node báo tiến độ. Gọi từ thread của node đó, độc lập với node khác.
     pub fn report(self: *Bus, name: []const u8, lsn: u64, pos_id: []const u8, now_ms: i64) Error!void {
+        const pos = self.seqOf(pos_id);
+        self.mu.lock();
+        defer self.mu.unlock();
         const n = try self.node(name);
         n.applied = lsn;
         n.seen_ms = now_ms;
-        n.pos = self.seqOf(pos_id);
+        n.pos = pos;
+    }
+};
+
+/// Góc nhìn của một node: queue đọc riêng (con trỏ, bộ đệm) và các thao tác chia sẻ qua Bus.
+pub const NodeBus = struct {
+    bus: *Bus,
+    reader: queue.Reader,
+
+    pub fn init(bus: *Bus) NodeBus {
+        return .{ .bus = bus, .reader = bus.q.reader() };
+    }
+
+    pub fn deinit(self: *NodeBus) void {
+        self.reader.deinit();
+    }
+
+    pub fn safeLsn(self: *NodeBus) u64 {
+        return self.bus.safeLsn();
+    }
+
+    pub fn readAfter(self: *NodeBus, id: []const u8, count: usize) Error![]queue.Entry {
+        return self.reader.readAfter(self.bus.seqOf(id), count) catch |e| return mapQueue(e);
+    }
+
+    pub fn report(self: *NodeBus, name: []const u8, lsn: u64, pos_id: []const u8, now_ms: i64) Error!void {
+        return self.bus.report(name, lsn, pos_id, now_ms);
+    }
+
+    pub fn loadRel(self: *NodeBus, oid: u32) ?[]const u8 {
+        return self.bus.loadRel(oid);
     }
 };
 
@@ -336,4 +425,43 @@ test "bus cờ removed và điểm xác nhận" {
     try std.testing.expectEqual(@as(usize, 2), nodes.len);
     try b.setConfirmed(77);
     try std.testing.expectEqual(@as(u64, 77), b.confirmed);
+}
+
+fn wallMs() i64 {
+    var ts: c.struct_timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK_REALTIME, &ts);
+    return @as(i64, ts.tv_sec) * 1000 + @divTrunc(@as(i64, ts.tv_nsec), 1_000_000);
+}
+
+test "heartbeat từ thread riêng: node ngừng báo thì hết hạn, node còn báo thì không" {
+    const a = std.testing.allocator;
+    var b = try openTestBus(a, "/tmp/duck_bus_hb");
+    defer b.deinit();
+    const Beat = struct {
+        fn run(bus: *Bus, name: []const u8, stop: *std.atomic.Value(bool)) void {
+            while (!stop.load(.acquire)) {
+                bus.report(name, 0, "0-0", wallMs()) catch return;
+                _ = c.usleep(5 * 1000);
+            }
+        }
+    };
+    var stop_live = std.atomic.Value(bool).init(false);
+    var stop_dead = std.atomic.Value(bool).init(false);
+    const live = try std.Thread.spawn(.{}, Beat.run, .{ &b, "live", &stop_live });
+    const dead = try std.Thread.spawn(.{}, Beat.run, .{ &b, "dead", &stop_dead });
+    _ = c.usleep(50 * 1000);
+    stop_dead.store(true, .release);
+    dead.join();
+    _ = c.usleep(500 * 1000);
+    const nodes = try b.readNodes(a);
+    defer {
+        Bus.freeNodes(a, nodes);
+        a.free(nodes);
+    }
+    var out: [4]usize = undefined;
+    const n = ack.expired(nodes, wallMs(), 300, &out);
+    stop_live.store(true, .release);
+    live.join();
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqualStrings("dead", nodes[out[0]].name);
 }

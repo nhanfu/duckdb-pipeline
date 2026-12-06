@@ -422,8 +422,10 @@ test "Bus file + worker: áp transaction, báo cáo vị trí, cắt hàng đợ
 
     var sink = try newSink();
     defer sink.n.close();
-    const W = Worker(bus_mod.Bus, MemSink);
-    var w = W.init(a, "n1", &bus, &sink, "node");
+    const W = Worker(bus_mod.NodeBus, MemSink);
+    var nb = bus_mod.NodeBus.init(&bus);
+    defer nb.deinit();
+    var w = W.init(a, "n1", &nb, &sink, "node");
     defer w.deinit();
     try std.testing.expectEqual(@as(usize, 3), try w.step(5000));
     try std.testing.expectEqual(@as(u64, 1), try sink.count());

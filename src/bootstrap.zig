@@ -14,13 +14,13 @@ const append_mod = @import("append.zig");
 const node_mod = @import("client/node.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Error = error{ PgConnectFailed, PgQueryFailed, BadRow } || node_mod.Error || ddl.Error || typemap.LiteralError || std.Io.Writer.Error;
+pub const Error = error{ PgConnectFailed, PgQueryFailed, BadRow, Cancelled } || node_mod.Error || ddl.Error || typemap.LiteralError || std.Io.Writer.Error;
 
 pub const Heartbeat = struct {
     ctx: ?*anyopaque = null,
-    beat: *const fn (ctx: ?*anyopaque) void,
-    fn call(self: Heartbeat) void {
-        self.beat(self.ctx);
+    beat: *const fn (ctx: ?*anyopaque) error{Cancelled}!void,
+    fn call(self: Heartbeat) error{Cancelled}!void {
+        try self.beat(self.ctx);
     }
 };
 
@@ -131,7 +131,7 @@ const AppendBatch = struct {
         for (self.spans.items, 0..) |sp, i| self.flat[i] = if (sp.is_null) null else bytes[sp.start..sp.end];
         for (0..self.rows) |r| self.views[r] = self.flat[r * self.ncols .. (r + 1) * self.ncols];
         _ = try nd.appendRows(spec.schema, spec.name, self.ncols, self.views[0..self.rows], false, self.kinds);
-        hb.call();
+        try hb.call();
         self.bytes.clearRetainingCapacity();
         self.spans.clearRetainingCapacity();
         self.rows = 0;
@@ -186,7 +186,7 @@ const CopySink = struct {
     fn flushSql(self: *CopySink) Error!void {
         if (self.sql_rows == 0) return;
         try self.nd.execNode(self.sql.written());
-        self.hb.call();
+        try self.hb.call();
         self.sql.clearRetainingCapacity();
         self.sql_rows = 0;
     }
@@ -388,7 +388,7 @@ pub fn runWith(a: Allocator, pg_conninfo: [:0]const u8, nd: *node_mod.Node, hb: 
         try nd.execNode(stmts.items[1]);
         try dumpTable(aa, pg, nd, spec, mode, opts, hb);
         if (txn) try nd.exec("COMMIT");
-        hb.call();
+        try hb.call();
     }
     try nd.setOffset(0, "0-0");
 }
@@ -405,7 +405,7 @@ fn pgExec(conn: *c.PGconn, sql: [:0]const u8) !void {
     }
 }
 
-fn noBeat(_: ?*anyopaque) void {}
+fn noBeat(_: ?*anyopaque) error{Cancelled}!void {}
 
 fn scalar(nd: *node_mod.Node, sql: []const u8, buf: []u8) ![]const u8 {
     var r: node_mod.Node.Result = undefined;

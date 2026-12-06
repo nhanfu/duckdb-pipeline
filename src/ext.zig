@@ -145,7 +145,7 @@ const LoopCfg = struct {
             .pg_conninfo = try copy.conninfo(a),
             .slot = try a.dupe(u8, gucStr(Guc.slot, "duck_slot")),
             .publication = try a.dupe(u8, gucStr(Guc.publication, "duck_pub")),
-            .queue_path = if (self.nodes.len > 1) try a.dupeSentinel(u8, copy.queue_path orelse return error.QueuePathRequired, 0) else null,
+            .queue_path = try a.dupeSentinel(u8, copy.queue_path orelse return error.QueuePathRequired, 0),
             .node_timeout_ms = @as(i64, copy.node_timeout_s) * 1000,
         };
         return self;
@@ -198,29 +198,28 @@ fn relayLoop() !void {
 
     const runners = try gpa.alloc(pipeline.NodeRunner, lc.nodes.len);
     defer gpa.free(runners);
-    for (lc.nodes, 0..) |n, i| runners[i] = pipeline.NodeRunner.init(gpa, cfg, n);
+    for (lc.nodes, 0..) |n, i| runners[i] = pipeline.NodeRunner.init(gpa, cfg, n, &drv.bus);
     g_runners = runners;
     defer {
         g_runners = null;
         for (runners) |*r| r.deinit();
     }
-    logf(LOG, "duck relay: đang đọc slot {s}, {d} node, hàng đợi {s}", .{ cfg.slot, lc.nodes.len, cfg.queue_path orelse "trong RAM" });
+    for (runners) |*r| try r.start();
+    logf(LOG, "duck relay: đang đọc slot {s}, {d} node, hàng đợi {s}", .{ cfg.slot, lc.nodes.len, cfg.queue_path });
 
     while (true) {
         const now = relay.nowMs();
-        var any = drv.pump(now, 1000) catch |e| {
+        const got = drv.pump(now, 1000) catch |e| {
             logf(WARNING, "duck relay: {s} (bus: {s}; pg: {s})", .{ @errorName(e), drv.bus.errorMessage(), drv.sess.errorMessage() });
             return e;
         };
         for (runners) |*r| {
-            const before = r.failures;
-            if (r.tick(&drv.bus, now)) any = true;
-            if (r.failures != before) {
-                logf(WARNING, "duck dispatcher: node {s}: {s}", .{ r.spec.name, r.lastError() });
-                if (r.bus_down) return error.BusDown;
+            if (r.takeFailure()) |f| {
+                logf(WARNING, "duck dispatcher: node {s}: {s}", .{ r.spec.name, f.msg[0..f.len] });
+                if (f.bus_down) return error.BusDown;
             }
         }
-        _ = duck_c_wait(if (any) -1 else drv.socket(), if (any) 0 else 50);
+        _ = duck_c_wait(if (got) -1 else drv.socket(), if (got) 0 else 50);
         if (!enabled() or lc.stale()) return;
     }
 }
