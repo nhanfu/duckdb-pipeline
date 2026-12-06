@@ -1,2 +1,6 @@
 .zig-cache/
 zig-out/
+
+# Biên nhận của archify finalize và thư mục làm việc (sinh lại mỗi lần chạy)
+docs/duck-architecture.*.json
+.archify/
