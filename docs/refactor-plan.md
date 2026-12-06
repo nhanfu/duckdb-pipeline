@@ -67,7 +67,7 @@ Ghi chú về bước 1: kế hoạch ban đầu là bỏ `node_flag` và `scope
 
 **Kiểm chứng**
 - Test queue (`queue.test`, `pipeline.test` các trường hợp hàng đợi file) pass.
-- Đo lại 3M dòng một transaction: thời gian và số file tạo ra, so với trước.
+- Đo lại 3M dòng một transaction: thời gian và số file tạo ra, so với trước. **Đã đo** (xem Kết quả đo bên dưới).
 
 ## Bước 4: worker theo node, heartbeat không phụ thuộc vòng lặp
 
@@ -99,7 +99,7 @@ Ghi chú về bước 1: kế hoạch ban đầu là bỏ `node_flag` và `scope
 **Kiểm chứng**
 - Test trường hợp: một node bootstrap 3M dòng trong khi hai node khác vẫn nhận dữ liệu; không node nào bị `removed`.
 - Test trường hợp: một node dừng thật; node đó bị đánh dấu `removed` trong `node_timeout_ms`, các node khác không bị ảnh hưởng.
-- Đo độ trễ từ commit tới node cho 3M dòng (đã định làm nhưng bị gián đoạn).
+- Đo độ trễ từ commit tới node cho 3M dòng. **Đã đo**: commit 2,4 s; n1, n2, n3 đủ sau 172, 175, 179 s.
 
 ## Bước 5: refactor module lớn
 
@@ -133,7 +133,7 @@ Mỗi mục ghi hành động, điều kiện để làm, và rủi ro. Mục c�
 | L3 | Bootstrap `copy_sql` | **Giữ.** Mặc định đã chọn: node cục bộ không có appender, nên `copy_sql` là đường duy nhất cho nó | — | Nếu sau này bỏ node cục bộ khỏi test thì xem lại |
 | L4 | GUC `duck.nodes`, `duck.queue_path` | **Đã xóa** khỏi `ext/duck.c` và `ext.zig`. `duck.config_file` là đường duy nhất | `duckctl load` bắt buộc trước khi relay chạy | Server cũ còn giá trị trong `postgresql.auto.conf` cần `ALTER SYSTEM RESET` (đã làm trên máy này) |
 | L5 | Parser YAML tự viết (`yaml.zig`, 313 dòng) | **Đã làm** (commit `f50df55`): giữ YAML, dùng libyaml. `yaml.zig` còn ~160 dòng, API không đổi | Cần `libyaml-dev` trên máy build (đã cài) | Anchor và block scalar nay được đọc; alias vẫn bị từ chối |
-| L6 | `duck.tunnel` (stream DataRow, `ext.zig`, `appconfig.zig`, e2e mục 13) | **Quyết định.** Xóa nếu không có workload dùng | Bạn xác nhận không dùng; có số đo chứng minh lợi ích thì giữ | Hiện chỉ e2e kiểm tra. Xóa thì đổi e2e mục 13 |
+| L6 | `duck.tunnel` (stream DataRow, `ext.zig`, `appconfig.zig`, e2e mục 13) | **Giữ (mặc định đã chọn).** Xóa nếu không có workload dùng | Bạn xác nhận không dùng; có số đo chứng minh lợi ích thì giữ | Hiện chỉ e2e kiểm tra. Xóa thì đổi e2e mục 13 |
 | L7 | Bộ đệm đọc 8192 (`cache_window`, `queue.zig`) | **Giữ.** Không xóa | — | ADR 0006: không có bộ đệm, đọc theo lô chậm gấp 4 lần |
 | L8 | `flush_every`, `safePoint` (`relay.zig`) | **Giữ** `safePoint`. `flush_every` đã thay bằng ngưỡng 8 MB (`commit_bytes`) và commit cuối mỗi lượt pump | Bước 3 đổi trigger ghi | Là phần của đường bền, không phải nhánh thừa |
 | L9 | Chọn cửa sổ compaction theo số dòng (`mergeWindow`) | **Đã thay** (bước 3) bằng 16 segment cũ nhất; chưa đo backlog lớn | Đo backlog lớn: số lần ghi lại dữ liệu cũ | Chính `mergeWindow` đã sửa lỗi ghi lại cùng dữ liệu (commit `c17c56e`). Chỉ bỏ khi có số đo thay thế |
@@ -151,7 +151,13 @@ Thứ tự xử lý: L4 và L5 cùng bước 2, sau khi chốt L3 và L5 là quy
 
 ## Việc chưa biết
 
-- Chưa đo độ trễ 3M dòng trên code hiện tại. Số đo cuối cùng cho thấy 30 giây, nhưng chưa phân tích được thời gian tiêu ở relay, queue, dispatcher hay node.
+- Đã đo độ trễ 3M dòng trên code hiện tại (xem Kết quả đo bên dưới): khoảng 3 phút từ commit tới cả ba node, cao hơn nhiều so với 30 giây đo trước đó. Chưa phân tích thời gian tiêu ở relay, queue, dispatcher hay node; đây là việc tiếp theo nếu cần tăng tốc.
+
+**Kết quả đo (bước 4–5, 3M dòng một transaction)**
+- Script: `iso_big` đã có 3M dòng, ghi thêm 3M dòng trong một transaction, poll `count(*)` trên từng node tới 6M.
+- Commit trên Postgres: 2,4 s. Node đủ dữ liệu: n1 172 s, n2 175 s, n3 179 s. Lưu ý: vòng poll đếm 6M dòng mỗi 0,2 s có thể cộng thêm thời gian đáng kể vào số này.
+- Dựng lại một node từ snapshot 3M dòng (kịch bản cách ly): khoảng 6 s.
+- Chi phí replay khi dựng lại (offset `0-0`, replay hàng đợi giữ lại) chưa đo riêng; số trên là luồng bình thường.
 - Chưa rõ `duck.tunnel` (stream DataRow) có được dùng thật không. Nếu không, bỏ nó trong bước 2.
 - Chưa rõ bench có cần `fetch_sql` không.
 
