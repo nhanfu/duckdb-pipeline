@@ -2,9 +2,10 @@ const std = @import("std");
 const c = @import("c");
 const pgo = @import("pgoutput.zig");
 
-const gpa = std.heap.page_allocator;
+const gpa = std.heap.c_allocator;
 const vec_rows: usize = 2048;
 const sql_batch_max: usize = 1000;
+const batch_flush_rows: usize = 10000;
 const pg_epoch_us: i64 = 946684800 * 1_000_000;
 const copy_magic = "PGCOPY\n\xff\r\n\x00";
 
@@ -49,8 +50,6 @@ fn duckId(k: Kind) c.duckdb_type {
 
 const Writer = enum { appender, sql };
 
-const Op = enum { none, ins, del };
-
 const Table = struct {
     name: []const u8,
     writer: Writer,
@@ -63,8 +62,9 @@ const Table = struct {
     chunk: c.duckdb_data_chunk = null,
     vecs: []c.duckdb_vector = &.{},
     rows: usize = 0,
-    pend_op: Op = .none,
-    pend: std.ArrayList([]pgo.Value) = .empty,
+    pend_ins: std.ArrayList([]pgo.Value) = .empty,
+    pend_del: std.ArrayList([]pgo.Value) = .empty,
+    ins_keys: std.StringHashMapUnmanaged(void) = .empty,
 };
 
 fn nowMs() i64 {
@@ -326,88 +326,97 @@ const Repl = struct {
         gpa.free(row);
     }
 
-    fn queue(self: *Repl, ti: usize, op: Op, vals: []const pgo.Value) void {
-        const t = &self.tables[ti];
-        if (t.pend_op != op or t.pend.items.len >= sql_batch_max) {
-            self.flushPending(ti);
-            t.pend_op = op;
-        }
-        t.pend.append(gpa, dupRow(vals)) catch fail("hết bộ nhớ");
+    fn keyBytes(t: *const Table, vals: []const pgo.Value) []u8 {
+        var out: std.ArrayList(u8) = .empty;
+        for (t.key) |ki| switch (vals[ki]) {
+            .null => out.append(gpa, 0) catch fail("hết bộ nhớ"),
+            .binary => |b| {
+                out.appendSlice(gpa, &std.mem.toBytes(@as(u32, @intCast(b.len)))) catch fail("hết bộ nhớ");
+                out.appendSlice(gpa, b) catch fail("hết bộ nhớ");
+            },
+        };
+        return out.toOwnedSlice(gpa) catch fail("hết bộ nhớ");
     }
 
-    fn flushPending(self: *Repl, ti: usize) void {
+    fn queueInsert(self: *Repl, ti: usize, vals: []const pgo.Value) void {
         const t = &self.tables[ti];
-        if (t.pend.items.len == 0) {
-            t.pend_op = .none;
-            return;
-        }
-        self.leaveAppender();
+        const kb = keyBytes(t, vals);
+        t.ins_keys.put(gpa, kb, {}) catch fail("hết bộ nhớ");
+        t.pend_ins.append(gpa, dupRow(vals)) catch fail("hết bộ nhớ");
+        if (t.pend_ins.items.len >= batch_flush_rows) self.flushAll(ti);
+    }
+
+    fn queueDelete(self: *Repl, ti: usize, vals: []const pgo.Value) void {
+        const t = &self.tables[ti];
+        const kb = keyBytes(t, vals);
+        defer gpa.free(kb);
+        if (t.ins_keys.contains(kb)) self.flushAll(ti);
+        t.pend_del.append(gpa, dupRow(vals)) catch fail("hết bộ nhớ");
+        if (t.pend_del.items.len >= batch_flush_rows) self.flushAll(ti);
+    }
+
+    fn execDelete(self: *Repl, t: *Table, rows: [][]pgo.Value) void {
         var sql: std.ArrayList(u8) = .empty;
-        switch (t.pend_op) {
-            .none => unreachable,
-            .ins => {
-                sql.print(gpa, "INSERT OR REPLACE INTO \"{s}\" VALUES ", .{t.name}) catch fail("hết bộ nhớ");
-                for (t.pend.items, 0..) |_, r| {
-                    if (r > 0) sql.appendSlice(gpa, ", ") catch fail("hết bộ nhớ");
-                    sql.appendSlice(gpa, "(") catch fail("hết bộ nhớ");
-                    for (t.kinds, 0..) |_, col| {
-                        if (col > 0) sql.appendSlice(gpa, ", ") catch fail("hết bộ nhớ");
-                        sql.appendSlice(gpa, "?") catch fail("hết bộ nhớ");
-                    }
-                    sql.appendSlice(gpa, ")") catch fail("hết bộ nhớ");
-                }
-            },
-            .del => if (t.key.len == 1) {
-                sql.print(gpa, "DELETE FROM \"{s}\" WHERE \"{s}\" IN (", .{ t.name, t.col_names[t.key[0]] }) catch fail("hết bộ nhớ");
-                for (t.pend.items, 0..) |_, r| {
-                    if (r > 0) sql.appendSlice(gpa, ", ") catch fail("hết bộ nhớ");
-                    sql.appendSlice(gpa, "?") catch fail("hết bộ nhớ");
+        if (t.key.len == 1) {
+            sql.print(gpa, "DELETE FROM \"{s}\" WHERE \"{s}\" IN (", .{ t.name, t.col_names[t.key[0]] }) catch fail("hết bộ nhớ");
+            for (rows, 0..) |_, r| {
+                if (r > 0) sql.appendSlice(gpa, ", ") catch fail("hết bộ nhớ");
+                sql.appendSlice(gpa, "?") catch fail("hết bộ nhớ");
+            }
+            sql.appendSlice(gpa, ")") catch fail("hết bộ nhớ");
+        } else {
+            sql.print(gpa, "DELETE FROM \"{s}\" WHERE ", .{t.name}) catch fail("hết bộ nhớ");
+            for (rows, 0..) |_, r| {
+                if (r > 0) sql.appendSlice(gpa, " OR ") catch fail("hết bộ nhớ");
+                sql.appendSlice(gpa, "(") catch fail("hết bộ nhớ");
+                for (t.key, 0..) |ki, n| {
+                    if (n > 0) sql.appendSlice(gpa, " AND ") catch fail("hết bộ nhớ");
+                    sql.print(gpa, "\"{s}\" = ?", .{t.col_names[ki]}) catch fail("hết bộ nhớ");
                 }
                 sql.appendSlice(gpa, ")") catch fail("hết bộ nhớ");
-            } else {
-                sql.print(gpa, "DELETE FROM \"{s}\" WHERE ", .{t.name}) catch fail("hết bộ nhớ");
-                for (t.pend.items, 0..) |_, r| {
-                    if (r > 0) sql.appendSlice(gpa, " OR ") catch fail("hết bộ nhớ");
-                    sql.appendSlice(gpa, "(") catch fail("hết bộ nhớ");
-                    for (t.key, 0..) |ki, n| {
-                        if (n > 0) sql.appendSlice(gpa, " AND ") catch fail("hết bộ nhớ");
-                        sql.print(gpa, "\"{s}\" = ?", .{t.col_names[ki]}) catch fail("hết bộ nhớ");
-                    }
-                    sql.appendSlice(gpa, ")") catch fail("hết bộ nhớ");
-                }
-            },
+            }
         }
         var stmt: c.duckdb_prepared_statement = null;
         self.prepare(sql.items, &stmt);
         var idx: usize = 0;
-        for (t.pend.items) |row| switch (t.pend_op) {
-            .none => unreachable,
-            .ins => for (row, 0..) |v, col| {
-                bindAt(stmt, idx, t.kinds[col], v);
-                idx += 1;
-            },
-            .del => for (t.key) |ki| {
-                bindAt(stmt, idx, t.kinds[ki], row[ki]);
-                idx += 1;
-            },
+        for (rows) |row| for (t.key) |ki| {
+            bindAt(stmt, idx, t.kinds[ki], row[ki]);
+            idx += 1;
         };
         self.run(stmt);
         c.duckdb_destroy_prepare(&stmt);
-        for (t.pend.items) |row| freeRow(row);
-        t.pend.clearRetainingCapacity();
-        t.pend_op = .none;
+    }
+
+    fn flushAll(self: *Repl, ti: usize) void {
+        const t = &self.tables[ti];
+        if (t.pend_del.items.len == 0 and t.pend_ins.items.len == 0) return;
+        self.leaveAppender();
+        var start: usize = 0;
+        while (start < t.pend_del.items.len) : (start += sql_batch_max) {
+            const end = @min(start + sql_batch_max, t.pend_del.items.len);
+            self.execDelete(t, t.pend_del.items[start..end]);
+        }
+        for (t.pend_del.items) |row| freeRow(row);
+        t.pend_del.clearRetainingCapacity();
+        for (t.pend_ins.items) |row| {
+            self.appendRow(ti, row);
+            freeRow(row);
+        }
+        t.pend_ins.clearRetainingCapacity();
+        var it = t.ins_keys.keyIterator();
+        while (it.next()) |k| gpa.free(@constCast(k.*));
+        t.ins_keys.clearRetainingCapacity();
+        self.leaveAppender();
     }
 
     fn applyInsert(self: *Repl, ti: usize, vals: []const pgo.Value) void {
         self.openGroup();
         self.countChange();
-        const t = &self.tables[ti];
-        if (t.writer == .appender) {
+        if (self.tables[ti].writer == .appender) {
             self.appendRow(ti, vals);
             return;
         }
-        self.queue(ti, .ins, vals);
-        self.total_rows += 1;
+        self.queueInsert(ti, vals);
     }
 
     fn applyDelete(self: *Repl, ti: usize, key: []const pgo.Value) void {
@@ -418,7 +427,7 @@ const Repl = struct {
         }
         self.openGroup();
         self.countChange();
-        self.queue(ti, .del, key);
+        self.queueDelete(ti, key);
     }
 
     fn applyUpdate(self: *Repl, ti: usize, old_key: ?[]const pgo.Value, new: []const pgo.Value) void {
@@ -427,13 +436,16 @@ const Repl = struct {
             std.debug.print("thông điệp U chưa hỗ trợ: bảng {s} là append-only\n", .{t.name});
             std.process.exit(1);
         }
-        if (old_key) |k| self.applyDelete(ti, k);
-        self.applyInsert(ti, new);
+        self.openGroup();
+        self.countChange();
+        if (old_key) |k| self.queueDelete(ti, k);
+        self.queueDelete(ti, new);
+        self.queueInsert(ti, new);
     }
 
     fn commitGroup(self: *Repl, end: u64) void {
         if (!self.group_open) return;
-        for (self.tables, 0..) |_, ti| self.flushPending(ti);
+        for (self.tables, 0..) |_, ti| self.flushAll(ti);
         self.leaveAppender();
         var b: [96]u8 = undefined;
         const meta = std.fmt.bufPrint(&b, "UPDATE _meta SET lsn = {d}", .{end}) catch fail("sql");
