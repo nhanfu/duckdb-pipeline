@@ -1,0 +1,14 @@
+# P0 spike: appender trong tiến trình, 10M dòng IoT 6 cột, batch 1M, ReleaseFast
+# máy: 12 CPU; ngày: 2026-12-07; lệnh: ./zig-out/bin/appender-spike <mode> 10000000 1000000
+# P0 (a): append trong transaction tường minh so với autocommit, đường chunk, 10M dòng, lặp 2 lần
+# Kết luận (a): trung bình 2 lần. explicit chậm hơn auto ~22% ở 10k, ~13% ở 100k, tương đương ở 1M.
+# Tiêu chí ADR (không chậm quá 10% ở ≥100k) KHÔNG đạt ở 100k; đạt ở 1M. Cần nhóm transaction applier ≥1M dòng.
+
+# P0 (b): trần walsender, 10M dòng, bảng readings (6 cột, PK), slot pgoutput, client pg_recvlogical -f -
+# text (proto 1): 867409509 byte, 42.9s, ~233k dòng/s
+# binary (proto 1, binary=true): 697000612 byte, 35.9s, ~279k dòng/s
+# CPU walsender trong lúc phát binary: ~99% (một luồng bão hòa). Nút cổ chai là giải mã đơn luồng trong walsender.
+
+# duckd (1 bảng, 1 file DuckDB, 1 slot pgoutput binary, appender append_data_chunk, group=1M dòng, ReleaseFast)
+# e2e 1M dòng: 3.41s, 293k dòng/s; đối chiếu Postgres: count, sum(device_id), count(note), sum(value) đều khớp; _meta.lsn = endpos
+# resume +100k dòng (group=50k): 1.08s, 93k dòng/s; tổng 1.1M khớp cả sum(epoch ts) chính xác
