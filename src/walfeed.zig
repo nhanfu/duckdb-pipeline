@@ -1,7 +1,7 @@
 const std = @import("std");
 const c = @import("c");
 const relay = @import("relay.zig");
-const queue = @import("queue.zig");
+const bus_mod = @import("bus.zig");
 const Allocator = std.mem.Allocator;
 
 const max_pump = 1000;
@@ -85,6 +85,7 @@ pub const Feed = struct {
     applied: u64 = 0,
     reply: bool = false,
     scratch: std.heap.ArenaAllocator,
+    bus: ?*bus_mod.Bus = null,
 
     pub fn open(gpa: Allocator, conninfo: [:0]const u8, base: []const u8, node: []const u8) !*Feed {
         var nbuf: [128]u8 = undefined;
@@ -106,6 +107,7 @@ pub const Feed = struct {
         self.epoch = std.fmt.bytesToHex(raw, .lower);
         self.applied = 0;
         self.reply = false;
+        self.bus = null;
         self.scratch = std.heap.ArenaAllocator.init(gpa);
         return self;
     }
@@ -149,12 +151,12 @@ pub const Feed = struct {
         return self.r.safePoint() orelse 0;
     }
 
-    pub fn readAfter(self: *Feed, after_id: []const u8, count: usize) ![]queue.Entry {
+    pub fn readAfter(self: *Feed, after_id: []const u8, count: usize) ![]bus_mod.Entry {
         try self.pump();
         self.sink.drop(self.seqOf(after_id));
         _ = self.scratch.reset(.retain_capacity);
         const a = self.scratch.allocator();
-        var out: std.ArrayList(queue.Entry) = .empty;
+        var out: std.ArrayList(bus_mod.Entry) = .empty;
         var i = self.sink.head;
         while (i < self.sink.items.items.len and out.items.len < count) : (i += 1) {
             const st = self.sink.items.items[i];
@@ -168,9 +170,10 @@ pub const Feed = struct {
         return self.sink.loadRel(oid);
     }
 
-    pub fn report(self: *Feed, lsn: u64) !void {
+    pub fn report(self: *Feed, name: []const u8, lsn: u64, pos_id: []const u8, now_ms: i64) !void {
         self.applied = lsn;
         try self.sess.sendStatus(lsn, false);
+        if (self.bus) |b| try b.report(name, lsn, pos_id, now_ms);
     }
 };
 
@@ -250,5 +253,5 @@ test "Feed: slot riêng theo node, đọc thay đổi thật, xác nhận LSN" {
     try std.testing.expectEqual(@as(usize, 1), deletes);
     try std.testing.expectEqual(@as(usize, 0), (try feed.readAfter(cursor, 500)).len);
     try std.testing.expect(feed.safeLsn() > 0);
-    try feed.report(feed.safeLsn());
+    try feed.report("n1", feed.safeLsn(), "0-0", 0);
 }

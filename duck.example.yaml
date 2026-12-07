@@ -14,9 +14,6 @@ postgres:                         # kết nối của duckctl và relay (role c�
   #   password_env: DUCK_PG_PASSWORD          # biến môi trường của tiến trình Postgres (unit systemd)
   #   password: ...                           # viết thẳng: kém an toàn nhất
 
-queue:                            # hàng đợi giữa relay và dispatcher (ADR 0005)
-  path: /var/lib/duck/queue        # bắt buộc khi có nhiều node: thư mục chứa segment Parquet; với một node thì không dùng, hàng đợi nằm trong RAM
-
 nodes:                            # node DuckDB nhận dữ liệu
   - name: n1
     uri: "node:localhost:9494"    # tiến trình duck-node từ xa (zig-out/bin/duck-node serve); hoặc đường dẫn file .duckdb (cục bộ)

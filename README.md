@@ -48,7 +48,7 @@ Bảng ngoài phạm vi không được replicate, không bị event trigger ghi
 ## Cấu hình
 `shared_preload_libraries='duck'`, `wal_level=logical`, rồi `CREATE EXTENSION duck`. GUC:
 `config_file` (bắt buộc), `config_generation`, `enabled`, `autostart` (do `duckctl` quản lý), `conninfo`, `slot`, `publication`, `node_timeout_s` (30), `wait_timeout_ms`, `route_reads`, `tunnel` (mặc định false).
-YAML: `queue: { path: ... }` là một thư mục, bắt buộc khi có bất kỳ node nào (hàng đợi RAM đã bỏ).
+YAML không còn khóa `queue`: mỗi node có một slot logical riêng (`<slot>_<node>`) đọc thẳng WAL, không có hàng đợi trung gian.
 
 Môi trường: Zig 0.17.1 (`/opt/zig`), Postgres 18, libduckdb v2.0.1 (`/opt/duckdb`).
 

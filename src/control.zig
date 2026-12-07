@@ -1,6 +1,10 @@
 const std = @import("std");
 const c = @import("c");
-const queue = @import("queue.zig");
+
+fn bufZ(buf: []u8, comptime fmt: []const u8, args: anytype) error{NoSpaceLeft}![:0]const u8 {
+    const s = try std.fmt.bufPrint(buf, fmt ++ "\x00", args);
+    return s[0 .. s.len - 1 :0];
+}
 const Allocator = std.mem.Allocator;
 
 pub const control_sql =
@@ -93,7 +97,7 @@ pub const Control = struct {
 
     pub fn setConfirmed(self: *Control, lsn: u64) Error!void {
         var b: [24]u8 = undefined;
-        const s = queue.bufZ(&b, "{d}", .{lsn}) catch unreachable;
+        const s = bufZ(&b, "{d}", .{lsn}) catch unreachable;
         try self.exec("INSERT INTO duck_ctl.relay_status(k, v) VALUES ('confirmed', $1) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v", &.{s});
     }
 
@@ -101,9 +105,9 @@ pub const Control = struct {
         var a: [24]u8 = undefined;
         var s: [24]u8 = undefined;
         var p: [24]u8 = undefined;
-        const av = queue.bufZ(&a, "{d}", .{applied}) catch unreachable;
-        const sv = queue.bufZ(&s, "{d}", .{seen_ms}) catch unreachable;
-        const pv = queue.bufZ(&p, "{d}", .{pos}) catch unreachable;
+        const av = bufZ(&a, "{d}", .{applied}) catch unreachable;
+        const sv = bufZ(&s, "{d}", .{seen_ms}) catch unreachable;
+        const pv = bufZ(&p, "{d}", .{pos}) catch unreachable;
         try self.exec(
             \\INSERT INTO duck_ctl.node_status(name, applied, seen_ms, pos) VALUES ($1, $2, $3, $4)
             \\ON CONFLICT (name) DO UPDATE SET applied = EXCLUDED.applied, seen_ms = EXCLUDED.seen_ms, pos = EXCLUDED.pos

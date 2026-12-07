@@ -1,5 +1,4 @@
 const std = @import("std");
-const queue = @import("queue.zig");
 const bus_mod = @import("bus.zig");
 const txbatch = @import("txbatch.zig");
 const append_mod = @import("append.zig");
@@ -189,7 +188,7 @@ const FakeBus = struct {
     gpa: Allocator,
     msgs: std.ArrayList([]u8) = .empty,
     lsns: std.ArrayList(u64) = .empty,
-    out: std.ArrayList(queue.Entry) = .empty,
+    out: std.ArrayList(bus_mod.Entry) = .empty,
     ids: std.ArrayList([]u8) = .empty,
     rel_raw: ?[]u8 = null,
     reported_lsn: u64 = 0,
@@ -208,7 +207,7 @@ const FakeBus = struct {
         self.ids.deinit(self.gpa);
         if (self.rel_raw) |r| self.gpa.free(r);
     }
-    pub fn readAfter(self: *FakeBus, id: []const u8, count: usize) ![]queue.Entry {
+    pub fn readAfter(self: *FakeBus, id: []const u8, count: usize) ![]bus_mod.Entry {
         self.out.clearRetainingCapacity();
         for (self.ids.items) |m| self.gpa.free(m);
         self.ids.clearRetainingCapacity();
@@ -411,41 +410,4 @@ test "điểm an toàn: stream cạn thì offset nhảy tới đó, replay cũ v
     try pushTx(a, &bus, 400, true, "2", "b");
     _ = try w.step(4000);
     try std.testing.expect(w.lsn < 900);
-}
-
-test "Bus file + worker: áp transaction, báo cáo vị trí, cắt hàng đợi khi node đã áp hết" {
-    const a = std.testing.allocator;
-    queue.removeTree(a, "/tmp/duck_dispatch_bus");
-    var bus = try bus_mod.Bus.init(a, "/tmp/duck_dispatch_bus");
-    defer bus.deinit();
-    const rel = try tu.relation(a, 7, "public", "users", 'd', &user_cols);
-    defer a.free(rel);
-    try bus.setRel(7, rel);
-    const msgs = [_][]u8{
-        try tu.begin(a, 100),
-        try tu.insert(a, 7, &.{ .{ .text = "1" }, .{ .text = "bus" } }),
-        try tu.commit(a, 100),
-    };
-    defer for (msgs) |m| a.free(m);
-    for (msgs) |m| try bus.push(100, m);
-    try bus.flush();
-
-    var sink = try newSink();
-    defer sink.n.close();
-    const W = Worker(bus_mod.NodeBus, MemSink);
-    var nb = bus_mod.NodeBus.init(&bus);
-    defer nb.deinit();
-    var w = W.init(a, "n1", &nb, &sink, "node");
-    defer w.deinit();
-    try std.testing.expectEqual(@as(usize, 3), try w.step(5000));
-    try std.testing.expectEqual(@as(u64, 1), try sink.count());
-    const nodes = try bus.readNodes(a);
-    defer {
-        bus_mod.Bus.freeNodes(a, nodes);
-        a.free(nodes);
-    }
-    try std.testing.expectEqual(@as(u64, 100), nodes[0].applied);
-    try std.testing.expectEqual(@as(i64, 5000), nodes[0].last_seen_ms);
-    try bus.trim(5000);
-    try std.testing.expectEqual(@as(usize, 0), bus.q.backlog());
 }

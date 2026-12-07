@@ -147,7 +147,7 @@ test "áp phạm vi: publication đúng, idempotent, đổi phạm vi thì dựn
     try pg.exec("DELETE FROM duck_ctl.node_flag; DELETE FROM duck_ctl.scope");
     defer pg.exec("DELETE FROM duck_ctl.node_flag; DELETE FROM duck_ctl.scope") catch {};
 
-    const head = "queue: { path: /tmp/duck_scope_test.duckdb }\nnodes:\n  - { name: tn1, uri: \":memory:\" }\n  - { name: tn2, uri: \":memory:\" }\nreplicate:\n  database: duck_test\n  schemas:\n";
+    const head = "nodes:\n  - { name: tn1, uri: \":memory:\" }\n  - { name: tn2, uri: \":memory:\" }\nreplicate:\n  database: duck_test\n  schemas:\n";
     var app1 = try testApp(a, head ++ "    - sc_a\n    - name: sc_b\n      tables: [u1]\n");
     defer app1.deinit();
 

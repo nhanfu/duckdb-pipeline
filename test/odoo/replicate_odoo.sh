@@ -28,11 +28,14 @@ mkdir -p $DIR; sudo -n chgrp postgres $DIR 2>/dev/null; chmod 775 $DIR
 log "== 0. Relay trỏ tới $DB"
 PQD "ALTER SYSTEM SET duck.enabled = off" >/dev/null; PQD "SELECT pg_reload_conf()" >/dev/null
 for t in $(seq 1 100); do [ "$(PQD 'SELECT count(*) FROM duck_workers()')" = 0 ] && break; sleep 0.2; done
-for t in $(seq 1 100); do [ "$(PQD "SELECT count(*) FROM pg_replication_slots WHERE slot_name='duck_slot' AND active")" = 0 ] && break; sleep 0.3; done
-for d in $(PQD "SELECT DISTINCT database FROM pg_replication_slots WHERE slot_name='duck_slot'"); do
-  $SUDO psql -d $d -Atq -c "SELECT pg_drop_replication_slot('duck_slot')" >/dev/null || exit 1
+for t in $(seq 1 100); do [ "$(PQD "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'duck\_slot%' AND active")" = 0 ] && break; sleep 0.3; done
+PQD "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name LIKE 'duck\_slot%' AND active" >/dev/null
+for t in $(seq 1 100); do [ "$(PQD "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'duck\_slot%' AND active")" = 0 ] && break; sleep 0.3; done
+for row in $(PQD "SELECT database || ':' || slot_name FROM pg_replication_slots WHERE slot_name LIKE 'duck\_slot%'"); do
+  d=${row%%:*}; sl=${row#*:}
+  $SUDO psql -d $d -Atq -c "SELECT pg_drop_replication_slot('$sl')" >/dev/null || exit 1
 done
-sudo -n rm -rf $DIR/queue
+
 $SUDO psql -d $DB -Atq -c "CREATE EXTENSION IF NOT EXISTS duck" >/dev/null
 $SUDO psql -d $DB -Atq -c "DELETE FROM duck_ctl.node_status" -c "DELETE FROM duck_ctl.relay_status" -c "DELETE FROM duck_ctl.node_flag" -c "DELETE FROM duck_ctl.scope" >/dev/null 2>&1
 PQD "ALTER SYSTEM RESET duck.enabled" >/dev/null; PQD "SELECT pg_reload_conf()" >/dev/null
@@ -41,14 +44,13 @@ PQD "SELECT duck_start()" >/dev/null
 
 PIDS=$(ss -ltnp | grep ":$PORT " | sed 's/.*pid=\([0-9]*\).*/\1/' | sort -u)
 [ -n "$PIDS" ] && kill $PIDS && sleep 1
-rm -f $DIR/node.duckdb $DIR/node.duckdb.wal; rm -rf $DIR/queue
+rm -f $DIR/node.duckdb $DIR/node.duckdb.wal
 printf '%s\n' "$TOK" > $DIR/node.token; sudo -n chgrp postgres $DIR/node.token; chmod 640 $DIR/node.token
 nohup "$DNODE" serve $DIR/node.duckdb $PORT $TOK > $DIR/node.log 2>&1 &
 for t in $(seq 1 50); do [ "$("$DNODE" query $PORT $TOK 'SELECT 1' 2>&1)" = 1 ] && break; sleep 0.2; done
 log "node nghe tại cổng $PORT"
 
 cat > $CFG <<EOF
-queue: { path: $DIR/queue }
 nodes:
   - { name: o1, uri: "node:localhost:$PORT", token_file: $DIR/node.token }
 node_timeout_s: 300

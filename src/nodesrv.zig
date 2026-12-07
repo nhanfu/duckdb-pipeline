@@ -5,61 +5,8 @@ const wire = @import("client/wire.zig");
 const append_mod = @import("append.zig");
 const Allocator = std.mem.Allocator;
 
-pub const queue_cap: usize = 256;
 const stage_name = "__duck_stage";
 pub const io_timeout_s: c_long = 5;
-
-pub const Queue = struct {
-    mu: c.pthread_mutex_t = undefined,
-    cv: c.pthread_cond_t = undefined,
-    buf: []c_int,
-    head: usize = 0,
-    len: usize = 0,
-    closed: bool = false,
-
-    pub fn init(gpa: Allocator, cap: usize) !Queue {
-        var q = Queue{ .buf = try gpa.alloc(c_int, cap) };
-        _ = c.pthread_mutex_init(&q.mu, null);
-        _ = c.pthread_cond_init(&q.cv, null);
-        return q;
-    }
-
-    pub fn deinit(self: *Queue, gpa: Allocator) void {
-        _ = c.pthread_cond_destroy(&self.cv);
-        _ = c.pthread_mutex_destroy(&self.mu);
-        gpa.free(self.buf);
-    }
-
-    pub fn push(self: *Queue, fd: c_int) bool {
-        _ = c.pthread_mutex_lock(&self.mu);
-        defer _ = c.pthread_mutex_unlock(&self.mu);
-        if (self.len == self.buf.len) return false;
-        self.buf[(self.head + self.len) % self.buf.len] = fd;
-        self.len += 1;
-        _ = c.pthread_cond_signal(&self.cv);
-        return true;
-    }
-
-    pub fn pop(self: *Queue) ?c_int {
-        _ = c.pthread_mutex_lock(&self.mu);
-        defer _ = c.pthread_mutex_unlock(&self.mu);
-        while (self.len == 0 and !self.closed) _ = c.pthread_cond_wait(&self.cv, &self.mu);
-        if (self.len == 0) return null;
-        const fd = self.buf[self.head];
-        self.head = (self.head + 1) % self.buf.len;
-        self.len -= 1;
-        return fd;
-    }
-
-    pub fn close(self: *Queue) void {
-        _ = c.pthread_mutex_lock(&self.mu);
-        defer _ = c.pthread_mutex_unlock(&self.mu);
-        self.closed = true;
-        _ = c.pthread_cond_broadcast(&self.cv);
-    }
-};
-
-const reject_msg = "node đang nhận transaction lớn, đọc tạm qua Postgres";
 
 fn isRead(req: *const wire.Request) bool {
     if (req.op == wire.op_stream) return true;
@@ -69,25 +16,52 @@ fn isRead(req: *const wire.Request) bool {
     return false;
 }
 
+const Mutex = struct {
+    m: c.pthread_mutex_t = undefined,
+    fn init(self: *Mutex) void {
+        _ = c.pthread_mutex_init(&self.m, null);
+    }
+    fn deinit(self: *Mutex) void {
+        _ = c.pthread_mutex_destroy(&self.m);
+    }
+    fn lock(self: *Mutex) void {
+        _ = c.pthread_mutex_lock(&self.m);
+    }
+    fn unlock(self: *Mutex) void {
+        _ = c.pthread_mutex_unlock(&self.m);
+    }
+};
+
+/// Một DuckDB, nhiều kết nối: một kết nối ghi (mọi lệnh ghi và transaction, bảo vệ bằng `wmu`),
+/// mỗi request đọc dùng kết nối riêng nên không chờ transaction ghi và không xếp hàng.
 pub const Server = struct {
     gpa: Allocator,
     in_txn: bool = false,
     db: c.duckdb_database = null,
-    conn: c.duckdb_connection = null,
+    wconn: c.duckdb_connection = null,
+    wmu: Mutex = .{},
     token: []const u8,
-    cap: usize = queue_cap,
+    active: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     pub fn open(gpa: Allocator, path: [:0]const u8, token: []const u8) !Server {
         var s = Server{ .gpa = gpa, .token = token };
         errdefer s.close();
         if (c.duckdb_open(path.ptr, &s.db) != c.DuckDBSuccess) return error.OpenFailed;
-        if (c.duckdb_connect(s.db, &s.conn) != c.DuckDBSuccess) return error.OpenFailed;
+        if (c.duckdb_connect(s.db, &s.wconn) != c.DuckDBSuccess) return error.OpenFailed;
+        s.wmu.init();
         return s;
     }
 
     pub fn close(self: *Server) void {
-        if (self.conn != null) c.duckdb_disconnect(&self.conn);
+        if (self.wconn != null) c.duckdb_disconnect(&self.wconn);
         if (self.db != null) c.duckdb_close(&self.db);
+        self.wmu.deinit();
+    }
+
+    fn readerConn(self: *Server) ?c.duckdb_connection {
+        var conn: c.duckdb_connection = null;
+        if (c.duckdb_connect(self.db, &conn) != c.DuckDBSuccess) return null;
+        return conn;
     }
 
     fn respond(self: *Server, fd: c_int, list: *std.ArrayList(u8)) void {
@@ -105,19 +79,39 @@ pub const Server = struct {
             wire.encodeErr(self.gpa, &out, "không được phép: token sai") catch return;
             return self.respond(fd, &out);
         }
-        if (self.in_txn and isRead(&req)) {
-            if (req.op == wire.op_stream) return sendStreamErr(fd, reject_msg);
-            wire.encodeErr(self.gpa, &out, reject_msg) catch return;
-            return self.respond(fd, &out);
+        if (req.op == wire.op_stream) {
+            const conn = self.readerConn() orelse return sendStreamErr(fd, "không mở được kết nối đọc");
+            defer { var cc = conn; c.duckdb_disconnect(&cc); }
+            return stream(fd, &req, conn, self.gpa);
         }
-        if (req.op == wire.op_stream) return self.stream(fd, &req);
-        if (req.op == wire.op_append or req.op == wire.op_append_upsert) return self.append(fd, &req);
+        if (wire.isAppendStreamOp(req.op)) return self.appendStream(fd, &req);
+        if (req.op == wire.op_append or req.op == wire.op_append_upsert) {
+            self.wmu.lock();
+            defer self.wmu.unlock();
+            return self.append(fd, &req);
+        }
+        if (isRead(&req)) {
+            const conn = self.readerConn() orelse {
+                wire.encodeErr(self.gpa, &out, "không mở được kết nối đọc") catch return;
+                return self.respond(fd, &out);
+            };
+            defer { var cc = conn; c.duckdb_disconnect(&cc); }
+            return self.runQuery(fd, conn, &req, false);
+        }
+        self.wmu.lock();
+        defer self.wmu.unlock();
+        self.runQuery(fd, self.wconn, &req, true);
+    }
+
+    fn runQuery(self: *Server, fd: c_int, conn: c.duckdb_connection, req: *wire.Request, track: bool) void {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.gpa);
         const z = self.gpa.dupeSentinel(u8, req.sql, 0) catch return;
         defer self.gpa.free(z);
         var r: c.duckdb_result = std.mem.zeroes(c.duckdb_result);
         defer c.duckdb_destroy_result(&r);
-        const query_ok = c.duckdb_query(self.conn, z.ptr, &r) == c.DuckDBSuccess;
-        self.trackTxn(req.sql, query_ok);
+        const query_ok = c.duckdb_query(conn, z.ptr, &r) == c.DuckDBSuccess;
+        if (track) self.trackTxn(req.sql, query_ok);
         if (!query_ok) {
             const m = c.duckdb_result_error(&r);
             wire.encodeErr(self.gpa, &out, if (m != null) std.mem.span(m) else "lỗi không rõ") catch return;
@@ -155,12 +149,12 @@ pub const Server = struct {
         wire.writeFrame(fd, wire.frame_err, msg[0..@min(msg.len, 4096)]) catch {};
     }
 
-    fn stream(self: *Server, fd: c_int, req: *wire.Request) void {
-        const z = self.gpa.dupeSentinel(u8, req.sql, 0) catch return;
-        defer self.gpa.free(z);
+    fn stream(fd: c_int, req: *wire.Request, conn: c.duckdb_connection, gpa: Allocator) void {
+        const z = gpa.dupeSentinel(u8, req.sql, 0) catch return;
+        defer gpa.free(z);
         var r: c.duckdb_result = std.mem.zeroes(c.duckdb_result);
         defer c.duckdb_destroy_result(&r);
-        if (c.duckdb_query(self.conn, z.ptr, &r) != c.DuckDBSuccess) {
+        if (c.duckdb_query(conn, z.ptr, &r) != c.DuckDBSuccess) {
             const m = c.duckdb_result_error(&r);
             return sendStreamErr(fd, if (m != null) std.mem.span(m) else "lỗi không rõ");
         }
@@ -168,30 +162,30 @@ pub const Server = struct {
         const nrows: usize = @intCast(c.duckdb_row_count(&r));
         if (ncols != req.oids.len) return sendStreamErr(fd, "số cột không khớp với kế hoạch của Postgres");
         var batch: std.ArrayList(u8) = .empty;
-        defer batch.deinit(self.gpa);
+        defer batch.deinit(gpa);
         var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(self.gpa);
+        defer body.deinit(gpa);
         var row: usize = 0;
         while (row < nrows) : (row += 1) {
             body.clearRetainingCapacity();
-            wire.appendU16(&body, self.gpa, @intCast(ncols)) catch return;
+            wire.appendU16(&body, gpa, @intCast(ncols)) catch return;
             for (0..ncols) |col| {
                 if (c.duckdb_value_is_null(&r, @intCast(col), @intCast(row))) {
-                    wire.appendU32(&body, self.gpa, std.math.maxInt(u32)) catch return;
+                    wire.appendU32(&body, gpa, std.math.maxInt(u32)) catch return;
                     continue;
                 }
                 const p = c.duckdb_value_varchar(&r, @intCast(col), @intCast(row)) orelse {
-                    wire.appendU32(&body, self.gpa, std.math.maxInt(u32)) catch return;
+                    wire.appendU32(&body, gpa, std.math.maxInt(u32)) catch return;
                     continue;
                 };
                 defer c.duckdb_free(p);
                 var text: []const u8 = std.mem.span(p);
                 if (req.oids[col] == wire.oid_bool) text = if (std.mem.eql(u8, text, "true")) "t" else "f";
-                wire.appendU32(&body, self.gpa, @intCast(text.len)) catch return;
-                body.appendSlice(self.gpa, text) catch return;
+                wire.appendU32(&body, gpa, @intCast(text.len)) catch return;
+                body.appendSlice(gpa, text) catch return;
             }
-            wire.appendU32(&batch, self.gpa, @intCast(body.items.len)) catch return;
-            batch.appendSlice(self.gpa, body.items) catch return;
+            wire.appendU32(&batch, gpa, @intCast(body.items.len)) catch return;
+            batch.appendSlice(gpa, body.items) catch return;
             if (batch.items.len >= wire.stream_batch_bytes) {
                 wire.writeFrame(fd, wire.frame_batch, batch.items) catch return;
                 batch.clearRetainingCapacity();
@@ -202,6 +196,7 @@ pub const Server = struct {
         std.mem.writeInt(u64, &total, @intCast(nrows), .big);
         wire.writeFrame(fd, wire.frame_end, &total) catch {};
     }
+
 
     fn appendFail(fd: c_int, app: *c.duckdb_appender, fallback: []const u8) void {
         var buf: [4096]u8 = undefined;
@@ -230,7 +225,7 @@ pub const Server = struct {
         defer self.gpa.free(z);
         var r: c.duckdb_result = std.mem.zeroes(c.duckdb_result);
         defer c.duckdb_destroy_result(&r);
-        if (c.duckdb_query(self.conn, z.ptr, &r) == c.DuckDBSuccess) return true;
+        if (c.duckdb_query(self.wconn, z.ptr, &r) == c.DuckDBSuccess) return true;
         const m = c.duckdb_result_error(&r);
         sendStreamErr(fd, if (m != null) std.mem.span(m) else "lỗi không rõ");
         return false;
@@ -306,7 +301,7 @@ pub const Server = struct {
         const zt = self.gpa.dupeSentinel(u8, table, 0) catch return;
         defer self.gpa.free(zt);
         var app: c.duckdb_appender = null;
-        if (c.duckdb_appender_create(self.conn, zs.ptr, zt.ptr, &app) != c.DuckDBSuccess) {
+        if (c.duckdb_appender_create(self.wconn, zs.ptr, zt.ptr, &app) != c.DuckDBSuccess) {
             return appendFail(fd, &app, "không mở được appender");
         }
         if (!self.fillAndFlush(fd, &app, rows)) return;
@@ -325,7 +320,7 @@ pub const Server = struct {
         defer self.gpa.free(stage_sql);
         if (!self.execOrFail(fd, stage_sql)) return;
         var app: c.duckdb_appender = null;
-        if (c.duckdb_appender_create(self.conn, null, stage_name, &app) != c.DuckDBSuccess) {
+        if (c.duckdb_appender_create(self.wconn, null, stage_name, &app) != c.DuckDBSuccess) {
             return appendFail(fd, &app, "không mở được appender");
         }
         if (!self.fillAndFlush(fd, &app, rows)) return;
@@ -345,25 +340,75 @@ pub const Server = struct {
         self.appendDirect(fd, rows, schema, table);
     }
 
-    fn execLoop(self: *Server, q: *Queue) void {
-        while (q.pop()) |fd| {
-            self.handle(fd);
-            _ = c.close(fd);
+
+    /// Append theo luồng: header rồi nhiều frame `R` (mỗi frame một chunk dòng), kết thúc bằng `C`.
+    /// Mỗi chunk được ghi vào appender ngay khi nhận nên node không giữ cả lô trong bộ nhớ.
+    fn appendStream(self: *Server, fd: c_int, req: *wire.Request) void {
+        self.wmu.lock();
+        defer self.wmu.unlock();
+        const sep = std.mem.indexOfScalar(u8, req.sql, 0) orelse return sendStreamErr(fd, "tên bảng không hợp lệ");
+        const schema = req.sql[0..sep];
+        const table = req.sql[sep + 1 ..];
+        const upsert = req.op == wire.op_append_stream_upsert;
+        const ncols = req.stream_ncols;
+        const kinds = req.stream_kinds;
+        const qschema = quoteIdent(self.gpa, schema) catch return;
+        defer self.gpa.free(qschema);
+        const qtable = quoteIdent(self.gpa, table) catch return;
+        defer self.gpa.free(qtable);
+        const target = std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ qschema, qtable }) catch return;
+        defer self.gpa.free(target);
+        var app: c.duckdb_appender = null;
+        if (upsert) {
+            const stage_sql = std.fmt.allocPrint(self.gpa, "CREATE OR REPLACE TEMP TABLE {s} AS SELECT * FROM {s} LIMIT 0", .{ stage_name, target }) catch return;
+            defer self.gpa.free(stage_sql);
+            if (!self.execOrFail(fd, stage_sql)) return;
+            if (c.duckdb_appender_create(self.wconn, null, stage_name, &app) != c.DuckDBSuccess) return appendFail(fd, &app, "không mở được appender");
+        } else {
+            const zs = self.gpa.dupeSentinel(u8, schema, 0) catch return;
+            defer self.gpa.free(zs);
+            const zt = self.gpa.dupeSentinel(u8, table, 0) catch return;
+            defer self.gpa.free(zt);
+            if (c.duckdb_appender_create(self.wconn, zs.ptr, zt.ptr, &app) != c.DuckDBSuccess) return appendFail(fd, &app, "không mở được appender");
         }
+        var total: usize = 0;
+        while (true) {
+            const f = wire.readFrame(self.gpa, fd) catch {
+                _ = c.duckdb_appender_destroy(&app);
+                return;
+            };
+            if (f.kind == wire.frame_end) {
+                self.gpa.free(f.payload);
+                break;
+            }
+            if (f.kind != wire.frame_rows) {
+                self.gpa.free(f.payload);
+                _ = c.duckdb_appender_destroy(&app);
+                return sendStreamErr(fd, "frame không hợp lệ trong append stream");
+            }
+            // decodeRowsFrame nhận quyền sở hữu payload, kể cả khi lỗi.
+            var block = wire.decodeRowsFrame(self.gpa, f.payload, ncols, kinds) catch {
+                _ = c.duckdb_appender_destroy(&app);
+                return sendStreamErr(fd, "chunk dòng không hợp lệ");
+            };
+            defer block.deinit();
+            if (!self.writeRows(fd, &app, &block)) return;
+            total += block.nrows;
+        }
+        if (c.duckdb_appender_flush(app) != c.DuckDBSuccess) return appendFail(fd, &app, "flush");
+        _ = c.duckdb_appender_destroy(&app);
+        if (upsert) {
+            const ins = std.fmt.allocPrint(self.gpa, "INSERT OR REPLACE INTO {s} SELECT * FROM {s}", .{ target, stage_name }) catch return;
+            defer self.gpa.free(ins);
+            if (!self.execOrFail(fd, ins)) return;
+            if (!self.execOrFail(fd, "DROP TABLE IF EXISTS " ++ stage_name)) return;
+        }
+        sendTotal(fd, total);
     }
 
-    fn reject(self: *Server, fd: c_int) void {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.gpa);
-        wire.encodeErr(self.gpa, &out, "node quá tải: hàng đợi đầy, thử lại") catch {};
-        wire.writeAll(fd, out.items) catch {};
-        _ = c.close(fd);
-    }
+    fn execLoop_removed() void {}
 
     pub fn serve(self: *Server, lfd: c_int, limit: ?usize) !void {
-        var q = try Queue.init(self.gpa, self.cap);
-        defer q.deinit(self.gpa);
-        const th = try std.Thread.spawn(.{}, execLoop, .{ self, &q });
         var accepted: usize = 0;
         while (limit == null or accepted < limit.?) {
             const fd = c.accept(lfd, null, null);
@@ -371,12 +416,25 @@ pub const Server = struct {
             accepted += 1;
             var tv = c.struct_timeval{ .tv_sec = io_timeout_s, .tv_usec = 0 };
             _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.struct_timeval));
-            if (!q.push(fd)) self.reject(fd);
+            _ = self.active.fetchAdd(1, .acq_rel);
+            const th = std.Thread.spawn(.{}, connThread, .{ self, fd }) catch {
+                _ = self.active.fetchSub(1, .acq_rel);
+                _ = c.close(fd);
+                continue;
+            };
+            th.detach();
         }
-        q.close();
-        th.join();
+        while (self.active.load(.acquire) > 0) _ = c.usleep(1000);
     }
 };
+
+fn connThread(srv: *Server, fd: c_int) void {
+    defer {
+        _ = c.close(fd);
+        _ = srv.active.fetchSub(1, .acq_rel);
+    }
+    srv.handle(fd);
+}
 
 const CellView = struct {
     cells: []const ?[*:0]u8,
@@ -452,21 +510,6 @@ test "token sai bị từ chối" {
     try std.testing.expect(std.mem.indexOf(u8, resp.err, "token") != null);
 }
 
-test "hàng đợi đầy thì từ chối, lấy theo thứ tự FIFO" {
-    const gpa = std.testing.allocator;
-    var q = try Queue.init(gpa, 2);
-    defer q.deinit(gpa);
-    try std.testing.expect(q.push(10));
-    try std.testing.expect(q.push(11));
-    try std.testing.expect(!q.push(12));
-    try std.testing.expectEqual(@as(?c_int, 10), q.pop());
-    try std.testing.expect(q.push(12));
-    q.close();
-    try std.testing.expectEqual(@as(?c_int, 11), q.pop());
-    try std.testing.expectEqual(@as(?c_int, 12), q.pop());
-    try std.testing.expectEqual(@as(?c_int, null), q.pop());
-}
-
 const Client = struct {
     port: u16,
     id: usize,
@@ -534,7 +577,7 @@ test "nhiều client đồng thời, mọi request đều được thực thi qu
     for (clients) |cl| try std.testing.expect(cl.ok);
     var r: c.duckdb_result = std.mem.zeroes(c.duckdb_result);
     defer c.duckdb_destroy_result(&r);
-    try std.testing.expect(c.duckdb_query(srv.conn, "SELECT count(*) FROM t", &r) == c.DuckDBSuccess);
+    try std.testing.expect(c.duckdb_query(srv.wconn, "SELECT count(*) FROM t", &r) == c.DuckDBSuccess);
     const cnt = c.duckdb_value_varchar(&r, 0, 0);
     defer c.duckdb_free(cnt);
     try std.testing.expectEqualStrings("23", std.mem.span(cnt));
@@ -588,8 +631,8 @@ test "append: trong transaction, ép kiểu từ text, rollback xóa sạch" {
     const gpa = std.testing.allocator;
     var srv = try Server.open(gpa, ":memory:", "tok");
     defer srv.close();
-    _ = c.duckdb_query(srv.conn, "CREATE SCHEMA s", null);
-    _ = c.duckdb_query(srv.conn, "CREATE TABLE s.t(id BIGINT PRIMARY KEY, ts TIMESTAMP, b BOOLEAN, v DOUBLE, name VARCHAR)", null);
+    _ = c.duckdb_query(srv.wconn, "CREATE SCHEMA s", null);
+    _ = c.duckdb_query(srv.wconn, "CREATE TABLE s.t(id BIGINT PRIMARY KEY, ts TIMESTAMP, b BOOLEAN, v DOUBLE, name VARCHAR)", null);
     const rows = [_][]const ?[]const u8{
         &.{ "1", "2024-01-02 03:04:05", "t", "1.5", null },
         &.{ "2", null, "false", "2", "x" },
@@ -606,7 +649,9 @@ test "append: trong transaction, ép kiểu từ text, rollback xóa sạch" {
     try std.testing.expectEqual(wire.frame_end, f.kind);
     try std.testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, f.payload[0..8], .big));
 
-    try std.testing.expectError(error.RemoteFailed, sqlCount(&srv, gpa, "SELECT count(*) FROM s.t"));
+    const during = try sqlCount(&srv, gpa, "SELECT count(*) FROM s.t");
+    defer gpa.free(during);
+    try std.testing.expectEqualStrings("0", during);
     try execSql(&srv, gpa, "ROLLBACK");
     const after = try sqlCount(&srv, gpa, "SELECT count(*) FROM s.t");
     defer gpa.free(after);
@@ -628,9 +673,9 @@ test "append upsert: khóa trùng được thay bằng staging, bảng tạm b�
     const gpa = std.testing.allocator;
     var srv = try Server.open(gpa, ":memory:", "tok");
     defer srv.close();
-    _ = c.duckdb_query(srv.conn, "CREATE SCHEMA s", null);
-    _ = c.duckdb_query(srv.conn, "CREATE TABLE s.t(id BIGINT PRIMARY KEY, v VARCHAR)", null);
-    _ = c.duckdb_query(srv.conn, "INSERT INTO s.t VALUES (1, 'cu'), (9, 'giu')", null);
+    _ = c.duckdb_query(srv.wconn, "CREATE SCHEMA s", null);
+    _ = c.duckdb_query(srv.wconn, "CREATE TABLE s.t(id BIGINT PRIMARY KEY, v VARCHAR)", null);
+    _ = c.duckdb_query(srv.wconn, "INSERT INTO s.t VALUES (1, 'cu'), (9, 'giu')", null);
     const rows = [_][]const ?[]const u8{ &.{ "1", "moi" }, &.{ "2", null } };
     try execSql(&srv, gpa, "BEGIN");
     var app: std.ArrayList(u8) = .empty;
@@ -657,9 +702,9 @@ test "append: cột LIST nhận chuỗi list DuckDB như varchar" {
     const gpa = std.testing.allocator;
     var srv = try Server.open(gpa, ":memory:", "tok");
     defer srv.close();
-    _ = c.duckdb_query(srv.conn, "CREATE TABLE l(id BIGINT, tags VARCHAR[])", null);
+    _ = c.duckdb_query(srv.wconn, "CREATE TABLE l(id BIGINT, tags VARCHAR[])", null);
     var app: c.duckdb_appender = null;
-    _ = c.duckdb_appender_create(srv.conn, null, "l", &app);
+    _ = c.duckdb_appender_create(srv.wconn, null, "l", &app);
     const cells = [_][]const u8{ "['a', 'b']", "[]", "['x', NULL]" };
     for (cells, 0..) |cell, i| {
         _ = c.duckdb_appender_begin_row(app);
@@ -675,4 +720,39 @@ test "append: cột LIST nhận chuỗi list DuckDB như varchar" {
     const v = try sqlCount(&srv, gpa, "SELECT array_to_string(tags, '|') FROM l ORDER BY id");
     defer gpa.free(v);
     try std.testing.expectEqualStrings("a|b", v[0..3]);
+}
+
+test "append stream: nhiều chunk ghi vào cùng một lần gọi, đếm đúng và kết thúc bằng C" {
+    const gpa = std.testing.allocator;
+    var srv = try Server.open(gpa, ":memory:", "tok");
+    defer srv.close();
+    _ = c.duckdb_query(srv.wconn, "CREATE SCHEMA s", null);
+    _ = c.duckdb_query(srv.wconn, "CREATE TABLE s.t(id BIGINT, v VARCHAR)", null);
+    const lfd = try listen(19511);
+    defer _ = c.close(lfd);
+    const th = try std.Thread.spawn(.{}, serveThread, .{ &srv, lfd, @as(usize, 1) });
+
+    const fd = try wire.connectTcp(.{ 127, 0, 0, 1 }, 19511);
+    defer _ = c.close(fd);
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(gpa);
+    try wire.encodeAppendStreamHeader(gpa, &hdr, "tok", "s", "t", 2, false, &.{ 0, 0 });
+    try wire.writeAll(fd, hdr.items);
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(gpa);
+    const r1 = [_][]const ?[]const u8{ &.{ "1", "a" }, &.{ "2", null } };
+    try wire.encodeRowsFrame(gpa, &payload, 2, &r1);
+    try wire.writeFrame(fd, wire.frame_rows, payload.items);
+    const r2 = [_][]const ?[]const u8{&.{ "3", "c" }};
+    try wire.encodeRowsFrame(gpa, &payload, 2, &r2);
+    try wire.writeFrame(fd, wire.frame_rows, payload.items);
+    try wire.writeFrame(fd, wire.frame_end, &.{});
+    var f = try wire.readFrame(gpa, fd);
+    defer f.deinit();
+    th.join();
+    try std.testing.expectEqual(wire.frame_end, f.kind);
+    try std.testing.expectEqual(@as(u64, 3), std.mem.readInt(u64, f.payload[0..8], .big));
+    const cnt = try sqlCount(&srv, gpa, "SELECT count(*) FROM s.t WHERE v IS NULL");
+    defer gpa.free(cnt);
+    try std.testing.expectEqualStrings("1", cnt);
 }

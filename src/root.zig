@@ -12,7 +12,6 @@ pub const relay = @import("relay.zig");
 pub const bootstrap = @import("bootstrap.zig");
 pub const pipeline = @import("pipeline.zig");
 pub const route = @import("route.zig");
-pub const queue = @import("queue.zig");
 pub const bus = @import("bus.zig");
 pub const walfeed = @import("walfeed.zig");
 pub const ack = @import("ack.zig");

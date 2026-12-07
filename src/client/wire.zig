@@ -7,6 +7,9 @@ pub const op_query: u8 = 1;
 pub const op_stream: u8 = 2;
 pub const op_append: u8 = 3;
 pub const op_append_upsert: u8 = 4;
+pub const op_append_stream: u8 = 5;
+pub const op_append_stream_upsert: u8 = 6;
+pub const frame_rows: u8 = 'R';
 pub const frame_batch: u8 = 'B';
 pub const frame_end: u8 = 'C';
 pub const frame_err: u8 = 'E';
@@ -152,6 +155,8 @@ pub const Request = struct {
     oids: []u32,
     typmods: []i32,
     block: ?Block = null,
+    stream_kinds: []u8 = &.{},
+    stream_ncols: usize = 0,
 
     pub fn deinit(self: *Request) void {
         self.gpa.free(self.token);
@@ -159,13 +164,83 @@ pub const Request = struct {
         self.gpa.free(self.oids);
         self.gpa.free(self.typmods);
         if (self.block) |*b| b.deinit();
+        if (self.stream_kinds.len > 0) self.gpa.free(self.stream_kinds);
     }
 };
+
+pub fn isAppendStreamOp(op: u8) bool {
+    return op == op_append_stream or op == op_append_stream_upsert;
+}
+
+pub fn encodeAppendStreamHeader(gpa: Allocator, list: *std.ArrayList(u8), token: []const u8, schema: []const u8, table: []const u8, ncols: usize, upsert: bool, kinds: []const u8) Error!void {
+    if (token.len > std.math.maxInt(u16) or ncols > std.math.maxInt(u16)) return error.Protocol;
+    if (kinds.len != ncols) return error.Protocol;
+    const target_len = schema.len + 1 + table.len;
+    if (target_len > max_frame) return error.Protocol;
+    try list.append(gpa, version);
+    try list.append(gpa, if (upsert) op_append_stream_upsert else op_append_stream);
+    try putU16(list, gpa, @intCast(token.len));
+    try list.appendSlice(gpa, token);
+    try putU32(list, gpa, @intCast(target_len));
+    try list.appendSlice(gpa, schema);
+    try list.append(gpa, 0);
+    try list.appendSlice(gpa, table);
+    try putU16(list, gpa, @intCast(ncols));
+    try list.appendSlice(gpa, kinds);
+}
+
+/// Mã hóa một chunk dòng (frame `R`): số dòng rồi các ô, cùng cách mã hóa với thân của append.
+pub fn encodeRowsFrame(gpa: Allocator, list: *std.ArrayList(u8), ncols: usize, rows: []const []const ?[]const u8) Error!void {
+    list.clearRetainingCapacity();
+    try putU32(list, gpa, @intCast(rows.len));
+    for (rows) |row| {
+        if (row.len != ncols) return error.Protocol;
+        for (row) |cell| {
+            if (cell) |s| {
+                if (s.len > max_frame) return error.Protocol;
+                try putU32(list, gpa, @intCast(s.len));
+                try list.appendSlice(gpa, s);
+            } else {
+                try putU32(list, gpa, std.math.maxInt(u32));
+            }
+        }
+    }
+    if (list.items.len > max_frame) return error.Protocol;
+}
+
+/// Giải mã một frame `R` của append stream thành Block; `kinds` và `ncols` lấy từ header.
+/// Block nhận quyền sở hữu `payload`.
+pub fn decodeRowsFrame(gpa: Allocator, payload: []u8, ncols: usize, kinds: []const u8) Error!Block {
+    errdefer gpa.free(payload);
+    if (payload.len < 4) return error.Protocol;
+    const nrows: usize = std.mem.readInt(u32, payload[0..4], .big);
+    const total = ncols * nrows;
+    if (total > max_frame) return error.Protocol;
+    const owned_kinds = try gpa.dupe(u8, kinds);
+    errdefer gpa.free(owned_kinds);
+    const cells = try gpa.alloc(?[]const u8, total);
+    errdefer gpa.free(cells);
+    var pos: usize = 4;
+    for (cells) |*slot| {
+        if (pos + 4 > payload.len) return error.Protocol;
+        const n = std.mem.readInt(u32, payload[pos..][0..4], .big);
+        pos += 4;
+        if (n == std.math.maxInt(u32)) {
+            slot.* = null;
+            continue;
+        }
+        if (n > payload.len - pos) return error.Protocol;
+        slot.* = payload[pos .. pos + n];
+        pos += n;
+    }
+    if (pos != payload.len) return error.Protocol;
+    return .{ .gpa = gpa, .ncols = ncols, .nrows = nrows, .kinds = owned_kinds, .data = payload, .cells = cells };
+}
 
 pub fn readRequest(gpa: Allocator, fd: c_int) Error!Request {
     var head: [4]u8 = undefined;
     try readAll(fd, &head);
-    if (head[0] != version or (head[1] != op_query and head[1] != op_stream and head[1] != op_append and head[1] != op_append_upsert)) return error.Protocol;
+    if (head[0] != version or (head[1] != op_query and head[1] != op_stream and head[1] != op_append and head[1] != op_append_upsert and !isAppendStreamOp(head[1]))) return error.Protocol;
     const tl = std.mem.readInt(u16, head[2..4], .big);
     const token = try gpa.alloc(u8, tl);
     errdefer gpa.free(token);
@@ -179,6 +254,17 @@ pub fn readRequest(gpa: Allocator, fd: c_int) Error!Request {
     try readAll(fd, sql);
     var req = Request{ .gpa = gpa, .op = head[1], .token = token, .sql = sql, .oids = &.{}, .typmods = &.{} };
     errdefer req.deinit();
+    if (isAppendStreamOp(head[1])) {
+        var nc_buf: [2]u8 = undefined;
+        try readAll(fd, &nc_buf);
+        const ncols: usize = std.mem.readInt(u16, &nc_buf, .big);
+        const kinds = try gpa.alloc(u8, ncols);
+        errdefer gpa.free(kinds);
+        try readAll(fd, kinds);
+        req.stream_kinds = kinds;
+        req.stream_ncols = ncols;
+        return req;
+    }
     if (head[1] == op_append or head[1] == op_append_upsert) {
         var nc_buf: [2]u8 = undefined;
         try readAll(fd, &nc_buf);

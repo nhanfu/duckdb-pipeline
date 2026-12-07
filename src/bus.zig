@@ -1,16 +1,21 @@
 const std = @import("std");
 const c = @import("c");
 const ack = @import("ack.zig");
-const queue = @import("queue.zig");
 const control = @import("control.zig");
 const sync = @import("sync.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_id = 96;
 
+pub const Entry = struct {
+    id: []const u8,
+    lsn: u64,
+    msg: []const u8,
+};
+
 pub const control_sql = control.control_sql;
 
-pub const Error = error{ ControlDown, QueueDown, OutOfMemory, OpenFailed };
+pub const Error = error{ ControlDown, OutOfMemory };
 
 const NodeRec = struct {
     name: []u8,
@@ -20,26 +25,20 @@ const NodeRec = struct {
     removed: bool = false,
 };
 
-/// Trạng thái chia sẻ giữa relay và các thread node.
-/// `mu` bảo vệ: nodes, safe, confirmed, gen, ctl. Queue có khóa riêng cho segment và rels.
-/// Thứ tự khóa: Bus.mu rồi mới tới Queue.mu; Queue không bao giờ gọi ngược lại Bus.
-/// Chỉ relay được gọi push, flush, setRel, trim; node chỉ gọi report, readAfter (qua NodeBus), loadRel.
+/// Trạng thái điều phối giữa relay và các thread node: registry node, cờ removed, control và đánh thức.
+/// `mu` bảo vệ: nodes, gen, ctl.
 pub const Bus = struct {
     gpa: Allocator,
-    q: queue.Queue,
     mu: sync.Mutex,
     cv: sync.Cond,
     gen: u64 = 0,
     nodes: std.ArrayList(NodeRec) = .empty,
-    safe: u64 = 0,
-    confirmed: u64 = 0,
     timeout_ms: i64 = 30_000,
     ctl: control.Control,
 
-    pub fn init(gpa: Allocator, queue_path: [:0]const u8) Error!Bus {
+    pub fn init(gpa: Allocator) Bus {
         return .{
             .gpa = gpa,
-            .q = queue.Queue.open(gpa, queue_path) catch return error.OpenFailed,
             .mu = sync.Mutex.init(),
             .cv = sync.Cond.init(),
             .ctl = .{ .gpa = gpa },
@@ -50,7 +49,6 @@ pub const Bus = struct {
         for (self.nodes.items) |n| self.gpa.free(n.name);
         self.nodes.deinit(self.gpa);
         self.ctl.deinit();
-        self.q.deinit();
         self.cv.deinit();
         self.mu.deinit();
     }
@@ -62,8 +60,7 @@ pub const Bus = struct {
     }
 
     pub fn errorMessage(self: *const Bus) []const u8 {
-        if (self.ctl.errorMessage().len > 0) return self.ctl.errorMessage();
-        return self.q.errorMessage();
+        return self.ctl.errorMessage();
     }
 
     /// Gọi khi đang giữ `mu`.
@@ -86,7 +83,7 @@ pub const Bus = struct {
         self.cv.broadcast();
     }
 
-    /// Đánh thức mọi thread node đang chờ. Relay gọi sau mỗi lần commit hoặc đổi safe.
+    /// Đánh thức mọi thread node đang chờ. Relay gọi khi có việc mới cho node.
     pub fn wake(self: *Bus) void {
         self.mu.lock();
         defer self.mu.unlock();
@@ -105,42 +102,6 @@ pub const Bus = struct {
         defer self.mu.unlock();
         if (self.gen != seen) return;
         self.cv.timedWait(&self.mu, timeout_ms);
-    }
-
-    pub fn push(self: *Bus, lsn: u64, msg: []const u8) Error!void {
-        self.q.append(lsn, msg) catch |e| return mapQueue(e);
-    }
-
-    pub fn setRel(self: *Bus, oid: u32, raw: []const u8) Error!void {
-        self.q.setRel(oid, raw) catch |e| return mapQueue(e);
-    }
-
-    pub fn flush(self: *Bus) Error!void {
-        self.q.commit() catch |e| return mapQueue(e);
-        self.wake();
-    }
-
-    pub fn flushIfFull(self: *Bus) Error!void {
-        const before = self.q.unflushed();
-        self.q.commitIfFull() catch |e| return mapQueue(e);
-        if (self.q.unflushed() != before) self.wake();
-    }
-
-    pub fn unflushed(self: *const Bus) usize {
-        return self.q.unflushed();
-    }
-
-    pub fn setSafe(self: *Bus, lsn: u64) void {
-        self.mu.lock();
-        defer self.mu.unlock();
-        self.safe = lsn;
-        self.wakeLocked();
-    }
-
-    pub fn safeLsn(self: *Bus) u64 {
-        self.mu.lock();
-        defer self.mu.unlock();
-        return self.safe;
     }
 
     pub fn readNodes(self: *Bus, a: Allocator) Error![]ack.NodeState {
@@ -172,13 +133,6 @@ pub const Bus = struct {
         try self.ctl.setFlag(name, true);
     }
 
-    pub fn setConfirmed(self: *Bus, lsn: u64) Error!void {
-        self.mu.lock();
-        defer self.mu.unlock();
-        self.confirmed = lsn;
-        try self.ctl.setConfirmed(lsn);
-    }
-
     pub fn syncControl(self: *Bus) Error!void {
         self.mu.lock();
         defer self.mu.unlock();
@@ -193,29 +147,10 @@ pub const Bus = struct {
         }
     }
 
-    pub fn trim(self: *Bus, now_ms: i64) Error!void {
-        const upto = blk: {
-            self.mu.lock();
-            defer self.mu.unlock();
-            var min: ?u64 = null;
-            for (self.nodes.items) |n| {
-                if (n.removed or now_ms - n.seen_ms > self.timeout_ms) continue;
-                min = if (min) |m| @min(m, n.pos) else n.pos;
-            }
-            break :blk min orelse return;
-        };
-        if (upto == 0) return;
-        self.q.trimBefore(upto) catch |e| return mapQueue(e);
-    }
-
     fn seqOf(self: *const Bus, id: []const u8) u64 {
+        _ = self;
         const dash = std.mem.lastIndexOfScalar(u8, id, '-') orelse return 0;
-        if (!std.mem.eql(u8, id[0..dash], &self.q.epochHex())) return 0;
         return std.fmt.parseInt(u64, id[dash + 1 ..], 10) catch 0;
-    }
-
-    pub fn loadRel(self: *Bus, oid: u32) ?[]const u8 {
-        return self.q.loadRel(oid) catch null;
     }
 
     pub fn isRemoved(self: *Bus, name: []const u8) bool {
@@ -245,94 +180,9 @@ pub const Bus = struct {
     }
 };
 
-/// Góc nhìn của một node: queue đọc riêng (con trỏ, bộ đệm) và các thao tác chia sẻ qua Bus.
-pub const NodeBus = struct {
-    bus: *Bus,
-    reader: queue.Reader,
-
-    pub fn init(bus: *Bus) NodeBus {
-        return .{ .bus = bus, .reader = bus.q.reader() };
-    }
-
-    pub fn deinit(self: *NodeBus) void {
-        self.reader.deinit();
-    }
-
-    pub fn safeLsn(self: *NodeBus) u64 {
-        return self.bus.safeLsn();
-    }
-
-    pub fn readAfter(self: *NodeBus, id: []const u8, count: usize) Error![]queue.Entry {
-        return self.reader.readAfter(self.bus.seqOf(id), count) catch |e| return mapQueue(e);
-    }
-
-    pub fn report(self: *NodeBus, name: []const u8, lsn: u64, pos_id: []const u8, now_ms: i64) Error!void {
-        return self.bus.report(name, lsn, pos_id, now_ms);
-    }
-
-    pub fn loadRel(self: *NodeBus, oid: u32) ?[]const u8 {
-        return self.bus.loadRel(oid);
-    }
-};
-
-fn mapQueue(e: queue.Error) Error {
-    return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.OpenFailed => error.OpenFailed,
-        error.QueryFailed => error.QueueDown,
-    };
-}
-
-fn openTestBus(a: Allocator, dir: [:0]const u8) !Bus {
-    queue.removeTree(a, dir);
-    return Bus.init(a, dir);
-}
-
-test "bus: cắt theo node chậm nhất, bỏ node hết hạn" {
+test "bus cờ removed" {
     const a = std.testing.allocator;
-    var b = try openTestBus(a, "/tmp/duck_bus_test");
-    defer b.deinit();
-    b.timeout_ms = 1000;
-    try b.push(10, "m1");
-    try b.flush();
-    try b.push(20, "m2");
-    try b.flush();
-    try b.push(30, "m3");
-    try b.flush();
-    try std.testing.expectEqual(@as(usize, 3), b.q.backlog());
-    const epoch = b.q.epochHex();
-    var id1: [96]u8 = undefined;
-    var id3: [96]u8 = undefined;
-    const pos1 = try std.fmt.bufPrint(&id1, "{s}-1", .{epoch[0..]});
-    const pos3 = try std.fmt.bufPrint(&id3, "{s}-3", .{epoch[0..]});
-    try b.report("slow", 10, pos1, 100);
-    try b.trim(100);
-    try std.testing.expectEqual(@as(usize, 2), b.q.backlog());
-    try b.report("fast", 30, pos3, 150);
-    try b.trim(150);
-    try std.testing.expectEqual(@as(usize, 2), b.q.backlog());
-    try b.report("fast", 30, pos3, 4900);
-    try b.trim(4900);
-    try std.testing.expectEqual(@as(usize, 0), b.q.backlog());
-}
-
-test "id từ epoch khác bị coi là đọc từ đầu" {
-    const a = std.testing.allocator;
-    var b = try openTestBus(a, "/tmp/duck_bus_test");
-    defer b.deinit();
-    try b.push(10, "m1");
-    try b.flush();
-    try std.testing.expectEqual(@as(u64, 0), b.seqOf("abc-5"));
-    try std.testing.expectEqual(@as(u64, 0), b.seqOf("0-0"));
-    const epoch = b.q.epochHex();
-    var id: [96]u8 = undefined;
-    const cur = try std.fmt.bufPrint(&id, "{s}-7", .{epoch[0..]});
-    try std.testing.expectEqual(@as(u64, 7), b.seqOf(cur));
-}
-
-test "bus cờ removed và điểm xác nhận" {
-    const a = std.testing.allocator;
-    var b = try openTestBus(a, "/tmp/duck_bus_test");
+    var b = Bus.init(a);
     defer b.deinit();
     try b.report("n1", 100, "0-0", 1000);
     try b.report("n2", 50, "0-0", 900);
@@ -347,8 +197,6 @@ test "bus cờ removed và điểm xác nhận" {
         a.free(nodes);
     }
     try std.testing.expectEqual(@as(usize, 2), nodes.len);
-    try b.setConfirmed(77);
-    try std.testing.expectEqual(@as(u64, 77), b.confirmed);
 }
 
 fn wallMs() i64 {
@@ -359,7 +207,7 @@ fn wallMs() i64 {
 
 test "heartbeat từ thread riêng: node ngừng báo thì hết hạn, node còn báo thì không" {
     const a = std.testing.allocator;
-    var b = try openTestBus(a, "/tmp/duck_bus_hb");
+    var b = Bus.init(a);
     defer b.deinit();
     const Beat = struct {
         fn run(bus: *Bus, name: []const u8, stop: *std.atomic.Value(bool)) void {

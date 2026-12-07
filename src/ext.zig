@@ -145,8 +145,6 @@ const LoopCfg = struct {
             .pg_conninfo = try copy.conninfo(a),
             .slot = try a.dupe(u8, gucStr(Guc.slot, "duck_slot")),
             .publication = try a.dupe(u8, gucStr(Guc.publication, "duck_pub")),
-            .wal = copy.queue_mode == .wal,
-            .queue_path = try a.dupeSentinel(u8, if (copy.queue_mode == .wal) "" else (copy.queue_path orelse return error.QueuePathRequired), 0),
             .node_timeout_ms = @as(i64, copy.node_timeout_s) * 1000,
         };
         return self;
@@ -192,17 +190,14 @@ fn relayLoop() !void {
         if (r.publication_changed) logf(LOG, "duck relay: đã cập nhật publication theo cấu hình", .{});
         if (r.nodes_marked) logf(LOG, "duck relay: phạm vi đổi, các node sẽ dựng lại từ snapshot", .{});
     }
-    var drv: ?*pipeline.RelayDriver = null;
-    if (!cfg.wal) {
-        var buf: [600]u8 = undefined;
-        const repl = std.fmt.bufPrint(&buf, "{s} replication=database\x00", .{cfg.pg_conninfo}) catch return error.NoSpaceLeft;
-        drv = try pipeline.RelayDriver.open(gpa, cfg, repl[0 .. repl.len - 1 :0]);
-    }
-    defer if (drv) |d| d.close();
+    var bus = core.bus.Bus.init(gpa);
+    defer bus.deinit();
+    try bus.attachControl(cfg.pg_conninfo);
+    bus.timeout_ms = cfg.node_timeout_ms;
 
     const runners = try gpa.alloc(pipeline.NodeRunner, lc.nodes.len);
     defer gpa.free(runners);
-    for (lc.nodes, 0..) |n, i| runners[i] = pipeline.NodeRunner.init(gpa, cfg, n, if (drv) |d| &d.bus else null);
+    for (lc.nodes, 0..) |n, i| runners[i] = pipeline.NodeRunner.init(gpa, cfg, n, &bus);
     g_runners = runners;
     defer {
         g_runners = null;
@@ -216,19 +211,14 @@ fn relayLoop() !void {
         logf(LOG, "duck relay: đã dừng {d} node sau {d} ms", .{ runners.len, relay.nowMs() - t0 });
     }
     for (runners) |*r| try r.start();
-    const qdesc: []const u8 = if (cfg.wal) "wal (mỗi node một slot)" else cfg.queue_path;
-    logf(LOG, "duck relay: đang đọc slot {s}, {d} node, hàng đợi {s}", .{ cfg.slot, lc.nodes.len, qdesc });
+    logf(LOG, "duck relay: {d} node, mỗi node đọc slot {s}_<node>", .{ lc.nodes.len, cfg.slot });
 
+    var last_expire: i64 = 0;
     while (true) {
         const now = relay.nowMs();
-        var got = false;
-        if (drv) |d| {
-            got = d.pump(now, 1000) catch |e| {
-                logf(WARNING, "duck relay: {s} (bus: {s}; pg: {s})", .{ @errorName(e), d.bus.errorMessage(), d.sess.errorMessage() });
-                return e;
-            };
-            const pumped = relay.nowMs() - now;
-            if (pumped > 2000) logf(WARNING, "duck relay: pump mất {d} ms", .{pumped});
+        if (now - last_expire >= 1000) {
+            last_expire = now;
+            pipeline.expireNodes(gpa, &bus, now, cfg.node_timeout_ms) catch |e| logf(WARNING, "duck relay: kiểm tra node lỗi: {s} ({s})", .{ @errorName(e), bus.errorMessage() });
         }
         for (runners) |*r| {
             if (r.takeFailure()) |f| {
@@ -236,7 +226,7 @@ fn relayLoop() !void {
                 if (f.bus_down) return error.BusDown;
             }
         }
-        _ = duck_c_wait(if (got) -1 else if (drv) |d| d.socket() else -1, if (got) 0 else 50);
+        _ = duck_c_wait(-1, 50);
         if (!enabled() or lc.stale()) {
             logf(LOG, "duck relay: cấu hình đổi (thế hệ {d}), dựng lại vòng relay", .{duck_c_guc_int(Guc.config_gen)});
             return;

@@ -638,7 +638,7 @@ test "stream từ node: batch DataRow đúng, bool thành t/f, NULL là -1" {
     const gpa = std.testing.allocator;
     var srv = try nodesrv.Server.open(gpa, ":memory:", "tokn");
     defer srv.close();
-    _ = c.duckdb_query(srv.conn, "CREATE SCHEMA public", null);
+    _ = c.duckdb_query(srv.wconn, "CREATE SCHEMA public", null);
     const lfd = try nodesrv.listen(19504);
     defer _ = c.close(lfd);
     const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 3) });
@@ -688,7 +688,7 @@ test "stream từ node: lỗi SQL và lệch số cột đều báo lỗi" {
     const gpa = std.testing.allocator;
     var srv = try nodesrv.Server.open(gpa, ":memory:", "tokn");
     defer srv.close();
-    _ = c.duckdb_query(srv.conn, "CREATE SCHEMA public", null);
+    _ = c.duckdb_query(srv.wconn, "CREATE SCHEMA public", null);
     const lfd = try nodesrv.listen(19505);
     defer _ = c.close(lfd);
     const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 4) });
@@ -768,7 +768,7 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
     const gpa = std.testing.allocator;
     var srv = try nodesrv.Server.open(gpa, ":memory:", "tokn");
     defer srv.close();
-    _ = c.duckdb_query(srv.conn, "CREATE SCHEMA main", null);
+    _ = c.duckdb_query(srv.wconn, "CREATE SCHEMA main", null);
     const lfd = try nodesrv.listen(19506);
     defer _ = c.close(lfd);
     const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 21) });
@@ -807,12 +807,12 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
     r2.deinit();
 }
 
-test "node từ xa: chunk mở transaction, đọc bị từ chối khi đang mở, commit chunk cuối ghi offset" {
+test "node từ xa: chunk mở transaction, đọc không bị chặn và chỉ thấy dữ liệu đã commit" {
     const nodesrv = @import("../nodesrv.zig");
     const gpa = std.testing.allocator;
     var srv = try nodesrv.Server.open(gpa, ":memory:", "tokn");
     defer srv.close();
-    _ = c.duckdb_query(srv.conn, "CREATE SCHEMA main", null);
+    _ = c.duckdb_query(srv.wconn, "CREATE SCHEMA main", null);
     const lfd = try nodesrv.listen(19507);
     defer _ = c.close(lfd);
     const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 15) });
@@ -824,7 +824,11 @@ test "node từ xa: chunk mở transaction, đọc bị từ chối khi đang m�
     try n.exec("CREATE TABLE main.t(id INTEGER PRIMARY KEY, v VARCHAR)");
     try n.applyPart(&.{"INSERT INTO main.t VALUES (1, 'a')"}, &.{}, true, false, 0, "");
     var r: ResultT = .{};
-    try std.testing.expectError(error.QueryFailed, n.run("SELECT count(*) FROM main.t", &r));
+    try n.run("SELECT count(*)::VARCHAR FROM main.t", &r);
+    const seen = r.text(0, 0).?;
+    try std.testing.expectEqualStrings("0", seen);
+    r.freeText(seen);
+    r.deinit();
     try n.applyPart(&.{"INSERT INTO main.t VALUES (2, 'b')"}, &.{}, false, true, 77, "9-9");
     const off = try n.readOffset();
     try std.testing.expectEqual(@as(u64, 77), off.lsn);

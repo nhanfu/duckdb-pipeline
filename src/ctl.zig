@@ -174,15 +174,7 @@ pub const Ctl = struct {
                 try o.writeAll(")\n");
             } else try o.print("  schema   : {s} (tất cả bảng)\n", .{s.name});
         }
-        if (app.nodes.len > 1) {
-            if (app.queue_mode == .wal) {
-                try o.writeAll("  queue    : wal (mỗi node một slot)\n");
-            } else {
-                try o.print("  queue    : {s}\n", .{app.queue_path orelse "(thiếu queue.path)"});
-            }
-        } else {
-            try o.writeAll("  queue    : không dùng (một node)\n");
-        }
+        if (app.nodes.len > 1) try o.writeAll("  luồng    : WAL, mỗi node một slot\n");
         for (app.nodes) |n| try o.print("  node     : {s} -> {s}\n", .{ n.name, n.uri });
         if (app.nodes.len == 0) try o.writeAll("  node     : (chưa khai báo)\n");
     }
@@ -404,7 +396,7 @@ fn writeTmp(path: [:0]const u8, text: []const u8) !void {
 
 test "check: file hợp lệ và không hợp lệ" {
     const a = std.testing.allocator;
-    try writeTmp("/tmp/duck_ctl_ok.yaml", "queue:\n  path: /tmp/duck_ctl_queue\nreplicate:\n  database: app\n  schemas: [public]\nnodes:\n  - { name: n1, uri: \"node:h:1\" }\n");
+    try writeTmp("/tmp/duck_ctl_ok.yaml", "replicate:\n  database: app\n  schemas: [public]\nnodes:\n  - { name: n1, uri: \"node:h:1\" }\n");
     try writeTmp("/tmp/duck_ctl_bad.yaml", "replicate:\n  database: app\n");
     defer _ = c.unlink("/tmp/duck_ctl_ok.yaml");
     defer _ = c.unlink("/tmp/duck_ctl_bad.yaml");

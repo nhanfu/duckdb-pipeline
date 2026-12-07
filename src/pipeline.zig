@@ -5,7 +5,6 @@ const config = @import("config.zig");
 const relay = @import("relay.zig");
 const dispatcher = @import("dispatcher.zig");
 const bootstrap = @import("bootstrap.zig");
-const queue_mod = @import("queue.zig");
 const sync = @import("sync.zig");
 const node_mod = @import("client/node.zig");
 const bus_mod = @import("bus.zig");
@@ -16,107 +15,22 @@ pub const Config = struct {
     pg_conninfo: [:0]const u8 = "dbname=postgres",
     slot: []const u8 = "duck_slot",
     publication: []const u8 = "duck_pub",
-    queue_path: [:0]const u8,
-    wal: bool = false,
     node_timeout_ms: i64 = 30_000,
     io_timeout_ms: u32 = 5_000,
 };
 
-pub const RelayDriver = struct {
-    gpa: Allocator,
-    cfg: Config,
-    bus: bus_mod.Bus,
-    sess: relay.Session,
-    r: relay.Relay(bus_mod.Bus),
-    last_sync_ms: i64 = 0,
-    last_safe_ms: i64 = 0,
-    last_safe: u64 = 0,
-    sync_every_ms: i64 = 1000,
-    want_reply: bool = false,
-
-    pub fn open(gpa: Allocator, cfg: Config, repl_conninfo: [:0]const u8) !*RelayDriver {
-        const self = try gpa.create(RelayDriver);
-        errdefer gpa.destroy(self);
-        self.gpa = gpa;
-        self.cfg = cfg;
-        self.bus = try bus_mod.Bus.init(gpa, cfg.queue_path);
-        errdefer self.bus.deinit();
-        self.bus.timeout_ms = cfg.node_timeout_ms;
-        try self.bus.attachControl(cfg.pg_conninfo);
-        self.bus.setSafe(0);
-        self.sess = try relay.Session.connect(repl_conninfo);
-        errdefer self.sess.close();
-        try self.sess.ensureSlot(cfg.slot);
-        try self.sess.start(cfg.slot, cfg.publication);
-        self.r = relay.Relay(bus_mod.Bus).init(&self.bus);
-        self.last_sync_ms = 0;
-        self.last_safe_ms = 0;
-        self.last_safe = 0;
-        self.sync_every_ms = 1000;
-        self.want_reply = false;
-        return self;
+/// Đánh dấu removed cho node không báo tiến độ quá `timeout_ms`, rồi ghi trạng thái ra control.
+pub fn expireNodes(a: Allocator, bus: *bus_mod.Bus, now_ms: i64, timeout_ms: i64) !void {
+    const nodes = try bus.readNodes(a);
+    defer {
+        bus_mod.Bus.freeNodes(a, nodes);
+        a.free(nodes);
     }
-
-    pub fn close(self: *RelayDriver) void {
-        self.sess.close();
-        self.bus.deinit();
-        self.gpa.destroy(self);
-    }
-
-    pub fn socket(self: *const RelayDriver) c_int {
-        return self.sess.socket();
-    }
-
-    pub fn pump(self: *RelayDriver, now_ms: i64, max_msgs: usize) !bool {
-        var got = false;
-        var i: usize = 0;
-        while (i < max_msgs) : (i += 1) {
-            switch (try self.sess.next()) {
-                .data => |d| {
-                    got = true;
-                    if (try self.r.handle(d)) self.want_reply = true;
-                },
-                .none => break,
-                .ended => return error.StreamEnded,
-            }
-        }
-        try self.r.flushBus();
-        if (self.r.safePoint()) |sp| {
-            if (sp > self.last_safe and now_ms - self.last_safe_ms >= 50) {
-                self.bus.setSafe(sp);
-                self.last_safe = sp;
-                self.last_safe_ms = now_ms;
-            }
-        }
-        if (self.want_reply or now_ms - self.last_sync_ms >= self.sync_every_ms) {
-            try self.sync(now_ms);
-            self.want_reply = false;
-        }
-        return got;
-    }
-
-    pub fn sync(self: *RelayDriver, now_ms: i64) !void {
-        self.last_sync_ms = now_ms;
-        const a = self.gpa;
-        const nodes = try self.bus.readNodes(a);
-        defer {
-            bus_mod.Bus.freeNodes(a, nodes);
-            a.free(nodes);
-        }
-        var exp: [64]usize = undefined;
-        const n = ack.expired(nodes, now_ms, self.cfg.node_timeout_ms, &exp);
-        for (exp[0..n]) |idx| {
-            try self.bus.markRemoved(nodes[idx].name);
-            nodes[idx].removed = true;
-        }
-        const before = self.r.confirmed;
-        const lsn = self.r.confirmable(nodes, now_ms, self.cfg.node_timeout_ms);
-        if (lsn != before) try self.bus.setConfirmed(lsn);
-        try self.sess.sendStatus(lsn, false);
-        try self.bus.syncControl();
-        try self.bus.trim(now_ms);
-    }
-};
+    var exp: [64]usize = undefined;
+    const n = ack.expired(nodes, now_ms, timeout_ms, &exp);
+    for (exp[0..n]) |idx| try bus.markRemoved(nodes[idx].name);
+    try bus.syncControl();
+}
 
 pub const Report = struct {
     bus: ?*bus_mod.Bus,
@@ -133,56 +47,16 @@ fn beat(ctx: ?*anyopaque) error{Cancelled}!void {
 
 pub const Failure = struct { msg: [200]u8, len: usize, bus_down: bool };
 
-pub const Transport = union(enum) {
-    file: bus_mod.NodeBus,
-    wal: *walfeed.Feed,
-
-    fn deinit(self: *Transport) void {
-        switch (self.*) {
-            .file => |*nb| nb.deinit(),
-            .wal => |f| f.close(),
-        }
-    }
-
-    pub fn safeLsn(self: *Transport) u64 {
-        return switch (self.*) {
-            .file => |*nb| nb.safeLsn(),
-            .wal => |f| f.safeLsn(),
-        };
-    }
-
-    pub fn readAfter(self: *Transport, id: []const u8, count: usize) ![]queue_mod.Entry {
-        return switch (self.*) {
-            .file => |*nb| nb.readAfter(id, count),
-            .wal => |f| f.readAfter(id, count),
-        };
-    }
-
-    pub fn loadRel(self: *Transport, oid: u32) ?[]const u8 {
-        return switch (self.*) {
-            .file => |*nb| nb.loadRel(oid),
-            .wal => |f| f.loadRel(oid),
-        };
-    }
-
-    pub fn report(self: *Transport, name: []const u8, lsn: u64, pos_id: []const u8, now_ms: i64) !void {
-        switch (self.*) {
-            .file => |*nb| try nb.report(name, lsn, pos_id, now_ms),
-            .wal => |f| try f.report(lsn),
-        }
-    }
-};
-
-/// Một node chạy trên thread riêng: bootstrap, áp dụng queue, heartbeat.
+/// Một node chạy trên thread riêng: bootstrap, áp dụng thay đổi từ WAL, heartbeat.
 /// Thread relay không gọi các hàm của node; chỉ start, stop và takeFailure.
 pub const NodeRunner = struct {
-    const W = dispatcher.Worker(Transport, node_mod.Node);
+    const W = dispatcher.Worker(walfeed.Feed, node_mod.Node);
 
     gpa: Allocator,
     cfg: Config,
     spec: config.Node,
     bus: ?*bus_mod.Bus,
-    nb: ?Transport = null,
+    nb: ?*walfeed.Feed = null,
     nd: ?*node_mod.Node = null,
     worker: ?W = null,
     thread: ?std.Thread = null,
@@ -249,7 +123,7 @@ pub const NodeRunner = struct {
     fn teardown(self: *NodeRunner) void {
         if (self.worker) |*w| w.deinit();
         self.worker = null;
-        if (self.nb) |*t| t.deinit();
+        if (self.nb) |f| f.close();
         self.nb = null;
         if (self.nd) |n| {
             n.close();
@@ -260,7 +134,7 @@ pub const NodeRunner = struct {
 
     pub fn isBusError(e: anyerror) bool {
         return switch (e) {
-            error.ControlDown, error.QueueDown, error.OpenFailed => true,
+            error.ControlDown => true,
             else => false,
         };
     }
@@ -304,7 +178,9 @@ pub const NodeRunner = struct {
         try nd.ensureOffsetTable();
         const off = try nd.readOffset();
         const removed = if (self.bus) |b| b.isRemoved(self.spec.name) else false;
-        if (self.cfg.wal) self.nb = .{ .wal = try walfeed.Feed.open(self.gpa, self.cfg.pg_conninfo, self.cfg.slot, self.spec.name) };
+        const feed = try walfeed.Feed.open(self.gpa, self.cfg.pg_conninfo, self.cfg.slot, self.spec.name);
+        feed.bus = self.bus;
+        self.nb = feed;
         if (off.streamId().len == 0 or removed) {
             if (self.bus) |b| {
                 try b.report(self.spec.name, 0, "0-0", now_ms);
@@ -315,12 +191,8 @@ pub const NodeRunner = struct {
             self.bootstraps += 1;
         }
         self.nd = nd;
-        if (self.cfg.wal) {
-            try self.nb.?.wal.start(self.cfg.publication);
-        } else {
-            self.nb = .{ .file = bus_mod.NodeBus.init(self.bus.?) };
-        }
-        self.worker = W.init(self.gpa, self.spec.name, &self.nb.?, nd, nd.sqlCatalog());
+        try self.nb.?.start(self.cfg.publication);
+        self.worker = W.init(self.gpa, self.spec.name, self.nb.?, nd, nd.sqlCatalog());
         self.worker.?.clock = relay.nowMs;
         try self.worker.?.resync();
     }
@@ -358,7 +230,6 @@ pub const NodeRunner = struct {
 };
 
 test "isBusError phân biệt lỗi bus với lỗi node" {
-    try std.testing.expect(NodeRunner.isBusError(error.QueueDown));
     try std.testing.expect(NodeRunner.isBusError(error.ControlDown));
     try std.testing.expect(!NodeRunner.isBusError(error.QueryFailed));
     try std.testing.expect(!NodeRunner.isBusError(error.Timeout));
@@ -387,7 +258,7 @@ fn nodeScalar(nd: *node_mod.Node, sql: []const u8, buf: []u8) ![]const u8 {
 }
 
 const E2E = struct {
-    rd: *RelayDriver,
+    bus: *bus_mod.Bus,
     runner: NodeRunner,
     t: i64 = 1_000_000,
 
@@ -396,13 +267,17 @@ const E2E = struct {
         var i: usize = 0;
         while (i < rounds and idle < 6) : (i += 1) {
             self.t += 1100;
-            const a = try self.rd.pump(self.t, 1000);
-            try self.rd.r.flushBus();
-            const b = self.runner.tick(self.t);
-            var pfd = c.struct_pollfd{ .fd = self.rd.socket(), .events = c.POLLIN, .revents = 0 };
-            _ = c.poll(&pfd, 1, 20);
-            if (a or b) idle = 0 else idle += 1;
+            if (self.runner.tick(self.t)) {
+                idle = 0;
+            } else {
+                idle += 1;
+                _ = c.usleep(10 * 1000);
+            }
         }
+    }
+
+    fn feed(self: *E2E) *walfeed.Feed {
+        return self.runner.nb.?;
     }
 };
 
@@ -413,21 +288,23 @@ fn connTest() *c.PGconn {
     return conn;
 }
 
+const e2e_slot = "duck_e2e_e2e";
+
 const Env = struct {
     a: Allocator,
     conn: *c.PGconn,
     admin: relay.Session,
     cfg: Config,
+    bus: bus_mod.Bus,
     e: E2E,
 
-    fn init(a: Allocator, node_uri: []const u8, node_timeout_ms: i64, queue_path: [:0]const u8) !*Env {
+    fn init(a: Allocator, node_uri: []const u8, node_timeout_ms: i64) !*Env {
         const self = try a.create(Env);
         errdefer a.destroy(self);
         self.a = a;
         self.conn = connTest();
         errdefer c.PQfinish(self.conn);
         if (c.PQstatus(self.conn) != c.CONNECTION_OK) return error.SkipZigTest;
-        queue_mod.removeTree(a, queue_path);
         try pgx(self.conn, "SET client_min_messages = warning");
         try pgx(self.conn, objects_sql);
         try pgx(self.conn, bus_mod.control_sql);
@@ -436,20 +313,24 @@ const Env = struct {
         try pgx(self.conn, "CREATE TABLE e2e_users(id int PRIMARY KEY, name text, tags text[]); INSERT INTO e2e_users VALUES (1,'cu','{x}'),(2,'cu2',NULL)");
         self.admin = relay.Session.connect("dbname=duck_test replication=database") catch return error.SkipZigTest;
         errdefer self.admin.close();
-        if (try self.admin.slotExists("duck_e2e")) try self.admin.dropSlot("duck_e2e");
-        self.cfg = .{ .pg_conninfo = "dbname=duck_test", .slot = "duck_e2e", .node_timeout_ms = node_timeout_ms, .queue_path = queue_path };
+        if (try self.admin.slotExists(e2e_slot)) try self.admin.dropSlot(e2e_slot);
+        self.cfg = .{ .pg_conninfo = "dbname=duck_test", .slot = "duck_e2e", .node_timeout_ms = node_timeout_ms };
+        self.bus = bus_mod.Bus.init(a);
+        errdefer self.bus.deinit();
+        self.bus.timeout_ms = node_timeout_ms;
+        try self.bus.attachControl(self.cfg.pg_conninfo);
         self.e = .{
-            .rd = try RelayDriver.open(a, self.cfg, "dbname=duck_test replication=database"),
+            .bus = &self.bus,
             .runner = undefined,
         };
-        self.e.runner = NodeRunner.init(a, self.cfg, .{ .name = "e2e", .uri = node_uri, .token = null }, &self.e.rd.bus);
+        self.e.runner = NodeRunner.init(a, self.cfg, .{ .name = "e2e", .uri = node_uri, .token = null }, &self.bus);
         return self;
     }
 
     fn deinit(self: *Env) void {
         self.e.runner.deinit();
-        self.e.rd.close();
-        self.admin.dropSlot("duck_e2e") catch {};
+        self.bus.deinit();
+        self.admin.dropSlot(e2e_slot) catch {};
         self.admin.close();
         pgx(self.conn, "DROP TABLE IF EXISTS e2e_users, e2e_log") catch {};
         pgx(self.conn, "DELETE FROM duck_ctl.node_status; DELETE FROM duck_ctl.relay_status; DELETE FROM duck_ctl.node_flag") catch {};
@@ -469,7 +350,7 @@ const Env = struct {
         _ = self;
         const chk = connTest();
         defer c.PQfinish(chk);
-        const sr = c.PQexec(chk, "SELECT (confirmed_flush_lsn - '0/0'::pg_lsn)::bigint FROM pg_replication_slots WHERE slot_name='duck_e2e'");
+        const sr = c.PQexec(chk, "SELECT (confirmed_flush_lsn - '0/0'::pg_lsn)::bigint FROM pg_replication_slots WHERE slot_name='duck_e2e_e2e'");
         defer c.PQclear(sr);
         return std.fmt.parseInt(u64, std.mem.span(c.PQgetvalue(sr, 0, 0)), 10);
     }
@@ -485,8 +366,8 @@ const Env = struct {
     }
 };
 
-test "end-to-end: bootstrap, DML, DDL, xác nhận slot (hàng đợi file)" {
-    const env = try Env.init(std.testing.allocator, ":memory:", 60_000, "/tmp/duck_e2e_queue_mem");
+test "end-to-end: bootstrap, DML, DDL, xác nhận slot" {
+    const env = try Env.init(std.testing.allocator, ":memory:", 60_000);
     defer env.deinit();
     const e = &env.e;
     var b: [64]u8 = undefined;
@@ -514,74 +395,7 @@ test "end-to-end: bootstrap, DML, DDL, xác nhận slot (hàng đợi file)" {
     const applied = try std.fmt.parseInt(u64, try env.nodeVal("SELECT lsn::VARCHAR FROM node.main._sync_offset", &b), 10);
     const confirmed = try env.slotConfirmed();
     try std.testing.expect(confirmed > 0);
-    try std.testing.expect(confirmed <= applied or confirmed <= e.rd.r.wal_end);
     try std.testing.expect(applied > 0);
-}
-
-test "end-to-end: hàng đợi parquet, thư mục bị mất giữa chừng: relay đọc lại từ slot, không mất, không trùng" {
-    const qpath: [:0]const u8 = "/tmp/duck_e2e_queue";
-    const env = try Env.init(std.testing.allocator, ":memory:", 60_000, qpath);
-    defer env.deinit();
-    const e = &env.e;
-    var b: [64]u8 = undefined;
-    try e.settle(60);
-    try std.testing.expectEqualStrings("2", try env.nodeVal("SELECT count(*) FROM node.public.e2e_users", &b));
-
-    try env.pg("INSERT INTO e2e_users VALUES (10,'chua_ap','{}')");
-    try env.pg("UPDATE e2e_users SET name='doi' WHERE id=1");
-    var i: usize = 0;
-    while (i < 20) : (i += 1) {
-        e.t += 1100;
-        _ = try e.rd.pump(e.t, 1000);
-        try e.rd.r.flushBus();
-        var pfd = c.struct_pollfd{ .fd = e.rd.socket(), .events = c.POLLIN, .revents = 0 };
-        _ = c.poll(&pfd, 1, 20);
-    }
-    const confirmed_before = try env.slotConfirmed();
-
-    e.rd.close();
-    queue_mod.removeTree(std.testing.allocator, qpath);
-    e.rd = try RelayDriver.open(env.a, env.cfg, "dbname=duck_test replication=database");
-    if (e.runner.worker) |*old| old.deinit();
-    if (e.runner.nb) |*t| t.deinit();
-    e.runner.bus = &e.rd.bus;
-    e.runner.nb = .{ .file = bus_mod.NodeBus.init(&e.rd.bus) };
-    e.runner.worker = NodeRunner.W.init(env.a, "e2e", &e.runner.nb.?, e.runner.nd.?, e.runner.nd.?.sqlCatalog());
-    try e.runner.worker.?.resync();
-
-    try e.settle(80);
-    try std.testing.expectEqualStrings("3", try env.nodeVal("SELECT count(*) FROM node.public.e2e_users", &b));
-    try std.testing.expectEqualStrings("chua_ap", try env.nodeVal("SELECT name FROM node.public.e2e_users WHERE id=10", &b));
-    try std.testing.expectEqualStrings("doi", try env.nodeVal("SELECT name FROM node.public.e2e_users WHERE id=1", &b));
-    try std.testing.expectEqual(@as(u32, 1), e.runner.bootstraps);
-    try std.testing.expect((try env.slotConfirmed()) >= confirmed_before);
-}
-
-test "end-to-end: hàng đợi file, node ngừng thì relay vẫn ghi xuống đĩa, slot không tiến" {
-    const env = try Env.init(std.testing.allocator, ":memory:", 600_000, "/tmp/duck_e2e_queue_mem");
-    defer env.deinit();
-    const e = &env.e;
-    try e.settle(60);
-    const caught = try env.slotConfirmed();
-    var n: usize = 0;
-    while (n < 5) : (n += 1) {
-        var q: [96]u8 = @splat(0);
-        _ = std.fmt.bufPrint(q[0..95], "INSERT INTO e2e_users VALUES ({d}, 'x', NULL)", .{100 + n}) catch unreachable;
-        try env.pg(@ptrCast(&q));
-    }
-    var i: usize = 0;
-    while (i < 30) : (i += 1) {
-        e.t += 1100;
-        _ = try e.rd.pump(e.t, 1000);
-        try e.rd.r.flushBus();
-        var pfd = c.struct_pollfd{ .fd = e.rd.socket(), .events = c.POLLIN, .revents = 0 };
-        _ = c.poll(&pfd, 1, 20);
-    }
-    const stuck = try env.slotConfirmed();
-    try std.testing.expect(stuck < e.rd.r.last_commit);
-    try std.testing.expect(stuck >= caught);
-    try e.settle(60);
-    try std.testing.expect((try env.slotConfirmed()) >= e.rd.r.last_commit);
 }
 
 test "end-to-end: node bị loại khỏi nhóm thì bootstrap lại; cờ removed đi qua Postgres" {
@@ -589,7 +403,7 @@ test "end-to-end: node bị loại khỏi nhóm thì bootstrap lại; cờ remov
     _ = c.unlink(path);
     _ = c.unlink(path ++ ".wal");
     defer _ = c.unlink(path);
-    const env = try Env.init(std.testing.allocator, path, 60_000, "/tmp/duck_e2e_queue_mem");
+    const env = try Env.init(std.testing.allocator, path, 60_000);
     defer env.deinit();
     const e = &env.e;
     var b: [64]u8 = undefined;
@@ -597,8 +411,8 @@ test "end-to-end: node bị loại khỏi nhóm thì bootstrap lại; cờ remov
     try std.testing.expectEqual(@as(u32, 1), e.runner.bootstraps);
 
     e.t += 120_000;
-    try e.rd.sync(e.t);
-    try std.testing.expect(e.rd.bus.isRemoved("e2e"));
+    try expireNodes(std.testing.allocator, &env.bus, e.t, 60_000);
+    try std.testing.expect(env.bus.isRemoved("e2e"));
     try std.testing.expect(try env.removedInPg());
 
     try env.pg("INSERT INTO e2e_users VALUES (50,'khi_bi_loai','{}')");

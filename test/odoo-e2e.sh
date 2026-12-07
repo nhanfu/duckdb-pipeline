@@ -25,7 +25,6 @@ DB=duck_odoo_e2e
 CONTAINER=duck-odoo
 DIR=/tmp/duck_odoo_e2e
 CFG=$DIR/duck_odoo_e2e.yaml
-QUEUE=$DIR/queue
 . ~/.config/duck-odoo/env
 PSQL="sudo -n -u postgres psql -d postgres -Atq"
 TAB=$(printf '\t')
@@ -61,7 +60,6 @@ $PSQL -c "ALTER SYSTEM RESET duck.enabled" -c "SELECT pg_reload_conf()" >/dev/nu
 for t in $(seq 1 50); do [ "$($PSQL -c 'SHOW duck.enabled')" = on ] && break; sleep 0.2; done
 $PSQL -c "SELECT duck_start()" >/dev/null
 pkill -f "[d]uck-node serve /tmp/duck_node" ; sleep 1
-rm -rf $QUEUE
 for i in $(seq 1 $N); do
   rm -f /tmp/duck_node$i.duckdb /tmp/duck_node$i.duckdb.wal
   printf 'tok%s\n' "$i" > $DIR/n$i.token; sudo -n chgrp postgres $DIR/n$i.token; chmod 640 $DIR/n$i.token
@@ -72,7 +70,6 @@ for i in $(seq 1 $N); do
   expect "node n$i nghe tại cổng $(port $i)" "1" "$(NODEX $i 'SELECT 1')"
 done
 {
-  [ "$N" -gt 1 ] && echo "queue: { path: $QUEUE }"
   echo "nodes:"
   for i in $(seq 1 $N); do printf '  - { name: n%s, uri: "node:localhost:%s", token_file: %s/n%s.token }\n' "$i" "$(port $i)" "$DIR" "$i"; done
   echo "node_timeout_s: 120"

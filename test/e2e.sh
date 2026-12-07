@@ -16,7 +16,6 @@ done
 
 DIR=/tmp/duck_e2e
 CFG=$DIR/duck_e2e.yaml
-QUEUE=$DIR/queue
 VICTIM=$N
 PSQL="sudo -n -u postgres psql -d postgres -Atq"
 CTL="$ROOT/zig-out/bin/duckctl"
@@ -36,7 +35,6 @@ nodes_block() {
 }
 write_cfg() {
   {
-    [ "$N" -gt 1 ] && echo "queue: { path: $QUEUE }"
     echo "nodes:"; nodes_block "${2:-file}"
     echo "node_timeout_s: 10"
     echo "replicate:"
@@ -92,7 +90,6 @@ for t in $(seq 1 100); do [ "$(workers)" = 0 ] && break; sleep 0.2; done
 $PSQL -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name='duck_slot'" >/dev/null
 $PSQL -c "DELETE FROM duck_ctl.node_status" -c "DELETE FROM duck_ctl.relay_status" -c "DELETE FROM duck_ctl.node_flag" -c "DELETE FROM duck_ctl.scope" >/dev/null
 enable_relay
-rm -rf $QUEUE
 for i in $(seq 1 $N); do
   rm -f /tmp/duck_node$i.duckdb /tmp/duck_node$i.duckdb.wal
   printf 'tok%s\n' "$i" > $DIR/n$i.token; sudo -n chgrp postgres $DIR/n$i.token; chmod 640 $DIR/n$i.token
