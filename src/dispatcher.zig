@@ -17,7 +17,7 @@ pub fn Worker(comptime Bus: type, comptime Sink: type) type {
         bus: *Bus,
         sink: *Sink,
         asm_: txbatch.Assembler,
-        batch_size: usize = 500,
+        batch_size: usize = 5000,
         started: bool = false,
         commit_buf: [max_id]u8 = undefined,
         commit_len: usize = 0,

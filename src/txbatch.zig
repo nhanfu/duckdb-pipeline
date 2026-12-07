@@ -10,8 +10,8 @@ const Allocator = std.mem.Allocator;
 
 pub const ddl_log_table = "_ddl_log";
 
-pub const max_run_rows: usize = 1000;
-pub const max_run_bytes: usize = 1 << 20;
+pub const max_run_rows: usize = 10000;
+pub const max_run_bytes: usize = 8 << 20;
 
 pub const Error = error{ UnknownRelation, NotInTransaction, BadRelationMessage, BadDdlRow } ||
     pg.DecodeError || sqlgen.Error || ddl.Error;
@@ -54,6 +54,7 @@ pub const Assembler = struct {
     chunk_bytes: usize = 8 << 20,
     skip_before: u64 = 0,
     skip_tx: bool = false,
+    append_all: bool = false,
 
     pub fn init(gpa: Allocator, ctx: sqlgen.Ctx, loader: ?RelLoader) Assembler {
         return .{
@@ -140,7 +141,7 @@ fn appendable(rel: pg.Relation) bool {
 fn flushRun(self: *Assembler, ta: Allocator) Error!void {
         if (self.run_rows == 0) return;
         const at = self.stmts.items.len;
-        try self.stmts.append(ta, self.run.items);
+        try self.stmts.append(ta, if (self.append_all) "" else self.run.items);
         const rel = self.run_rel.?;
         const cells = try ta.alloc([]const ?[]const u8, self.run_tuples.items.len);
         const kinds = try ta.alloc(u8, rel.columns.len);
@@ -154,7 +155,7 @@ fn flushRun(self: *Assembler, ta: Allocator) Error!void {
             };
             out.* = line;
         }
-        if (appendable(rel)) {
+        if (self.append_all or appendable(rel)) {
             try self.apps.append(ta, .{ .at = at, .schema = rel.namespace, .table = rel.name, .ncols = rel.columns.len, .cells = cells, .kinds = kinds, .upsert = rel.replica_identity == 'd' });
         }
         self.run = .empty;
@@ -166,17 +167,21 @@ fn flushRun(self: *Assembler, ta: Allocator) Error!void {
 
     fn appendRow(self: *Assembler, ta: Allocator, rel: pg.Relation, new: pg.Tuple, plain: bool) Error!void {
         try sqlgen.checkValues(rel, new);
-        const head = try sqlgen.insertHead(ta, self.ctx, rel, plain);
-        const tuple = try sqlgen.insertTuple(ta, rel, new);
-        const same = self.run_rows > 0 and std.mem.eql(u8, head, self.run_head);
-        if (!same or self.run_rows >= max_run_rows or self.run.items.len >= max_run_bytes) {
-            try self.flushRun(ta);
-            self.run_head = head;
-            try self.run.appendSlice(ta, head);
+        if (self.append_all) {
+            if (self.run_rows > 0 and (self.run_rel.?.oid != rel.oid or self.run_rows >= max_run_rows)) try self.flushRun(ta);
         } else {
-            try self.run.appendSlice(ta, ", ");
+            const head = try sqlgen.insertHead(ta, self.ctx, rel, plain);
+            const tuple = try sqlgen.insertTuple(ta, rel, new);
+            const same = self.run_rows > 0 and std.mem.eql(u8, head, self.run_head);
+            if (!same or self.run_rows >= max_run_rows or self.run.items.len >= max_run_bytes) {
+                try self.flushRun(ta);
+                self.run_head = head;
+                try self.run.appendSlice(ta, head);
+            } else {
+                try self.run.appendSlice(ta, ", ");
+            }
+            try self.run.appendSlice(ta, tuple);
         }
-        try self.run.appendSlice(ta, tuple);
         self.run_rows += 1;
         self.run_rel = rel;
         const kept = try ta.alloc(pg.Value, new.len);
@@ -564,4 +569,27 @@ test "transaction đã áp dụng (final_lsn trước skip_before) bị bỏ qua
     try std.testing.expectEqual(@as(usize, 0), tx.stmts.len);
     try std.testing.expectEqual(@as(usize, 0), tx.apps.len);
     try std.testing.expect(tx.final);
+}
+
+test "node appender (append_all): mọi INSERT đi qua append kể cả kiểu không appendable, không sinh SQL" {
+    const a = std.testing.allocator;
+    var asm_ = Assembler.init(a, .{}, null);
+    defer asm_.deinit();
+    asm_.append_all = true;
+    const ts_cols = [_]tu.Col{ .{ .name = "id", .oid = 23, .key = true }, .{ .name = "at", .oid = 1184, .key = false } };
+    const msgs = [_][]u8{
+        try tu.begin(a, 100),
+        try tu.relation(a, 7, "public", "ticks", 'd', &ts_cols),
+        try tu.insert(a, 7, &.{ .{ .text = "1" }, .{ .text = "2026-12-07 10:00:00+07" } }),
+        try tu.insert(a, 7, &.{ .{ .text = "2" }, .{ .text = "2026-12-07 10:00:01+07" } }),
+        try tu.commit(a, 120),
+    };
+    defer freeMsgs(a, &msgs);
+    const tx = (try feedAll(&asm_, a, &msgs)).?;
+    try std.testing.expectEqual(@as(usize, 1), tx.stmts.len);
+    try std.testing.expectEqualStrings("", tx.stmts[0]);
+    try std.testing.expectEqual(@as(usize, 1), tx.apps.len);
+    try std.testing.expectEqual(@as(usize, 0), tx.apps[0].at);
+    try std.testing.expectEqual(@as(usize, 2), tx.apps[0].cells.len);
+    try std.testing.expectEqualStrings("2026-12-07 10:00:00+07", tx.apps[0].cells[0][1].?);
 }

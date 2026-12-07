@@ -9,6 +9,7 @@ pub const op_append: u8 = 3;
 pub const op_append_upsert: u8 = 4;
 pub const op_append_stream: u8 = 5;
 pub const op_append_stream_upsert: u8 = 6;
+pub const op_txn: u8 = 7;
 pub const frame_rows: u8 = 'R';
 pub const frame_batch: u8 = 'B';
 pub const frame_end: u8 = 'C';
@@ -69,9 +70,13 @@ fn putU32(list: *std.ArrayList(u8), gpa: Allocator, v: u32) Error!void {
 }
 
 pub fn encodeRequest(gpa: Allocator, list: *std.ArrayList(u8), token: []const u8, sql: []const u8) Error!void {
+    return encodeOpRequest(gpa, list, op_query, token, sql);
+}
+
+pub fn encodeOpRequest(gpa: Allocator, list: *std.ArrayList(u8), op: u8, token: []const u8, sql: []const u8) Error!void {
     if (token.len > std.math.maxInt(u16) or sql.len > max_frame) return error.Protocol;
     try list.append(gpa, version);
-    try list.append(gpa, op_query);
+    try list.append(gpa, op);
     try putU16(list, gpa, @intCast(token.len));
     try list.appendSlice(gpa, token);
     try putU32(list, gpa, @intCast(sql.len));
@@ -240,7 +245,7 @@ pub fn decodeRowsFrame(gpa: Allocator, payload: []u8, ncols: usize, kinds: []con
 pub fn readRequest(gpa: Allocator, fd: c_int) Error!Request {
     var head: [4]u8 = undefined;
     try readAll(fd, &head);
-    if (head[0] != version or (head[1] != op_query and head[1] != op_stream and head[1] != op_append and head[1] != op_append_upsert and !isAppendStreamOp(head[1]))) return error.Protocol;
+    if (head[0] != version or (head[1] != op_query and head[1] != op_stream and head[1] != op_append and head[1] != op_append_upsert and head[1] != op_txn and !isAppendStreamOp(head[1]))) return error.Protocol;
     const tl = std.mem.readInt(u16, head[2..4], .big);
     const token = try gpa.alloc(u8, tl);
     errdefer gpa.free(token);

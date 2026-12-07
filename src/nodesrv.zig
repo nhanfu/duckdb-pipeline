@@ -90,6 +90,11 @@ pub const Server = struct {
             defer self.wmu.unlock();
             return self.append(fd, &req);
         }
+        if (req.op == wire.op_txn) {
+            self.wmu.lock();
+            defer self.wmu.unlock();
+            return self.txn(fd, &req);
+        }
         if (isRead(&req)) {
             const conn = self.readerConn() orelse {
                 wire.encodeErr(self.gpa, &out, "không mở được kết nối đọc") catch return;
@@ -135,6 +140,101 @@ pub const Server = struct {
         const view = CellView{ .cells = cells };
         wire.encodeOk(self.gpa, &out, ncols, nrows, view) catch return;
         self.respond(fd, &out);
+    }
+
+    fn wexec(self: *Server, fd: c_int, sql: []const u8) bool {
+        const z = self.gpa.dupeSentinel(u8, sql, 0) catch return false;
+        defer self.gpa.free(z);
+        var r: c.duckdb_result = std.mem.zeroes(c.duckdb_result);
+        defer c.duckdb_destroy_result(&r);
+        const ok = c.duckdb_query(self.wconn, z.ptr, &r) == c.DuckDBSuccess;
+        self.trackTxn(sql, ok);
+        if (ok) return true;
+        const m = c.duckdb_result_error(&r);
+        sendStreamErr(fd, if (m != null) std.mem.span(m) else "lỗi không rõ");
+        return false;
+    }
+
+    fn wscalar(self: *Server, sql: []const u8, col: usize) ?[]u8 {
+        const z = self.gpa.dupeSentinel(u8, sql, 0) catch return null;
+        defer self.gpa.free(z);
+        var r: c.duckdb_result = std.mem.zeroes(c.duckdb_result);
+        defer c.duckdb_destroy_result(&r);
+        if (c.duckdb_query(self.wconn, z.ptr, &r) != c.DuckDBSuccess) return null;
+        if (c.duckdb_row_count(&r) == 0) return self.gpa.alloc(u8, 0) catch null;
+        if (c.duckdb_value_is_null(&r, @intCast(col), 0)) return self.gpa.alloc(u8, 0) catch null;
+        const p = c.duckdb_value_varchar(&r, @intCast(col), 0) orelse return null;
+        defer c.duckdb_free(p);
+        return self.gpa.dupe(u8, std.mem.span(p)) catch null;
+    }
+
+    fn validIdent(s: []const u8) bool {
+        if (s.len == 0) return false;
+        for (s) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '.')) return false;
+        return true;
+    }
+
+    fn validSid(s: []const u8) bool {
+        for (s) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-')) return false;
+        return true;
+    }
+
+    fn txn(self: *Server, fd: c_int, req: *wire.Request) void {
+        var parts: [4][]const u8 = undefined;
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, req.sql, 0);
+        while (it.next()) |p| {
+            if (n == parts.len) return sendStreamErr(fd, "lệnh điều khiển không hợp lệ");
+            parts[n] = p;
+            n += 1;
+        }
+        if (n == 0 or parts[0].len != 1) return sendStreamErr(fd, "lệnh điều khiển không hợp lệ");
+        switch (parts[0][0]) {
+            'P' => wire.writeFrame(fd, wire.frame_end, "") catch {},
+            'S' => {
+                if (n != 4) return sendStreamErr(fd, "lệnh ghi offset thiếu tham số");
+                const lsn = std.fmt.parseInt(u64, parts[1], 10) catch return sendStreamErr(fd, "lsn không hợp lệ");
+                if (!validIdent(parts[2]) or !validSid(parts[3])) return sendStreamErr(fd, "tên bảng hoặc stream_id không hợp lệ");
+                const upd = std.fmt.allocPrint(self.gpa, "UPDATE {s} SET lsn = {d}, stream_id = '{s}'", .{ parts[2], lsn, parts[3] }) catch return;
+                defer self.gpa.free(upd);
+                if (!self.wexec(fd, upd)) return;
+                wire.writeFrame(fd, wire.frame_end, "") catch {};
+            },
+            'I' => {
+                if (n != 2 or !validIdent(parts[1])) return sendStreamErr(fd, "tên bảng offset không hợp lệ");
+                const create = std.fmt.allocPrint(self.gpa, "CREATE TABLE IF NOT EXISTS {s}(lsn UBIGINT, stream_id VARCHAR)", .{parts[1]}) catch return;
+                defer self.gpa.free(create);
+                if (!self.wexec(fd, create)) return;
+                const cnt_sql = std.fmt.allocPrint(self.gpa, "SELECT count(*)::VARCHAR FROM {s}", .{parts[1]}) catch return;
+                defer self.gpa.free(cnt_sql);
+                const cnt = self.wscalar(cnt_sql, 0) orelse return sendStreamErr(fd, "không đếm được offset");
+                defer self.gpa.free(cnt);
+                if (std.mem.eql(u8, cnt, "0")) {
+                    const ins = std.fmt.allocPrint(self.gpa, "INSERT INTO {s} VALUES (0, '')", .{parts[1]}) catch return;
+                    defer self.gpa.free(ins);
+                    if (!self.wexec(fd, ins)) return;
+                }
+                wire.writeFrame(fd, wire.frame_end, "") catch {};
+            },
+            'O' => {
+                if (n != 2 or !validIdent(parts[1])) return sendStreamErr(fd, "tên bảng offset không hợp lệ");
+                const q = std.fmt.allocPrint(self.gpa, "SELECT lsn::VARCHAR, stream_id FROM {s} LIMIT 1", .{parts[1]}) catch return;
+                defer self.gpa.free(q);
+                const lsn = self.wscalar(q, 0) orelse return sendStreamErr(fd, "không đọc được offset");
+                defer self.gpa.free(lsn);
+                const sid = self.wscalar(q, 1) orelse return sendStreamErr(fd, "không đọc được offset");
+                defer self.gpa.free(sid);
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(self.gpa);
+                if (lsn.len > 0) {
+                    out.appendSlice(self.gpa, lsn) catch return;
+                    out.append(self.gpa, 0) catch return;
+                    out.appendSlice(self.gpa, sid) catch return;
+                }
+                wire.writeFrame(fd, wire.frame_end, out.items) catch {};
+            },
+            else => sendStreamErr(fd, "lệnh điều khiển không hợp lệ"),
+        }
     }
 
     fn trackTxn(self: *Server, sql: []const u8, ok: bool) void {

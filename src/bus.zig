@@ -134,9 +134,24 @@ pub const Bus = struct {
     }
 
     pub fn syncControl(self: *Bus) Error!void {
+        const Snap = struct { name: []u8, applied: u64, seen_ms: i64, pos: u64 };
+        var snaps: std.ArrayList(Snap) = .empty;
+        defer {
+            for (snaps.items) |sn| self.gpa.free(sn.name);
+            snaps.deinit(self.gpa);
+        }
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            for (self.nodes.items) |n| {
+                const name = try self.gpa.dupe(u8, n.name);
+                errdefer self.gpa.free(name);
+                try snaps.append(self.gpa, .{ .name = name, .applied = n.applied, .seen_ms = n.seen_ms, .pos = n.pos });
+            }
+        }
+        for (snaps.items) |sn| try self.ctl.writeStatus(sn.name, sn.applied, sn.seen_ms, sn.pos);
         self.mu.lock();
         defer self.mu.unlock();
-        for (self.nodes.items) |n| try self.ctl.writeStatus(n.name, n.applied, n.seen_ms, n.pos);
         const names = try self.ctl.removedNames(self.gpa);
         defer {
             for (names) |nm| self.gpa.free(nm);

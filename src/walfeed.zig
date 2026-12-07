@@ -4,7 +4,7 @@ const relay = @import("relay.zig");
 const bus_mod = @import("bus.zig");
 const Allocator = std.mem.Allocator;
 
-const max_pump = 1000;
+const max_pump = 5000;
 
 const Stored = struct { seq: u64, lsn: u64, msg: []u8 };
 

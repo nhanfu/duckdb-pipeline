@@ -49,6 +49,8 @@ pub const Failure = struct { msg: [200]u8, len: usize, bus_down: bool };
 
 /// Một node chạy trên thread riêng: bootstrap, áp dụng thay đổi từ WAL, heartbeat.
 /// Thread relay không gọi các hàm của node; chỉ start, stop và takeFailure.
+const idle_poll_ms: c_int = 1;
+
 pub const NodeRunner = struct {
     const W = dispatcher.Worker(walfeed.Feed, node_mod.Node);
 
@@ -100,7 +102,10 @@ pub const NodeRunner = struct {
         while (!self.stop_flag.load(.acquire)) {
             const seen = if (self.bus) |b| b.generation() else 0;
             if (!self.tick(relay.nowMs())) {
-                if (self.bus) |b| b.waitGen(seen, 50) else _ = c.usleep(50 * 1000);
+                if (self.nb) |f| {
+                    var pfd = c.struct_pollfd{ .fd = f.sess.socket(), .events = c.POLLIN, .revents = 0 };
+                    _ = c.poll(&pfd, 1, idle_poll_ms);
+                } else if (self.bus) |b| b.waitGen(seen, 50) else _ = c.usleep(50 * 1000);
             }
         }
     }
@@ -194,6 +199,7 @@ pub const NodeRunner = struct {
         try self.nb.?.start(self.cfg.publication);
         self.worker = W.init(self.gpa, self.spec.name, self.nb.?, nd, nd.sqlCatalog());
         self.worker.?.clock = relay.nowMs;
+        self.worker.?.asm_.append_all = nd.appendOnly();
         try self.worker.?.resync();
     }
 

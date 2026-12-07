@@ -88,6 +88,30 @@ fn withSearchPath(sql: []const u8) Error![]u8 {
     return std.fmt.allocPrint(heap, "SET search_path = 'public,main'; {s}", .{sql}) catch error.OutOfMemory;
 }
 
+fn bodyOf(sql: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, sql, "SET search_path")) return sql;
+    const i = std.mem.indexOf(u8, sql, "; ") orelse return sql;
+    return sql[i + 2 ..];
+}
+
+fn leadWord(sql: []const u8) []const u8 {
+    const t = std.mem.trimStart(u8, bodyOf(sql), " \t\r\n");
+    const end = std.mem.indexOfAny(u8, t, " \t\r\n(;") orelse t.len;
+    return t[0..end];
+}
+
+fn isDdl(sql: []const u8) bool {
+    const w = leadWord(sql);
+    return std.ascii.eqlIgnoreCase(w, "CREATE") or std.ascii.eqlIgnoreCase(w, "ALTER") or std.ascii.eqlIgnoreCase(w, "DROP");
+}
+
+fn refuseSql(err: *ErrBuf, sql: []const u8) Error {
+    var b: [160]u8 = undefined;
+    const msg = std.fmt.bufPrint(&b, "node appender chỉ nhận append, không nhận lệnh {s}", .{leadWord(sql)}) catch "node appender chỉ nhận append";
+    err.set(msg);
+    return error.QueryFailed;
+}
+
 /// Node cục bộ: một DuckDB trong tiến trình, gắn file queue ở schema `node`.
 const Local = struct {
     db: c.duckdb_database = null,
@@ -144,6 +168,7 @@ const Remote = struct {
     }
 
     fn run(self: *const Remote, err: *ErrBuf, sql: []const u8, out: *ResultT) Error!void {
+        if (self.appender and !isDdl(sql)) return refuseSql(err, sql);
         const fd = try self.connect(err);
         defer _ = c.close(fd);
         var req: std.ArrayList(u8) = .empty;
@@ -196,7 +221,34 @@ const Remote = struct {
         return std.mem.readInt(u64, f.payload[0..8], .big);
     }
 
+    fn control(self: *const Remote, err: *ErrBuf, cmd: []const u8, out: ?*std.ArrayList(u8)) Error!void {
+        const fd = try self.connect(err);
+        defer _ = c.close(fd);
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(heap);
+        wire.encodeOpRequest(heap, &req, wire.op_txn, self.token orelse "", cmd) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.QueryFailed;
+        wire.writeAll(fd, req.items) catch {
+            err.set("không gửi được lệnh điều khiển tới node");
+            return error.QueryFailed;
+        };
+        var f = wire.readFrame(heap, fd) catch {
+            err.set("không đọc được phản hồi điều khiển của node");
+            return error.QueryFailed;
+        };
+        defer f.deinit();
+        if (f.kind == wire.frame_err) {
+            err.set(f.payload);
+            return error.QueryFailed;
+        }
+        if (f.kind != wire.frame_end) {
+            err.set("phản hồi điều khiển không hợp lệ");
+            return error.QueryFailed;
+        }
+        if (out) |o| o.appendSlice(heap, f.payload) catch return error.OutOfMemory;
+    }
+
     fn stream(self: *const Remote, err: *ErrBuf, sql: []const u8, oids: []const u32, typmods: []const i32) Error!Stream {
+        if (self.appender) return refuseSql(err, sql);
         const full = try withSearchPath(sql);
         defer heap.free(full);
         const fd = try self.connect(err);
@@ -262,8 +314,7 @@ const Transport = union(enum) {
         };
     }
 
-    /// Node từ xa có appender và khối có dòng: dòng đi qua appender thay vì INSERT văn bản.
-    fn appendEnabled(self: *const Transport) bool {
+    fn appendOnly(self: *const Transport) bool {
         return switch (self.*) {
             .local => false,
             .remote => |r| r.appender,
@@ -271,10 +322,10 @@ const Transport = union(enum) {
     }
 
     /// Có thể gửi cả transaction (BEGIN … COMMIT) trong một lượt không.
-    fn wholeTxnScript(self: *const Transport, apps_len: usize) bool {
+    fn wholeTxnScript(self: *const Transport) bool {
         return switch (self.*) {
             .local => false,
-            .remote => |r| !(r.appender and apps_len > 0),
+            .remote => |r| !r.appender,
         };
     }
 
@@ -289,7 +340,14 @@ const Transport = union(enum) {
     fn beforeBegin(self: *Transport, err: *ErrBuf) void {
         switch (self.*) {
             .local => {},
-            .remote => |*r| execOn(r, err, "ROLLBACK") catch {},
+            .remote => self.rollbackTxn(err),
+        }
+    }
+
+    fn rollbackTxn(self: *Transport, err: *ErrBuf) void {
+        switch (self.*) {
+            .local => |*l| execOn(l, err, "ROLLBACK") catch {},
+            .remote => |*r| if (!r.appender) execOn(r, err, "ROLLBACK") catch {},
         }
     }
 };
@@ -304,8 +362,8 @@ pub const Node = struct {
     pub fn open(cfg: config.Node) Error!Node {
         if (config.isRemote(cfg.uri)) {
             var n = Node{ .t = .{ .remote = try Remote.open(cfg) } };
-            execOn(&n.t.remote, &n.err, "ROLLBACK") catch {};
-            try n.execNode("SELECT 1");
+            n.t.beforeBegin(&n.err);
+            if (n.appendOnly()) try n.control("P", null) else try n.execNode("SELECT 1");
             return n;
         }
         var n = Node{ .t = .{ .local = .{} } };
@@ -324,6 +382,17 @@ pub const Node = struct {
 
     pub fn isRemote(self: *const Node) bool {
         return std.meta.activeTag(self.t) == .remote;
+    }
+
+    pub fn appendOnly(self: *const Node) bool {
+        return self.t.appendOnly();
+    }
+
+    fn control(self: *Node, cmd: []const u8, out: ?*std.ArrayList(u8)) Error!void {
+        return switch (self.t) {
+            .local => error.QueryFailed,
+            .remote => |*r| r.control(&self.err, cmd, out),
+        };
     }
 
     pub fn sqlCatalog(self: *const Node) []const u8 {
@@ -363,6 +432,7 @@ pub const Node = struct {
 
     pub fn ensureOffsetTable(self: *Node) Error!void {
         var b: [200]u8 = undefined;
+        if (self.appendOnly()) return self.control(std.fmt.bufPrint(&b, "I\x00{s}", .{self.offsetTable()}) catch return error.QueryFailed, null);
         try self.execNode(std.fmt.bufPrint(&b, "CREATE TABLE IF NOT EXISTS {s}(lsn UBIGINT, stream_id VARCHAR)", .{self.offsetTable()}) catch return error.QueryFailed);
         var r: ResultT = .{};
         try self.run(std.fmt.bufPrint(&b, "SELECT count(*)::VARCHAR FROM {s}", .{self.offsetTable()}) catch return error.QueryFailed, &r);
@@ -375,6 +445,19 @@ pub const Node = struct {
 
     pub fn readOffset(self: *Node) Error!Offset {
         var b: [200]u8 = undefined;
+        if (self.appendOnly()) {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(heap);
+            try self.control(std.fmt.bufPrint(&b, "O\x00{s}", .{self.offsetTable()}) catch return error.QueryFailed, &buf);
+            var off = Offset{};
+            const zero = std.mem.indexOfScalar(u8, buf.items, 0) orelse return off;
+            off.lsn = std.fmt.parseInt(u64, buf.items[0..zero], 10) catch 0;
+            const sid = buf.items[zero + 1 ..];
+            const k = @min(sid.len, off.stream_id_buf.len);
+            @memcpy(off.stream_id_buf[0..k], sid[0..k]);
+            off.stream_id_len = k;
+            return off;
+        }
         var r: ResultT = .{};
         try self.run(std.fmt.bufPrint(&b, "SELECT lsn::VARCHAR, stream_id FROM {s} LIMIT 1", .{self.offsetTable()}) catch return error.QueryFailed, &r);
         defer r.deinit();
@@ -395,6 +478,7 @@ pub const Node = struct {
 
     pub fn setOffset(self: *Node, lsn: u64, stream_id: []const u8) Error!void {
         var b: [300]u8 = undefined;
+        if (self.appendOnly()) return self.control(std.fmt.bufPrint(&b, "S\x00{d}\x00{s}\x00{s}", .{ lsn, self.offsetTable(), stream_id }) catch return error.QueryFailed, null);
         try self.execNode(std.fmt.bufPrint(&b, "UPDATE {s} SET lsn = {d}, stream_id = '{s}'", .{ self.offsetTable(), lsn, stream_id }) catch return error.QueryFailed);
     }
 
@@ -405,29 +489,39 @@ pub const Node = struct {
 
     pub fn rollbackKeepError(self: *Node) void {
         const saved = self.err;
-        self.exec("ROLLBACK") catch {};
+        self.t.rollbackTxn(&self.err);
         self.err = saved;
     }
 
+    fn applyAppendOnly(self: *Node, stmts: []const []const u8, apps: []const append_mod.Append, commit: bool, lsn: u64, stream_id: []const u8) Error!void {
+        var i: usize = 0;
+        for (apps) |ap| {
+            try self.execDdlOnly(stmts[i..ap.at]);
+            i = ap.at + 1;
+            _ = try self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells, ap.upsert, ap.kinds);
+        }
+        try self.execDdlOnly(stmts[i..]);
+        if (commit) {
+            var b: [400]u8 = undefined;
+            const cmd = std.fmt.bufPrint(&b, "S\x00{d}\x00{s}\x00{s}", .{ lsn, self.offsetTable(), stream_id }) catch return error.QueryFailed;
+            try self.control(cmd, null);
+        }
+    }
+
+    fn execDdlOnly(self: *Node, stmts: []const []const u8) Error!void {
+        for (stmts) |st| {
+            if (!isDdl(st)) return refuseSql(&self.err, st);
+            try self.exec(st);
+        }
+    }
+
     fn applyParts(self: *Node, stmts: []const []const u8, apps: []const append_mod.Append, begin: bool, commit: bool, upd: []const u8) Error!void {
+        _ = apps;
         if (begin) {
             self.t.beforeBegin(&self.err);
             try self.exec("BEGIN");
         }
-        if (self.t.appendEnabled()) {
-            var i: usize = 0;
-            for (apps) |ap| {
-                if (ap.at > i) try self.execSegment(stmts[i..ap.at]);
-                i = ap.at + 1;
-                _ = self.appendRows(ap.schema, ap.table, ap.ncols, ap.cells, ap.upsert, ap.kinds) catch |e| {
-                    if (e == error.OutOfMemory) return e;
-                    try self.execNode(stmts[ap.at]);
-                };
-            }
-            try self.execSegment(stmts[i..]);
-        } else {
-            for (stmts) |st| try self.exec(st);
-        }
+        for (stmts) |st| try self.exec(st);
         if (commit) {
             try self.exec(upd);
             try self.exec("COMMIT");
@@ -453,9 +547,12 @@ pub const Node = struct {
     /// Áp một đoạn của transaction. `begin` mở transaction trên node, `commit` ghi offset và commit.
     /// Đoạn giữa (begin=false, commit=false) nối tiếp transaction đang mở; lỗi thì rollback toàn bộ.
     pub fn applyPart(self: *Node, stmts: []const []const u8, apps: []const append_mod.Append, begin: bool, commit: bool, lsn: u64, stream_id: []const u8) Error!void {
+        if (self.appendOnly()) {
+            return self.applyAppendOnly(stmts, apps, commit, lsn, stream_id);
+        }
         var b: [300]u8 = undefined;
         const upd = std.fmt.bufPrint(&b, "UPDATE {s} SET lsn = {d}, stream_id = '{s}'", .{ self.offsetTable(), lsn, stream_id }) catch return error.QueryFailed;
-        if (begin and commit and self.t.wholeTxnScript(apps.len)) {
+        if (begin and commit and self.t.wholeTxnScript()) {
             var aw = std.Io.Writer.Allocating.init(heap);
             defer aw.deinit();
             const w = &aw.writer;
@@ -763,7 +860,16 @@ test "node từ xa: token sai bị từ chối ngay khi mở" {
     try std.testing.expectError(error.QueryFailed, Node.open(.{ .name = "x", .uri = "node:127.0.0.1:19502", .token = "sai" }));
 }
 
-test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì rollback và offset giữ nguyên" {
+fn serverText(gpa: Allocator, conn: c.duckdb_connection, sql: [:0]const u8) ![]u8 {
+    var r: c.duckdb_result = std.mem.zeroes(c.duckdb_result);
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_query(conn, sql.ptr, &r) != c.DuckDBSuccess) return error.QueryFailed;
+    const p = c.duckdb_value_varchar(&r, 0, 0) orelse return error.QueryFailed;
+    defer c.duckdb_free(p);
+    return gpa.dupe(u8, std.mem.span(p));
+}
+
+test "node từ xa với appender: chỉ append và điều khiển, lỗi thì rollback và offset giữ nguyên" {
     const nodesrv = @import("../nodesrv.zig");
     const gpa = std.testing.allocator;
     var srv = try nodesrv.Server.open(gpa, ":memory:", "tokn");
@@ -771,40 +877,60 @@ test "node từ xa với appender: xóa khóa trùng rồi append, lỗi thì ro
     _ = c.duckdb_query(srv.wconn, "CREATE SCHEMA main", null);
     const lfd = try nodesrv.listen(19506);
     defer _ = c.close(lfd);
-    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 21) });
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 8) });
     defer th.join();
 
     var n = try Node.open(.{ .name = "a", .uri = "node:127.0.0.1:19506", .token = "tokn", .appender = true });
     defer n.close();
     try n.ensureOffsetTable();
     try n.exec("CREATE TABLE main.t(id BIGINT PRIMARY KEY, v VARCHAR)");
-    try n.exec("INSERT INTO main.t VALUES (1, 'cu')");
+    _ = c.duckdb_query(srv.wconn, "INSERT INTO main.t VALUES (1, 'cu')", null);
 
     const cells = [_][]const ?[]const u8{ &.{ "1", "x" }, &.{ "2", null } };
-    const stmts = [_][]const u8{"INSERT OR REPLACE INTO main.t VALUES (1, 'x')"};
+    const stmts = [_][]const u8{""};
     const apps = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 2, .cells = &cells, .kinds = &.{ 0, 0 }, .upsert = true }};
     try n.applyBatch(&stmts, &apps, 50, "7-1");
     const off = try n.readOffset();
     try std.testing.expectEqual(@as(u64, 50), off.lsn);
-    var r: ResultT = .{};
-    try n.run("SELECT count(*)::VARCHAR || ':' || (SELECT v FROM main.t WHERE id = 1) FROM main.t", &r);
-    const t = r.text(0, 0).?;
-    try std.testing.expectEqualStrings("2:x", t);
-    r.freeText(t);
-    r.deinit();
+    const v = try serverText(gpa, srv.wconn, "SELECT count(*)::VARCHAR || ':' || (SELECT v FROM main.t WHERE id = 1) FROM main.t");
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("2:x", v);
 
     const bad_cells = [_][]const ?[]const u8{&.{ "3", "z", "thua" }};
-    const bad = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "t", .ncols = 3, .cells = &bad_cells, .kinds = &.{ 0, 0, 0 }, .upsert = false }};
-    const bad_stmts = [_][]const u8{"INSERT INTO main.khong_co VALUES (3, 'z', 'thua')"};
-    try std.testing.expectError(error.QueryFailed, n.applyBatch(&bad_stmts, &bad, 60, "7-2"));
+    const bad = [_]append_mod.Append{.{ .at = 0, .schema = "main", .table = "khong_co", .ncols = 3, .cells = &bad_cells, .kinds = &.{ 0, 0, 0 }, .upsert = false }};
+    try std.testing.expectError(error.QueryFailed, n.applyBatch(&stmts, &bad, 60, "7-2"));
     const off2 = try n.readOffset();
     try std.testing.expectEqual(@as(u64, 50), off2.lsn);
-    var r2: ResultT = .{};
-    try n.run("SELECT count(*)::VARCHAR FROM main.t", &r2);
-    const cnt = r2.text(0, 0).?;
+    const cnt = try serverText(gpa, srv.wconn, "SELECT count(*)::VARCHAR FROM main.t");
+    defer gpa.free(cnt);
     try std.testing.expectEqualStrings("2", cnt);
-    r2.freeText(cnt);
-    r2.deinit();
+}
+
+test "node appender: UPDATE/DELETE/SELECT bị từ chối, không chạy gì trên node" {
+    const nodesrv = @import("../nodesrv.zig");
+    const gpa = std.testing.allocator;
+    var srv = try nodesrv.Server.open(gpa, ":memory:", "tokn");
+    defer srv.close();
+    _ = c.duckdb_query(srv.wconn, "CREATE SCHEMA main", null);
+    _ = c.duckdb_query(srv.wconn, "CREATE TABLE main.t(id BIGINT PRIMARY KEY, v VARCHAR)", null);
+    _ = c.duckdb_query(srv.wconn, "INSERT INTO main.t VALUES (1, 'a')", null);
+    const lfd = try nodesrv.listen(19507);
+    defer _ = c.close(lfd);
+    const th = try std.Thread.spawn(.{}, Served.run, .{ &srv, lfd, @as(usize, 2) });
+    defer th.join();
+
+    var n = try Node.open(.{ .name = "a", .uri = "node:127.0.0.1:19507", .token = "tokn", .appender = true });
+    defer n.close();
+    try n.ensureOffsetTable();
+    try std.testing.expectError(error.QueryFailed, n.exec("SELECT 1"));
+    try std.testing.expect(std.mem.indexOf(u8, n.lastError(), "không nhận lệnh SELECT") != null);
+    const upd = [_][]const u8{"UPDATE main.t SET v = 'x' WHERE id = 1"};
+    const no_apps = [_]append_mod.Append{};
+    try std.testing.expectError(error.QueryFailed, n.applyBatch(&upd, &no_apps, 70, "8-1"));
+    try std.testing.expect(std.mem.indexOf(u8, n.lastError(), "không nhận lệnh UPDATE") != null);
+    const v = try serverText(gpa, srv.wconn, "SELECT v FROM main.t WHERE id = 1");
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("a", v);
 }
 
 test "node từ xa: chunk mở transaction, đọc không bị chặn và chỉ thấy dữ liệu đã commit" {
