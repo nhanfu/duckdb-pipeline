@@ -1,17 +1,13 @@
 const std = @import("std");
 
-pub const Error = error{ Truncated, BadMessage };
+pub const Error = error{ Truncated, BadMessage, OutOfMemory };
 
 pub const Reader = struct {
     buf: []const u8,
     pos: usize = 0,
 
-    pub fn left(self: *const Reader) usize {
-        return self.buf.len - self.pos;
-    }
-
     pub fn take(self: *Reader, n: usize) Error![]const u8 {
-        if (self.left() < n) return error.Truncated;
+        if (self.buf.len - self.pos < n) return error.Truncated;
         const s = self.buf[self.pos .. self.pos + n];
         self.pos += n;
         return s;
@@ -41,33 +37,42 @@ pub const Reader = struct {
     }
 };
 
-pub const Relation = struct {
-    oid: u32,
-    namespace: []const u8,
-    name: []const u8,
-    cols: []Column,
-};
-
 pub const Column = struct {
     name: []const u8,
     type_oid: u32,
     is_key: bool,
 };
 
-pub const Tuple = struct {
-    reader: Reader,
-    ncols: u16,
+pub const Value = union(enum) {
+    null,
+    binary: []const u8,
 };
 
 pub const Message = union(enum) {
     begin: struct { final_lsn: u64 },
     commit: struct { commit_lsn: u64, end_lsn: u64 },
     relation: struct { oid: u32, namespace: []const u8, name: []const u8, cols: []Column },
-    insert: struct { rel_oid: u32, tuple: Tuple },
+    insert: struct { rel_oid: u32, new: []Value },
+    update: struct { rel_oid: u32, key: ?[]Value, new: []Value },
+    delete: struct { rel_oid: u32, key: []Value },
     other: u8,
 };
 
-pub fn parse(a: std.mem.Allocator, raw: []const u8) !Message {
+fn readTuple(r: *Reader, a: std.mem.Allocator) Error![]Value {
+    const n = try r.u16v();
+    const vals = a.alloc(Value, n) catch return error.OutOfMemory;
+    for (vals) |*v| {
+        const kind = try r.u8v();
+        v.* = switch (kind) {
+            'n' => .null,
+            'b' => .{ .binary = try r.take(try r.u32v()) },
+            else => return error.BadMessage,
+        };
+    }
+    return vals;
+}
+
+pub fn parse(a: std.mem.Allocator, raw: []const u8) Error!Message {
     var r = Reader{ .buf = raw };
     const kind = try r.u8v();
     switch (kind) {
@@ -84,7 +89,7 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) !Message {
             const name = try r.cstr();
             _ = try r.u8v();
             const n = try r.u16v();
-            const cols = try a.alloc(Column, n);
+            const cols = a.alloc(Column, n) catch return error.OutOfMemory;
             for (cols) |*col| {
                 const flags = try r.u8v();
                 const cname = try r.cstr();
@@ -96,29 +101,26 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) !Message {
         },
         'I' => {
             const oid = try r.u32v();
-            const marker = try r.u8v();
-            if (marker != 'N') return error.BadMessage;
-            const n = try r.u16v();
-            return .{ .insert = .{ .rel_oid = oid, .tuple = .{ .reader = r, .ncols = n } } };
+            if (try r.u8v() != 'N') return error.BadMessage;
+            return .{ .insert = .{ .rel_oid = oid, .new = try readTuple(&r, a) } };
+        },
+        'U' => {
+            const oid = try r.u32v();
+            var m = try r.u8v();
+            var key: ?[]Value = null;
+            if (m == 'K' or m == 'O') {
+                key = try readTuple(&r, a);
+                m = try r.u8v();
+            }
+            if (m != 'N') return error.BadMessage;
+            return .{ .update = .{ .rel_oid = oid, .key = key, .new = try readTuple(&r, a) } };
+        },
+        'D' => {
+            const oid = try r.u32v();
+            const m = try r.u8v();
+            if (m != 'K' and m != 'O') return error.BadMessage;
+            return .{ .delete = .{ .rel_oid = oid, .key = try readTuple(&r, a) } };
         },
         else => return .{ .other = kind },
-    }
-}
-
-pub const Value = union(enum) {
-    null,
-    binary: []const u8,
-};
-
-pub fn nextValue(t: *Tuple) !Value {
-    const kind = try t.reader.u8v();
-    switch (kind) {
-        'n' => return .null,
-        'u' => return error.BadMessage,
-        't', 'b' => {
-            const len = try t.reader.u32v();
-            return .{ .binary = try t.reader.take(len) };
-        },
-        else => return error.BadMessage,
     }
 }
