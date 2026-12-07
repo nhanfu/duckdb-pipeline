@@ -5,12 +5,11 @@
 #   postgres.conn           -> conn=...
 #   replication.slot        -> slot=...
 #   replication.publication -> pub=...
-#   source.tables[].name    -> table=...
+#   source.tables           -> tables=readings:appender,orders:sql (tên:writer, cách nhau bằng dấu phẩy)
 #   target.file             -> db=...
-#   source.tables[].group_rows -> group=... (hiện chỉ có một giá trị, chưa theo bảng)
-#   source.tables[].writer  -> cố định appender, không có tham số dòng lệnh
+#   target.group_rows       -> group=... (một giá trị dùng chung cho mọi bảng)
 #   run.endpos              -> endpos=...
-# Ví dụ: duckd conn="host=/var/run/postgresql dbname=p0_bench" slot=duckd_slot pub=p0_pub table=readings db=/tmp/replica.duckdb group=1000000
+# Ví dụ: duckd conn="host=/var/run/postgresql dbname=p0_bench" slot=duckd_slot pub=p0_pub tables=readings:appender,orders:sql db=/tmp/replica.duckdb group=1000000
 
 postgres:
   conn: "host=/var/run/postgresql dbname=p0_bench"   # chuỗi libpq. Dùng socket + peer, không ghi mật khẩu vào đây.
@@ -21,21 +20,19 @@ replication:
   publication: p0_pub       # publication phải chứa bảng nguồn.
 
 source:
-  tables:                   # cấu hình theo từng bảng. Hiện duckd chỉ nhận đúng MỘT bảng (xem ghi chú dưới).
+  tables:                   # cấu hình theo từng bảng. Mọi bảng phải nằm trong publication.
     - name: readings
-      writer: appender      # cố định, không đổi được: ghi bằng native appender (append_data_chunk).
-                            # Bảng phải append-only: UPDATE, DELETE, TRUNCATE làm duckd dừng với lỗi, không bỏ qua âm thầm.
-                            # Mỗi nhóm là MỘT transaction DuckDB (cố định, không tắt được).
-      group_rows: 1000000   # số dòng tối đa mỗi transaction khi stream.
+      writer: appender      # ghi bằng native appender (append_data_chunk). Bảng phải append-only:
+                            # UPDATE, DELETE làm duckd dừng với lỗi, không bỏ qua âm thầm.
 
     - name: orders
-      writer: sql           # ghi bằng SQL: INSERT, UPDATE, DELETE theo đúng thứ tự WAL.
+      writer: sql           # ghi bằng SQL: INSERT (OR REPLACE), UPDATE, DELETE theo khóa chính. Cần PRIMARY KEY trong Postgres.
                             # Mỗi nhóm là MỘT transaction DuckDB cùng với UPDATE _meta. Không có tùy chọn tắt transaction:
                             # nếu tắt, crash giữa nhóm sẽ để lại một phần DML đã áp mà _meta cũ, và lần chạy lại áp trùng.
-      group_rows: 10000     # số thay đổi tối đa mỗi transaction. Đây là núm chỉnh duy nhất về transaction.
 
 target:
   file: /tmp/replica.duckdb # file DuckDB cục bộ. Bảng _meta(lsn) giữ LSN đã commit bền. Mọi bảng dùng chung file này.
+  group_rows: 1000000       # số thay đổi tối đa mỗi transaction khi stream, dùng chung cho mọi bảng. Snapshot là một transaction.
 
 run:
   endpos: null              # LSN dừng, dạng "X/Y", dùng cho test và bảo trì. null = chạy mãi.
@@ -44,6 +41,5 @@ run:
 #   - Lần chạy đầu (_meta.lsn = 0): EXPORT_SNAPSHOT + COPY binary trong snapshot đó, rồi stream từ consistent_point.
 #   - Các lần sau: stream từ _meta.lsn.
 #   - Feedback LSN gửi cho Postgres chỉ sau khi COMMIT DuckDB thành công, nên WAL chưa áp vẫn được giữ.
-#   - Snapshot (writer appender) là một transaction; writer sql cần khóa chính để UPDATE/DELETE theo khóa.
-#
-# Ghi chú hiện trạng: code duckd chưa có writer sql và chưa đọc nhiều bảng. Bảng orders ở trên là thiết kế, chưa chạy được.
+#   - Snapshot là một transaction cho mọi bảng; các bảng dùng chung một LSN nhất quán.
+#   - Writer sql: thay đổi được áp theo đúng thứ tự WAL, khóa chính quyết định dòng nào bị ghi đè hoặc xóa.
