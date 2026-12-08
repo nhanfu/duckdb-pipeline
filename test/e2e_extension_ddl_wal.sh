@@ -33,10 +33,10 @@ for ((t = 0; t < TIMEOUT_S; t++)); do
 done
 [ "$PG_V" = "$DK_V" ] || cluster_fail "orders không khớp sau DDL: postgres=$PG_V duckdb=$DK_V"
 
-if ! q "SELECT count(*) FROM extra" | head -n 1 | grep -qv "^E"; then
-  cluster_fail "DuckDB không có bảng extra sau CREATE TABLE trên Postgres"
+if ! q "SELECT count(*) FROM extra" | head -n 1 | grep -q "^E"; then
+  cluster_fail "DuckDB có bảng extra dù extra không nằm trong duck.tables"
 fi
 N2=$(q "SELECT note2 FROM orders WHERE id = 1" | sed -n 2p)
 [ "$N2" = "x" ] || cluster_fail "UPDATE cột mới không vào DuckDB: '$N2'"
 
-echo "PASS: DDL trên Postgres được áp vào DuckDB qua WAL, DML sau DDL khớp ($PG_V)"
+echo "PASS: DDL trên bảng trong duck.tables được áp qua WAL, DDL bảng ngoài duck.tables bị lọc, DML sau DDL khớp ($PG_V)"

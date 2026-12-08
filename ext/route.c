@@ -1,5 +1,7 @@
 #include "postgres.h"
 #include "access/xact.h"
+#include "nodes/pg_list.h"
+#include "nodes/value.h"
 #include "replication/message.h"
 #include "catalog/pg_class.h"
 #include "executor/executor.h"
@@ -487,6 +489,65 @@ static bool ddl_statement(Node *stmt)
 	}
 }
 
+static bool replicated_name(const char *name)
+{
+	const char *p = duck_tables != NULL ? duck_tables : "";
+
+	while (*p != '\0')
+	{
+		const char *colon = strchr(p, ':');
+		const char *end = strchr(p, ',');
+		size_t len;
+
+		if (colon == NULL || (end != NULL && colon > end))
+			return false;
+		len = colon - p;
+		if (strlen(name) == len && strncmp(p, name, len) == 0)
+			return true;
+		if (end == NULL)
+			break;
+		p = end + 1;
+	}
+	return false;
+}
+
+static bool rangevar_replicated(RangeVar *rv)
+{
+	return rv == NULL ? true : replicated_name(rv->relname);
+}
+
+static bool ddl_targets_replicated(Node *stmt)
+{
+	ListCell *lc;
+
+	switch (nodeTag(stmt))
+	{
+		case T_CreateStmt:
+			return rangevar_replicated(((CreateStmt *) stmt)->relation);
+		case T_AlterTableStmt:
+			return rangevar_replicated(((AlterTableStmt *) stmt)->relation);
+		case T_IndexStmt:
+			return rangevar_replicated(((IndexStmt *) stmt)->relation);
+		case T_RenameStmt:
+			return rangevar_replicated(((RenameStmt *) stmt)->relation);
+		case T_ViewStmt:
+			return rangevar_replicated(((ViewStmt *) stmt)->view);
+		case T_DropStmt:
+			foreach (lc, ((DropStmt *) stmt)->objects)
+			{
+				List *names = lfirst(lc);
+
+				if (replicated_name(strVal(llast(names))))
+					return true;
+			}
+			return false;
+		case T_CreateSchemaStmt:
+			return true;
+		default:
+			return false;
+	}
+}
+
 static bool utility_allowed(Node *stmt)
 {
 	switch (nodeTag(stmt))
@@ -526,7 +587,7 @@ static void duck_ProcessUtility(PlannedStmt *pstmt, const char *queryString, boo
 		prev_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 	else
 		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
-	if (!duck_duckdb_only && ddl_statement(pstmt->utilityStmt))
+	if (!duck_duckdb_only && ddl_statement(pstmt->utilityStmt) && ddl_targets_replicated(pstmt->utilityStmt))
 	{
 		char *sql = stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len);
 

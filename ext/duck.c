@@ -16,7 +16,7 @@ PG_MODULE_MAGIC;
 static char *duck_conninfo = NULL;
 static char *duck_slot = NULL;
 static char *duck_publication = NULL;
-static char *duck_tables = NULL;
+char *duck_tables = NULL;
 static char *duck_database_file = NULL;
 char *duck_sql_listen = NULL;
 char *duck_token_file = NULL;
