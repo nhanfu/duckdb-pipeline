@@ -293,7 +293,8 @@ const Repl = struct {
         }
         try ddl.appendSlice(gpa, ")");
         try self.exec(ddl.items);
-        if (t.writer == .sql or t.writer == .bag) try self.setupDeleteTable(t, cols, kinds, key.items);
+        const deletable = t.writer == .sql or t.writer == .bag or (t.writer == .appender and key.items.len > 0);
+        if (deletable) try self.setupDeleteTable(t, cols, kinds, key.items);
 
         const types = try gpa.alloc(c.duckdb_logical_type, cols.len);
         for (kinds, types) |k, *ty| ty.* = c.duckdb_create_logical_type(duckId(k));
@@ -588,9 +589,8 @@ const Repl = struct {
     }
 
     fn applyDelete(self: *Repl, ti: usize, key: []const pgo.Value) !void {
-        const t = &self.tables[ti];
-        if (t.writer == .appender) {
-            std.debug.print("thông điệp D chưa hỗ trợ: bảng {s} là append-only\n", .{t.name});
+        if (self.tables[ti].del_sql.len == 0) {
+            std.debug.print("thông điệp {s} cần khóa chính: bảng {s}\n", .{ "D", self.tables[ti].name });
             return error.ReplFailed;
         }
         try self.openGroup();
@@ -607,9 +607,8 @@ const Repl = struct {
     }
 
     fn applyUpdate(self: *Repl, ti: usize, old_key: ?[]const pgo.Value, new: []const pgo.Value) !void {
-        const t = &self.tables[ti];
-        if (t.writer == .appender) {
-            std.debug.print("thông điệp U chưa hỗ trợ: bảng {s} là append-only\n", .{t.name});
+        if (self.tables[ti].del_sql.len == 0) {
+            std.debug.print("thông điệp {s} cần khóa chính: bảng {s}\n", .{ "U", self.tables[ti].name });
             return error.ReplFailed;
         }
         try self.openGroup();

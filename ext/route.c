@@ -688,6 +688,11 @@ static bool utility_allowed(Node *stmt)
 			return true;
 		case T_AlterSystemStmt:
 		case T_AlterDatabaseSetStmt:
+		case T_GrantStmt:
+		case T_GrantRoleStmt:
+		case T_CreateRoleStmt:
+		case T_AlterRoleStmt:
+		case T_DropRoleStmt:
 			return true;
 		default:
 			return false;

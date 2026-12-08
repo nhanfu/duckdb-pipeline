@@ -35,7 +35,7 @@ Worker chỉ được đăng ký khi đã preload extension và có đủ `duck.
 
 ## Writer của từng bảng
 
-- **`appender`**: chỉ INSERT, đi qua DuckDB appender theo chunk 2048 dòng. UPDATE và DELETE bị từ chối và làm stream dừng.
+- **`appender`**: INSERT đi qua DuckDB appender theo chunk 2048 dòng. DELETE và UPDATE được áp qua đường SQL như writer `sql`, sau khi appender đã flush; bảng không có khóa chính thì DELETE và UPDATE làm stream dừng với thông báo rõ ràng.
 - **`sql`**: cần khóa chính. INSERT đi qua appender, DELETE gom thành lệnh `IN (...)` tối đa 1000 khóa, UPDATE được tách thành DELETE rồi INSERT.
 
 ## Replicator
@@ -51,7 +51,7 @@ Worker chỉ được đăng ký khi đã preload extension và có đủ `duck.
 ## DDL
 
 - **`duck.duckdb_only = off`**: hook `ProcessUtility` ghi DDL vào WAL bằng `LogLogicalMessage` với prefix `duck_ddl`, chỉ khi bảng đích nằm trong `duck.tables`. Replicator nhận message theo đúng thứ tự WAL, đóng appender, chạy DDL trong group transaction, rồi đánh dấu mọi bảng cần dựng lại từ Relation message kế tiếp.
-- **`duck.duckdb_only = on`**: DDL chạy trên DuckDB trước, trong transaction của session hiện tại. Sau đó mới chạy trên Postgres. Hai bên được commit trong `XACT_EVENT_PRE_COMMIT`. Nếu DuckDB lỗi thì Postgres báo lỗi và rollback.
+- **`duck.duckdb_only = on`**: GRANT, REVOKE và lệnh quản lý role (CREATE, ALTER, DROP ROLE) chạy trên Postgres và không vào DuckDB. DDL chạy trên DuckDB trước, trong transaction của session hiện tại. Sau đó mới chạy trên Postgres. Hai bên được commit trong `XACT_EVENT_PRE_COMMIT`. Nếu DuckDB lỗi thì Postgres báo lỗi và rollback.
 
 ## Định tuyến từ Postgres (`ext/route.c`)
 
@@ -83,7 +83,8 @@ Mỗi test dựng một cluster Postgres riêng trong thư mục tạm, nạp `l
 | Test | Kiểm tra |
 |---|---|
 | `e2e_extension_converges` | Snapshot và stream ghi trộn `appender` và `sql` khớp với Postgres |
-| `e2e_extension_append_only_rejects_update` | Bảng `appender` từ chối UPDATE |
+| `e2e_extension_appender_update_delete` | Bảng `appender` áp dụng UPDATE và DELETE, DuckDB khớp Postgres |
+| `e2e_extension_grant_under_duckdb_only` | GRANT, REVOKE và lệnh role chạy trên Postgres khi `duckdb_only` bật, không vào DuckDB |
 | `e2e_extension_kill_resume` | Kill worker giữa lúc ghi, Postgres khôi phục, DuckDB khớp lại |
 | `e2e_extension_endpoint_guards` | Token sai, nhiều câu lệnh, transaction không rò sang phiên khác |
 | `e2e_extension_read_routing` | SELECT đi qua DuckDB, catalog và bảng ngoài replicate về Postgres |
