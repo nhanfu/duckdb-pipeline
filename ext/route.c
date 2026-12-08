@@ -116,21 +116,48 @@ static bool recv_frame(int fd, char *kind, char **payload, uint32 *len)
 	return true;
 }
 
+static const DuckDbCfg *current_cfg(void)
+{
+	char *db;
+	const DuckDbCfg *d = NULL;
+
+	if (!duck_multi_db())
+		return NULL;
+	db = get_database_name(MyDatabaseId);
+	if (db != NULL)
+	{
+		d = duck_db_config(db);
+		pfree(db);
+	}
+	return d;
+}
+
+static const char *listen_addr(void)
+{
+	const DuckDbCfg *d;
+
+	if (!duck_multi_db())
+		return duck_sql_listen;
+	d = current_cfg();
+	return d != NULL ? d->listen : NULL;
+}
+
 static int endpoint_connect(void)
 {
 	struct sockaddr_in sa;
 	struct timeval tv = {30, 0};
 	char host[64];
+	const char *listen = listen_addr();
 	const char *colon;
 	int fd;
 
-	if (duck_sql_listen == NULL || *duck_sql_listen == '\0')
+	if (listen == NULL || *listen == '\0')
 		return -1;
-	colon = strrchr(duck_sql_listen, ':');
-	if (colon == NULL || colon - duck_sql_listen >= (long) sizeof host)
+	colon = strrchr(listen, ':');
+	if (colon == NULL || colon - listen >= (long) sizeof host)
 		return -1;
-	memcpy(host, duck_sql_listen, colon - duck_sql_listen);
-	host[colon - duck_sql_listen] = '\0';
+	memcpy(host, listen, colon - listen);
+	host[colon - listen] = '\0';
 	memset(&sa, 0, sizeof sa);
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons((uint16) atoi(colon + 1));
@@ -319,6 +346,8 @@ static bool db_in_scope(void)
 	char *db;
 	bool match;
 
+	if (duck_multi_db())
+		return current_cfg() != NULL;
 	if (duck_database == NULL || *duck_database == '\0')
 		return true;
 	db = get_database_name(MyDatabaseId);
@@ -335,7 +364,28 @@ static bool replicator_session(void)
 
 static bool duckdb_only_active(void)
 {
-	return duck_duckdb_only && db_in_scope() && !replicator_session();
+	const DuckDbCfg *d;
+
+	if (replicator_session())
+		return false;
+	if (duck_multi_db())
+	{
+		d = current_cfg();
+		return d != NULL && d->only;
+	}
+	return duck_duckdb_only && db_in_scope();
+}
+
+static bool read_scope(void)
+{
+	const DuckDbCfg *d;
+
+	if (duck_multi_db())
+	{
+		d = current_cfg();
+		return d != NULL && d->only;
+	}
+	return db_in_scope();
 }
 
 static bool read_eligible(QueryDesc *qd)
@@ -344,7 +394,7 @@ static bool read_eligible(QueryDesc *qd)
 	ListCell *lc;
 	int nrel = 0;
 
-	if (!duck_route_reads || !db_in_scope() || replicator_session() || qd->operation != CMD_SELECT || qd->dest == NULL || qd->dest->mydest != DestRemote)
+	if (!duck_route_reads || !read_scope() || replicator_session() || qd->operation != CMD_SELECT || qd->dest == NULL || qd->dest->mydest != DestRemote)
 		return false;
 	if (ps->rowMarks != NIL || ps->hasModifyingCTE)
 		return false;
@@ -532,7 +582,16 @@ static bool ddl_statement(Node *stmt)
 
 static bool replicated_name(const char *name)
 {
+	const DuckDbCfg *d = NULL;
 	const char *p = duck_tables != NULL ? duck_tables : "";
+
+	if (duck_multi_db())
+	{
+		d = current_cfg();
+		if (d == NULL)
+			return false;
+		p = d->tables;
+	}
 
 	while (*p != '\0')
 	{
@@ -603,6 +662,9 @@ static bool utility_allowed(Node *stmt)
 		case T_PrepareStmt:
 		case T_ExecuteStmt:
 		case T_ExplainStmt:
+			return true;
+		case T_CreatePublicationStmt:
+		case T_AlterPublicationStmt:
 			return true;
 		default:
 			return false;
@@ -938,7 +1000,17 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 		SetQueryCompletion(qc, CMDTAG_COPY, (uint64) total);
 }
 
-static void duck_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
+static int utility_depth = 0;
+
+static void run_utility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
+{
+	if (prev_ProcessUtility)
+		prev_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	else
+		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+}
+
+static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
 {
 	bool ddl = duckdb_only_active() && ddl_statement(pstmt->utilityStmt);
 
@@ -958,10 +1030,7 @@ static void duck_ProcessUtility(PlannedStmt *pstmt, const char *queryString, boo
 		txn_wrote = true;
 		duck_exec_or_error(sql, &res, "áp DDL vào DuckDB");
 	}
-	if (prev_ProcessUtility)
-		prev_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
-	else
-		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	run_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 	if (!duckdb_only_active() && ddl_statement(pstmt->utilityStmt) && ddl_targets_replicated(pstmt->utilityStmt))
 	{
 		char *sql = stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len);
@@ -972,6 +1041,25 @@ static void duck_ProcessUtility(PlannedStmt *pstmt, const char *queryString, boo
 		LogLogicalMessage("duck_ddl", sql, strlen(sql), true);
 #endif
 	}
+}
+
+static void duck_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
+{
+	if (utility_depth > 0)
+	{
+		run_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+		return;
+	}
+	utility_depth++;
+	PG_TRY();
+	{
+		duck_utility_top(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	}
+	PG_FINALLY();
+	{
+		utility_depth--;
+	}
+	PG_END_TRY();
 }
 
 static void duck_xact_cb(XactEvent event, void *arg)
