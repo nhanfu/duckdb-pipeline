@@ -6,7 +6,6 @@ const sqlendpoint = @import("sqlendpoint.zig");
 
 const gpa = std.heap.c_allocator;
 const vec_rows: usize = 2048;
-const sql_batch_max: usize = 1000;
 const batch_flush_rows: usize = 10000;
 const pg_epoch_us: i64 = 946684800 * 1_000_000;
 const copy_magic = "PGCOPY\n\xff\r\n\x00";
@@ -70,6 +69,11 @@ const Table = struct {
     pend_ins: std.ArrayList([]pgo.Value) = .empty,
     pend_del: std.ArrayList([]pgo.Value) = .empty,
     ins_keys: std.StringHashMapUnmanaged(void) = .empty,
+    del_table: [:0]const u8 = "",
+    del_sql: []const u8 = "",
+    del_clear: []const u8 = "",
+    del_chunk: c.duckdb_data_chunk = null,
+    del_vecs: []c.duckdb_vector = &.{},
 };
 
 fn nowMs() i64 {
@@ -103,22 +107,6 @@ fn pqRun(conn: *c.PGconn, sql: []const u8, want: c.ExecStatusType) !void {
     try pqCheck(res, want);
 }
 
-fn bindAt(stmt: c.duckdb_prepared_statement, idx: usize, kind: Kind, v: pgo.Value) void {
-    const i = idx + 1;
-    switch (v) {
-        .null => _ = c.duckdb_bind_null(stmt, @intCast(i)),
-        .binary => |b| switch (kind) {
-            .i16v => _ = c.duckdb_bind_int16(stmt, @intCast(i), std.mem.readInt(i16, b[0..2], .big)),
-            .i32v => _ = c.duckdb_bind_int32(stmt, @intCast(i), std.mem.readInt(i32, b[0..4], .big)),
-            .i64v => _ = c.duckdb_bind_int64(stmt, @intCast(i), std.mem.readInt(i64, b[0..8], .big)),
-            .f64v => _ = c.duckdb_bind_double(stmt, @intCast(i), @bitCast(std.mem.readInt(u64, b[0..8], .big))),
-            .boolv => _ = c.duckdb_bind_boolean(stmt, @intCast(i), b[0] != 0),
-            .tstz => _ = c.duckdb_bind_timestamp_tz(stmt, @intCast(i), .{ .micros = std.mem.readInt(i64, b[0..8], .big) + pg_epoch_us }),
-            .text => _ = c.duckdb_bind_varchar_length(stmt, @intCast(i), b.ptr, @intCast(b.len)),
-        },
-    }
-}
-
 const Repl = struct {
     pg: *c.PGconn = undefined,
     sqlc: *c.PGconn = undefined,
@@ -144,23 +132,6 @@ const Repl = struct {
         defer c.duckdb_destroy_result(&r);
         if (c.duckdb_query(self.db, z.ptr, &r) != c.DuckDBSuccess) {
             std.debug.print("lỗi SQL [{s}]: {s}\n", .{ sql, std.mem.span(c.duckdb_result_error(&r)) });
-            return error.ReplFailed;
-        }
-    }
-
-    fn prepare(self: *Repl, sql: []const u8, out: *c.duckdb_prepared_statement) !void {
-        if (c.duckdb_prepare(self.db, zstr(sql).ptr, out) != c.DuckDBSuccess) {
-            std.debug.print("lỗi chuẩn bị [{s}]: {s}\n", .{ sql, std.mem.span(c.duckdb_prepare_error(out.*)) });
-            return error.ReplFailed;
-        }
-    }
-
-    fn run(self: *Repl, stmt: c.duckdb_prepared_statement) !void {
-        _ = self;
-        var r: c.duckdb_result = undefined;
-        defer c.duckdb_destroy_result(&r);
-        if (c.duckdb_execute_prepared(stmt, &r) != c.DuckDBSuccess) {
-            std.debug.print("lỗi thực thi: {s}\n", .{std.mem.span(c.duckdb_result_error(&r))});
             return error.ReplFailed;
         }
     }
@@ -210,6 +181,7 @@ const Repl = struct {
         }
         try ddl.appendSlice(gpa, ")");
         try self.exec(ddl.items);
+        if (t.writer == .sql) try self.setupDeleteTable(t, cols, kinds, key.items);
 
         const types = try gpa.alloc(c.duckdb_logical_type, cols.len);
         for (kinds, types) |k, *ty| ty.* = c.duckdb_create_logical_type(duckId(k));
@@ -226,6 +198,34 @@ const Repl = struct {
         t.rows = 0;
 
         t.ready = true;
+    }
+
+    fn setupDeleteTable(self: *Repl, t: *Table, cols: []const pgo.Column, kinds: []const Kind, key: []const usize) !void {
+        const del_table = try std.fmt.allocPrintSentinel(gpa, "__duck_del_{s}", .{t.name}, 0);
+        var ddl: std.ArrayList(u8) = .empty;
+        var cond: std.ArrayList(u8) = .empty;
+        try ddl.print(gpa, "CREATE OR REPLACE TEMP TABLE \"{s}\"(", .{del_table});
+        const types = try gpa.alloc(c.duckdb_logical_type, key.len);
+        for (key, 0..) |ki, n| {
+            if (n > 0) {
+                try ddl.appendSlice(gpa, ", ");
+                try cond.appendSlice(gpa, " AND ");
+            }
+            try ddl.print(gpa, "\"{s}\" {s}", .{ cols[ki].name, sqlType(kinds[ki]) });
+            try cond.print(gpa, "d.\"{s}\" = \"{s}\".\"{s}\"", .{ cols[ki].name, t.name, cols[ki].name });
+            types[n] = c.duckdb_create_logical_type(duckId(kinds[ki]));
+        }
+        try ddl.appendSlice(gpa, ")");
+        try self.exec(ddl.items);
+        const chunk = c.duckdb_create_data_chunk(types.ptr, @intCast(key.len));
+        const vecs = try gpa.alloc(c.duckdb_vector, key.len);
+        for (vecs, 0..) |*v, i| v.* = c.duckdb_data_chunk_get_vector(chunk, @intCast(i));
+        for (vecs) |v| c.duckdb_vector_ensure_validity_writable(v);
+        t.del_table = del_table;
+        t.del_sql = try std.fmt.allocPrint(gpa, "DELETE FROM \"{s}\" WHERE EXISTS (SELECT 1 FROM \"{s}\" d WHERE {s})", .{ t.name, del_table, cond.items });
+        t.del_clear = try std.fmt.allocPrint(gpa, "DELETE FROM \"{s}\"", .{del_table});
+        t.del_chunk = chunk;
+        t.del_vecs = vecs;
     }
 
     fn onRelation(self: *Repl, oid: u32, name: []const u8, cols: []const pgo.Column) !void {
@@ -284,13 +284,16 @@ const Repl = struct {
 
     fn writeValue(self: *Repl, ti: usize, col: usize, row: usize, v: pgo.Value) void {
         const t = &self.tables[ti];
-        const vec = t.vecs[col];
+        writeCell(t.vecs[col], t.kinds[col], row, v);
+    }
+
+    fn writeCell(vec: c.duckdb_vector, kind: Kind, row: usize, v: pgo.Value) void {
         const validity = c.duckdb_vector_get_validity(vec);
         switch (v) {
             .null => c.duckdb_validity_set_row_invalid(validity, @intCast(row)),
             .binary => |b| {
                 c.duckdb_validity_set_row_valid(validity, @intCast(row));
-                switch (t.kinds[col]) {
+                switch (kind) {
                     .i16v => dataAt(i16, vec)[row] = std.mem.readInt(i16, b[0..2], .big),
                     .i32v => dataAt(i32, vec)[row] = std.mem.readInt(i32, b[0..4], .big),
                     .i64v => dataAt(i64, vec)[row] = std.mem.readInt(i64, b[0..8], .big),
@@ -368,47 +371,46 @@ const Repl = struct {
         if (t.pend_del.items.len >= batch_flush_rows) try self.flushAll(ti);
     }
 
-    fn execDelete(self: *Repl, t: *Table, rows: [][]pgo.Value) !void {
-        var sql: std.ArrayList(u8) = .empty;
-        if (t.key.len == 1) {
-            try sql.print(gpa, "DELETE FROM \"{s}\" WHERE \"{s}\" IN (", .{ t.name, t.col_names[t.key[0]] });
-            for (rows, 0..) |_, r| {
-                if (r > 0) try sql.appendSlice(gpa, ", ");
-                try sql.appendSlice(gpa, "?");
-            }
-            try sql.appendSlice(gpa, ")");
-        } else {
-            try sql.print(gpa, "DELETE FROM \"{s}\" WHERE ", .{t.name});
-            for (rows, 0..) |_, r| {
-                if (r > 0) try sql.appendSlice(gpa, " OR ");
-                try sql.appendSlice(gpa, "(");
-                for (t.key, 0..) |ki, n| {
-                    if (n > 0) try sql.appendSlice(gpa, " AND ");
-                    try sql.print(gpa, "\"{s}\" = ?", .{t.col_names[ki]});
-                }
-                try sql.appendSlice(gpa, ")");
+    fn appendDeleteChunk(app: c.duckdb_appender, t: *Table, rows: usize) !void {
+        c.duckdb_data_chunk_set_size(t.del_chunk, @intCast(rows));
+        if (c.duckdb_append_data_chunk(app, t.del_chunk) != c.DuckDBSuccess) {
+            std.debug.print("lỗi append khóa xóa: {s}\n", .{std.mem.span(c.duckdb_appender_error(app))});
+            return error.ReplFailed;
+        }
+        c.duckdb_data_chunk_reset(t.del_chunk);
+        for (t.del_vecs) |v| c.duckdb_vector_ensure_validity_writable(v);
+    }
+
+    fn execDelete(self: *Repl, t: *Table) !void {
+        var app: c.duckdb_appender = null;
+        if (c.duckdb_appender_create_ext(self.db, "temp", "main", t.del_table.ptr, &app) != c.DuckDBSuccess) {
+            _ = c.duckdb_appender_destroy(&app);
+            return fail("không mở được appender khóa xóa");
+        }
+        defer _ = c.duckdb_appender_destroy(&app);
+        var n: usize = 0;
+        for (t.pend_del.items) |row| {
+            for (t.key, t.del_vecs) |ki, vec| writeCell(vec, t.kinds[ki], n, row[ki]);
+            n += 1;
+            if (n == vec_rows) {
+                try appendDeleteChunk(app, t, n);
+                n = 0;
             }
         }
-        var stmt: c.duckdb_prepared_statement = null;
-        try self.prepare(sql.items, &stmt);
-        defer c.duckdb_destroy_prepare(&stmt);
-        var idx: usize = 0;
-        for (rows) |row| for (t.key) |ki| {
-            bindAt(stmt, idx, t.kinds[ki], row[ki]);
-            idx += 1;
-        };
-        try self.run(stmt);
+        if (n > 0) try appendDeleteChunk(app, t, n);
+        if (c.duckdb_appender_flush(app) != c.DuckDBSuccess) {
+            std.debug.print("lỗi flush khóa xóa: {s}\n", .{std.mem.span(c.duckdb_appender_error(app))});
+            return error.ReplFailed;
+        }
+        try self.exec(t.del_sql);
+        try self.exec(t.del_clear);
     }
 
     fn flushAll(self: *Repl, ti: usize) !void {
         const t = &self.tables[ti];
         if (t.pend_del.items.len == 0 and t.pend_ins.items.len == 0) return;
         try self.leaveAppender();
-        var start: usize = 0;
-        while (start < t.pend_del.items.len) : (start += sql_batch_max) {
-            const end = @min(start + sql_batch_max, t.pend_del.items.len);
-            try self.execDelete(t, t.pend_del.items[start..end]);
-        }
+        if (t.pend_del.items.len > 0) try self.execDelete(t);
         for (t.pend_del.items) |row| freeRow(row);
         t.pend_del.clearRetainingCapacity();
         for (t.pend_ins.items) |row| {
