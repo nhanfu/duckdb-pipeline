@@ -16,7 +16,7 @@ DK_ORDERS="SELECT concat_ws('|', count(*), sum(id), CAST(floor(sum(amount)) AS H
 PG_READINGS="SELECT concat_ws('|', count(*), sum(device_id), count(note), floor(sum(value))::numeric) FROM readings"
 DK_READINGS="SELECT concat_ws('|', count(*), sum(device_id), count(note), CAST(floor(sum(value)) AS HUGEINT)) FROM readings"
 
-worker_pid() { pgrep -f "postgres.*duck replicator" | head -n 1 || true; }
+worker_pid() { pgrep -u "$(id -un)" -f "postgres.*duck replicator" | head -n 1 || true; }
 
 write_batches() {
   local b

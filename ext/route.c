@@ -14,8 +14,14 @@
 #include "nodes/miscnodes.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
+#include "tcop/cmdtag.h"
 #include "tcop/dest.h"
 #include "tcop/utility.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_type_d.h"
+#include "libpq/libpq.h"
+#include "libpq/pqformat.h"
+#include "port/pg_bswap.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -24,6 +30,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
@@ -602,10 +609,344 @@ static bool utility_allowed(Node *stmt)
 	}
 }
 
+#define COPY_BATCH_ROWS 1000
+#define PG_EPOCH_OFFSET_US INT64CONST(946684800000000)
+
+static bool copy_stmt_routable(CopyStmt *stmt)
+{
+	ListCell *lc;
+	bool binary = false;
+
+	if (!stmt->is_from || stmt->is_program || stmt->filename != NULL || stmt->whereClause != NULL)
+		return false;
+	foreach (lc, stmt->options)
+	{
+		DefElem *d = lfirst_node(DefElem, lc);
+
+		if (strcmp(d->defname, "format") == 0)
+			binary = d->arg != NULL && strcmp(strVal(d->arg), "binary") == 0;
+	}
+	return binary;
+}
+
+static void copy_send_in_response(int ncols)
+{
+	StringInfoData b;
+	int i;
+
+	pq_beginmessage(&b, 'G');
+	pq_sendbyte(&b, 1);
+	pq_sendint16(&b, (uint16) ncols);
+	for (i = 0; i < ncols; i++)
+		pq_sendint16(&b, 1);
+	pq_endmessage(&b);
+	pq_flush();
+}
+
+static void copy_read_all(StringInfo data)
+{
+	StringInfoData msg;
+
+	initStringInfo(&msg);
+	for (;;)
+	{
+		int mtype;
+
+		pq_startmsgread();
+		mtype = pq_getbyte();
+		if (mtype == EOF)
+			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: mất kết nối khi COPY vào DuckDB")));
+		if (pq_getmessage(&msg, PQ_LARGE_MESSAGE_LIMIT))
+			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: mất kết nối khi COPY vào DuckDB")));
+		if (mtype == 'd')
+			appendBinaryStringInfo(data, msg.data, msg.len);
+		else if (mtype == 'c')
+			break;
+		else if (mtype == 'f')
+			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("duck: COPY bị client hủy: %s", msg.data)));
+		else
+			ereport(ERROR, (errcode(ERRCODE_PROTOCOL_VIOLATION), errmsg("duck: thông điệp không hợp lệ trong COPY: '%c'", mtype)));
+	}
+}
+
+static void copy_need(StringInfo data, size_t *pos, size_t n)
+{
+	if (*pos + n > (size_t) data->len)
+		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: dữ liệu COPY binary bị cắt cụt")));
+}
+
+static void copy_append_ident(StringInfo s, const char *name)
+{
+	const char *p;
+
+	appendStringInfoChar(s, '"');
+	for (p = name; *p; p++)
+	{
+		if (*p == '"')
+			appendStringInfoChar(s, '"');
+		appendStringInfoChar(s, *p);
+	}
+	appendStringInfoChar(s, '"');
+}
+
+static void copy_append_text(StringInfo s, const char *p, int len)
+{
+	int i;
+
+	appendStringInfoChar(s, '\'');
+	for (i = 0; i < len; i++)
+	{
+		if (p[i] == '\'')
+			appendStringInfoChar(s, '\'');
+		appendStringInfoChar(s, p[i]);
+	}
+	appendStringInfoChar(s, '\'');
+}
+
+static void copy_append_double(StringInfo s, double d)
+{
+	if (isnan(d))
+		appendStringInfoString(s, "'nan'::DOUBLE");
+	else if (isinf(d))
+		appendStringInfoString(s, d > 0 ? "'inf'::DOUBLE" : "'-inf'::DOUBLE");
+	else
+		appendStringInfo(s, "%.17g", d);
+}
+
+static void copy_append_value(StringInfo s, Oid typid, const char *p, int len)
+{
+	switch (typid)
+	{
+		case INT2OID:
+		{
+			uint16 v;
+
+			if (len != 2) break;
+			memcpy(&v, p, 2);
+			appendStringInfo(s, "%d", (int) (int16) pg_ntoh16(v));
+			return;
+		}
+		case INT4OID:
+		{
+			uint32 v;
+
+			if (len != 4) break;
+			memcpy(&v, p, 4);
+			appendStringInfo(s, "%d", (int) pg_ntoh32(v));
+			return;
+		}
+		case INT8OID:
+		{
+			uint64 v;
+
+			if (len != 8) break;
+			memcpy(&v, p, 8);
+			appendStringInfo(s, "%lld", (long long) pg_ntoh64(v));
+			return;
+		}
+		case FLOAT4OID:
+		{
+			uint32 v;
+			float f;
+
+			if (len != 4) break;
+			memcpy(&v, p, 4);
+			v = pg_ntoh32(v);
+			memcpy(&f, &v, 4);
+			copy_append_double(s, (double) f);
+			return;
+		}
+		case FLOAT8OID:
+		{
+			uint64 v;
+			double d;
+
+			if (len != 8) break;
+			memcpy(&v, p, 8);
+			v = pg_ntoh64(v);
+			memcpy(&d, &v, 8);
+			copy_append_double(s, d);
+			return;
+		}
+		case BOOLOID:
+			if (len != 1) break;
+			appendStringInfoString(s, p[0] != 0 ? "TRUE" : "FALSE");
+			return;
+		case TEXTOID:
+		case VARCHAROID:
+		case BPCHAROID:
+		case NAMEOID:
+			copy_append_text(s, p, len);
+			return;
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+		{
+			uint64 v;
+			int64 us;
+
+			if (len != 8) break;
+			memcpy(&v, p, 8);
+			us = (int64) pg_ntoh64(v);
+			if (us == PG_INT64_MAX || us == PG_INT64_MIN)
+				ereport(ERROR, (errmsg("duck: COPY chưa hỗ trợ giá trị timestamp vô hạn")));
+			us += PG_EPOCH_OFFSET_US;
+			if (typid == TIMESTAMPTZOID)
+				appendStringInfo(s, "(TIMESTAMPTZ '1970-01-01 00:00:00+00' + to_microseconds(%lld))", (long long) us);
+			else
+				appendStringInfo(s, "(TIMESTAMP '1970-01-01 00:00:00' + to_microseconds(%lld))", (long long) us);
+			return;
+		}
+		case BITOID:
+		{
+			uint32 nbits;
+
+			if (len < 4) break;
+			memcpy(&nbits, p, 4);
+			nbits = pg_ntoh32(nbits);
+			if (nbits != 1 || len != 5)
+				break;
+			appendStringInfoString(s, (p[4] & 0x80) ? "TRUE" : "FALSE");
+			return;
+		}
+		default:
+			break;
+	}
+	ereport(ERROR, (errmsg("duck: COPY chưa hỗ trợ kiểu cột OID %u hoặc độ dài trường không hợp lệ", typid)));
+}
+
+static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
+{
+	StringInfoData data;
+	StringInfoData sql;
+	Oid relid;
+	char *relname;
+	ListCell *lc;
+	Oid *types;
+	int ncols = list_length(stmt->attlist);
+	int col = 0;
+	size_t pos = 0;
+	int32 extlen;
+	int64 total = 0;
+	int batch = 0;
+	DuckResult res;
+
+	if (ncols == 0)
+		ereport(ERROR, (errmsg("duck: COPY vào DuckDB phải liệt kê tên cột")));
+	relid = RangeVarGetRelid(stmt->relation, AccessShareLock, false);
+	if (!relation_routable(relid))
+		ereport(ERROR, (errmsg("duck: COPY vào bảng không thuộc DuckDB")));
+	relname = get_rel_name(relid);
+	types = palloc(sizeof(Oid) * ncols);
+	initStringInfo(&sql);
+	appendStringInfoString(&sql, "INSERT INTO ");
+	copy_append_ident(&sql, relname);
+	appendStringInfoString(&sql, " (");
+	foreach (lc, stmt->attlist)
+	{
+		char *cname = strVal(lfirst(lc));
+		AttrNumber attnum = get_attnum(relid, cname);
+
+		if (attnum == InvalidAttrNumber)
+			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN), errmsg("cột \"%s\" không tồn tại", cname)));
+		types[col] = get_atttype(relid, attnum);
+		if (col > 0)
+			appendStringInfoString(&sql, ", ");
+		copy_append_ident(&sql, cname);
+		col++;
+	}
+	appendStringInfoString(&sql, ") VALUES ");
+
+	copy_send_in_response(ncols);
+	initStringInfo(&data);
+	copy_read_all(&data);
+
+	copy_need(&data, &pos, 11 + 4 + 4);
+	if (memcmp(data.data, "PGCOPY\n\377\r\n\0", 11) != 0)
+		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: COPY binary thiếu header PGCOPY")));
+	pos = 11;
+	pos += 4;
+	memcpy(&extlen, data.data + pos, 4);
+	pos += 4;
+	extlen = (int32) pg_ntoh32((uint32) extlen);
+	if (extlen < 0)
+		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: COPY binary có độ dài header mở rộng âm")));
+	copy_need(&data, &pos, (size_t) extlen);
+	pos += (size_t) extlen;
+
+	txn_begin_if_needed();
+	txn_wrote = true;
+	for (;;)
+	{
+		uint16 nf;
+		int i;
+
+		copy_need(&data, &pos, 2);
+		memcpy(&nf, data.data + pos, 2);
+		pos += 2;
+		if ((int16) pg_ntoh16(nf) == -1)
+			break;
+		if ((int) pg_ntoh16(nf) != ncols)
+			ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: COPY binary có %d trường, cần %d", (int) pg_ntoh16(nf), ncols)));
+
+		if (batch > 0)
+			appendStringInfoString(&sql, ", ");
+		appendStringInfoChar(&sql, '(');
+		for (i = 0; i < ncols; i++)
+		{
+			int32 flen;
+
+			copy_need(&data, &pos, 4);
+			memcpy(&flen, data.data + pos, 4);
+			pos += 4;
+			flen = (int32) pg_ntoh32((uint32) flen);
+			if (i > 0)
+				appendStringInfoString(&sql, ", ");
+			if (flen == -1)
+			{
+				appendStringInfoString(&sql, "NULL");
+				continue;
+			}
+			if (flen < 0)
+				ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: COPY binary có độ dài trường âm")));
+			copy_need(&data, &pos, (size_t) flen);
+			copy_append_value(&sql, types[i], data.data + pos, flen);
+			pos += (size_t) flen;
+		}
+		appendStringInfoChar(&sql, ')');
+		batch++;
+		total++;
+		if (batch == COPY_BATCH_ROWS)
+		{
+			duck_exec_or_error(sql.data, &res, "COPY vào DuckDB");
+			resetStringInfo(&sql);
+			appendStringInfoString(&sql, "INSERT INTO ");
+			copy_append_ident(&sql, relname);
+			appendStringInfoString(&sql, " (");
+			foreach (lc, stmt->attlist)
+			{
+				if (lc != list_head(stmt->attlist))
+					appendStringInfoString(&sql, ", ");
+				copy_append_ident(&sql, strVal(lfirst(lc)));
+			}
+			appendStringInfoString(&sql, ") VALUES ");
+			batch = 0;
+		}
+	}
+	if (batch > 0)
+		duck_exec_or_error(sql.data, &res, "COPY vào DuckDB");
+	if (qc != NULL)
+		SetQueryCompletion(qc, CMDTAG_COPY, (uint64) total);
+}
+
 static void duck_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
 {
 	bool ddl = duckdb_only_active() && ddl_statement(pstmt->utilityStmt);
 
+	if (duckdb_only_active() && nodeTag(pstmt->utilityStmt) == T_CopyStmt && copy_stmt_routable((CopyStmt *) pstmt->utilityStmt))
+	{
+		copy_from_duckdb((CopyStmt *) pstmt->utilityStmt, qc);
+		return;
+	}
 	if (duckdb_only_active() && !ddl && !utility_allowed(pstmt->utilityStmt))
 		ereport(ERROR, (errmsg("duck: câu lệnh này ghi dữ liệu nhưng duck.duckdb_only = on chỉ cho phép INSERT/UPDATE/DELETE và DDL")));
 	if (ddl)
