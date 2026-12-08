@@ -98,6 +98,8 @@ static bool parse_db_line(char *line, DuckDbCfg *d)
 	char *tables = NULL;
 	char *listen = NULL;
 	char *only = NULL;
+	char *slot = NULL;
+	char *pub = NULL;
 	char slug[NAMEDATALEN];
 	char buf[NAMEDATALEN * 2 + 64];
 
@@ -111,6 +113,10 @@ static bool parse_db_line(char *line, DuckDbCfg *d)
 			listen = tok + 7;
 		else if (strncmp(tok, "only=", 5) == 0)
 			only = tok + 5;
+		else if (strncmp(tok, "slot=", 5) == 0)
+			slot = tok + 5;
+		else if (strncmp(tok, "pub=", 4) == 0)
+			pub = tok + 4;
 		else
 			return false;
 	}
@@ -124,9 +130,9 @@ static bool parse_db_line(char *line, DuckDbCfg *d)
 	d->only = only != NULL && strcmp(only, "on") == 0;
 	make_slug(slug, name, sizeof slug);
 	snprintf(buf, sizeof buf, "duck_%s", slug);
-	d->slot = strdup(buf);
+	d->slot = strdup(slot != NULL ? slot : buf);
 	snprintf(buf, sizeof buf, "duck_%s_pub", slug);
-	d->publication = strdup(buf);
+	d->publication = strdup(pub != NULL ? pub : buf);
 	snprintf(buf, sizeof buf, "%s dbname=%s", duck_conninfo, name);
 	d->conninfo = strdup(buf);
 	snprintf(buf, sizeof buf, "%s/%s.duckdb", duck_data_dir, name);
