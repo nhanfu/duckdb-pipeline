@@ -648,6 +648,26 @@ static bool ddl_targets_replicated(Node *stmt)
 	}
 }
 
+static bool replica_identity_stmt(Node *stmt)
+{
+	AlterTableStmt *a;
+	ListCell *lc;
+
+	if (nodeTag(stmt) != T_AlterTableStmt)
+		return false;
+	a = (AlterTableStmt *) stmt;
+	if (a->cmds == NIL)
+		return false;
+	foreach (lc, a->cmds)
+	{
+		AlterTableCmd *c = lfirst_node(AlterTableCmd, lc);
+
+		if (c->subtype != AT_ReplicaIdentity)
+			return false;
+	}
+	return true;
+}
+
 static bool utility_allowed(Node *stmt)
 {
 	switch (nodeTag(stmt))
@@ -665,6 +685,9 @@ static bool utility_allowed(Node *stmt)
 			return true;
 		case T_CreatePublicationStmt:
 		case T_AlterPublicationStmt:
+			return true;
+		case T_AlterSystemStmt:
+		case T_AlterDatabaseSetStmt:
 			return true;
 		default:
 			return false;
@@ -1012,14 +1035,14 @@ static void run_utility(PlannedStmt *pstmt, const char *queryString, bool readOn
 
 static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
 {
-	bool ddl = duckdb_only_active() && ddl_statement(pstmt->utilityStmt);
+	bool ddl = duckdb_only_active() && ddl_statement(pstmt->utilityStmt) && !replica_identity_stmt(pstmt->utilityStmt);
 
 	if (duckdb_only_active() && nodeTag(pstmt->utilityStmt) == T_CopyStmt && copy_stmt_routable((CopyStmt *) pstmt->utilityStmt))
 	{
 		copy_from_duckdb((CopyStmt *) pstmt->utilityStmt, qc);
 		return;
 	}
-	if (duckdb_only_active() && !ddl && !utility_allowed(pstmt->utilityStmt))
+	if (duckdb_only_active() && !ddl && !utility_allowed(pstmt->utilityStmt) && !replica_identity_stmt(pstmt->utilityStmt))
 		ereport(ERROR, (errmsg("duck: câu lệnh này ghi dữ liệu nhưng duck.duckdb_only = on chỉ cho phép INSERT/UPDATE/DELETE và DDL")));
 	if (ddl)
 	{
@@ -1031,7 +1054,7 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 		duck_exec_or_error(sql, &res, "áp DDL vào DuckDB");
 	}
 	run_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
-	if (!duckdb_only_active() && ddl_statement(pstmt->utilityStmt) && ddl_targets_replicated(pstmt->utilityStmt))
+	if (!duckdb_only_active() && ddl_statement(pstmt->utilityStmt) && !replica_identity_stmt(pstmt->utilityStmt) && ddl_targets_replicated(pstmt->utilityStmt))
 	{
 		char *sql = stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len);
 
