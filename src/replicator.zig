@@ -13,16 +13,19 @@ const retry_seconds: u32 = 5;
 
 const Fail = error{ReplFailed};
 
-const Kind = enum { i16v, i32v, i64v, f64v, boolv, tstz, text };
+const Kind = enum { i16v, i32v, i64v, f32v, f64v, boolv, bit1, tstz, ts, text };
 
-fn kindOf(oid: u32) ?Kind {
+fn kindOf(oid: u32, typmod: i32) ?Kind {
     return switch (oid) {
         21 => .i16v,
         23 => .i32v,
         20 => .i64v,
+        700 => .f32v,
         701 => .f64v,
         16 => .boolv,
+        1560 => if (typmod == 1) .bit1 else null,
         1184 => .tstz,
+        1114 => .ts,
         25, 1043 => .text,
         else => null,
     };
@@ -33,9 +36,10 @@ fn sqlType(k: Kind) []const u8 {
         .i16v => "SMALLINT",
         .i32v => "INTEGER",
         .i64v => "BIGINT",
-        .f64v => "DOUBLE",
-        .boolv => "BOOLEAN",
+        .f32v, .f64v => "DOUBLE",
+        .boolv, .bit1 => "BOOLEAN",
         .tstz => "TIMESTAMPTZ",
+        .ts => "TIMESTAMP",
         .text => "VARCHAR",
     };
 }
@@ -45,9 +49,10 @@ fn duckId(k: Kind) c.duckdb_type {
         .i16v => c.DUCKDB_TYPE_SMALLINT,
         .i32v => c.DUCKDB_TYPE_INTEGER,
         .i64v => c.DUCKDB_TYPE_BIGINT,
-        .f64v => c.DUCKDB_TYPE_DOUBLE,
-        .boolv => c.DUCKDB_TYPE_BOOLEAN,
+        .f32v, .f64v => c.DUCKDB_TYPE_DOUBLE,
+        .boolv, .bit1 => c.DUCKDB_TYPE_BOOLEAN,
         .tstz => c.DUCKDB_TYPE_TIMESTAMP_TZ,
+        .ts => c.DUCKDB_TYPE_TIMESTAMP,
         .text => c.DUCKDB_TYPE_VARCHAR,
     };
 }
@@ -158,7 +163,7 @@ const Repl = struct {
         try ddl.print(gpa, "CREATE TABLE IF NOT EXISTS \"{s}\"(", .{t.name});
         var key: std.ArrayList(usize) = .empty;
         for (cols, 0..) |col, i| {
-            kinds[i] = kindOf(col.type_oid) orelse {
+            kinds[i] = kindOf(col.type_oid, col.typmod) orelse {
                 std.debug.print("kiểu oid {d} của cột {s} chưa hỗ trợ\n", .{ col.type_oid, col.name });
                 return error.ReplFailed;
             };
@@ -297,9 +302,11 @@ const Repl = struct {
                     .i16v => dataAt(i16, vec)[row] = std.mem.readInt(i16, b[0..2], .big),
                     .i32v => dataAt(i32, vec)[row] = std.mem.readInt(i32, b[0..4], .big),
                     .i64v => dataAt(i64, vec)[row] = std.mem.readInt(i64, b[0..8], .big),
+                    .f32v => dataAt(f64, vec)[row] = @as(f32, @bitCast(std.mem.readInt(u32, b[0..4], .big))),
                     .f64v => dataAt(f64, vec)[row] = @bitCast(std.mem.readInt(u64, b[0..8], .big)),
                     .boolv => dataAt(u8, vec)[row] = b[0],
-                    .tstz => dataAt(i64, vec)[row] = std.mem.readInt(i64, b[0..8], .big) + pg_epoch_us,
+                    .bit1 => dataAt(u8, vec)[row] = b[4] >> 7,
+                    .tstz, .ts => dataAt(i64, vec)[row] = std.mem.readInt(i64, b[0..8], .big) + pg_epoch_us,
                     .text => c.duckdb_vector_assign_string_element_len(vec, @intCast(row), b.ptr, b.len),
                 }
             },
@@ -643,7 +650,7 @@ const Repl = struct {
     }
 
     fn stream(self: *Repl, cfg: Config) !void {
-        self.sqlc = c.PQconnectdb(zstr(cfg.conn).ptr) orelse return fail("PQconnectdb trả null");
+        self.sqlc = c.PQconnectdb(zstr(try std.fmt.allocPrint(gpa, "{s} application_name=duck_replicator", .{cfg.conn})).ptr) orelse return fail("PQconnectdb trả null");
         if (c.PQstatus(self.sqlc) != c.CONNECTION_OK) return fail(std.mem.span(c.PQerrorMessage(self.sqlc)));
         self.pg = c.PQconnectdb(zstr(try std.fmt.allocPrint(gpa, "{s} replication=database", .{cfg.conn})).ptr) orelse return fail("PQconnectdb trả null");
         if (c.PQstatus(self.pg) != c.CONNECTION_OK) return fail(std.mem.span(c.PQerrorMessage(self.pg)));
@@ -752,7 +759,7 @@ fn lsnText(buf: []u8, lsn: u64) []const u8 {
 }
 
 fn loadColumns(sqlc: *c.PGconn, table: []const u8) ![]pgo.Column {
-    const q = try std.fmt.allocPrint(gpa, "SELECT a.attname::text, a.atttypid::int8, EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY (i.indkey::int2[])) FROM pg_attribute a WHERE a.attrelid = '{s}'::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum", .{table});
+    const q = try std.fmt.allocPrint(gpa, "SELECT a.attname::text, a.atttypid::int8, a.atttypmod::int4, EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY (i.indkey::int2[])) FROM pg_attribute a WHERE a.attrelid = '{s}'::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum", .{table});
     const res = c.PQexec(sqlc, zstr(q).ptr) orelse return fail("PQexec trả null");
     defer c.PQclear(res);
     try pqCheck(res, c.PGRES_TUPLES_OK);
@@ -764,7 +771,8 @@ fn loadColumns(sqlc: *c.PGconn, table: []const u8) ![]pgo.Column {
         col.* = .{
             .name = try gpa.dupe(u8, cell(res, ri, 0)),
             .type_oid = oid,
-            .is_key = cell(res, ri, 2)[0] == 't',
+            .typmod = std.fmt.parseInt(i32, cell(res, ri, 2), 10) catch return fail("typmod sai"),
+            .is_key = cell(res, ri, 3)[0] == 't',
         };
     }
     return cols;

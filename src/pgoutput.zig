@@ -40,6 +40,7 @@ pub const Reader = struct {
 pub const Column = struct {
     name: []const u8,
     type_oid: u32,
+    typmod: i32,
     is_key: bool,
 };
 
@@ -95,8 +96,8 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) Error!Message {
                 const flags = try r.u8v();
                 const cname = try r.cstr();
                 const type_oid = try r.u32v();
-                _ = try r.u32v();
-                col.* = .{ .name = cname, .type_oid = type_oid, .is_key = flags & 1 == 1 };
+                const typmod: i32 = @bitCast(try r.u32v());
+                col.* = .{ .name = cname, .type_oid = type_oid, .typmod = typmod, .is_key = flags & 1 == 1 };
             }
             return .{ .relation = .{ .oid = oid, .namespace = ns, .name = name, .cols = cols } };
         },

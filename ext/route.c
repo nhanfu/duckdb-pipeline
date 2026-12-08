@@ -1,5 +1,6 @@
 #include "postgres.h"
 #include "access/xact.h"
+#include "commands/dbcommands.h"
 #include "nodes/pg_list.h"
 #include "nodes/value.h"
 #include "replication/message.h"
@@ -15,6 +16,7 @@
 #include "nodes/plannodes.h"
 #include "tcop/dest.h"
 #include "tcop/utility.h"
+#include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/fmgroids.h"
@@ -305,13 +307,37 @@ static char *statement_text(QueryDesc *qd)
 	return stmt_slice(qd->sourceText, qd->plannedstmt->stmt_location, qd->plannedstmt->stmt_len);
 }
 
+static bool db_in_scope(void)
+{
+	char *db;
+	bool match;
+
+	if (duck_database == NULL || *duck_database == '\0')
+		return true;
+	db = get_database_name(MyDatabaseId);
+	match = db != NULL && strcmp(db, duck_database) == 0;
+	if (db != NULL)
+		pfree(db);
+	return match;
+}
+
+static bool replicator_session(void)
+{
+	return application_name != NULL && strcmp(application_name, "duck_replicator") == 0;
+}
+
+static bool duckdb_only_active(void)
+{
+	return duck_duckdb_only && db_in_scope() && !replicator_session();
+}
+
 static bool read_eligible(QueryDesc *qd)
 {
 	PlannedStmt *ps = qd->plannedstmt;
 	ListCell *lc;
 	int nrel = 0;
 
-	if (!duck_route_reads || qd->operation != CMD_SELECT || qd->dest == NULL || qd->dest->mydest != DestRemote)
+	if (!duck_route_reads || !db_in_scope() || replicator_session() || qd->operation != CMD_SELECT || qd->dest == NULL || qd->dest->mydest != DestRemote)
 		return false;
 	if (ps->rowMarks != NIL || ps->hasModifyingCTE)
 		return false;
@@ -452,13 +478,21 @@ static void route_write(QueryDesc *qd)
 	qd->estate->es_processed = n;
 }
 
-static void duck_ExecutorRun(QueryDesc *qd, ScanDirection direction, uint64 count)
+#if PG_VERSION_NUM >= 180000
+#define DUCK_RUN_PARAMS QueryDesc *qd, ScanDirection direction, uint64 count
+#define DUCK_RUN_ARGS qd, direction, count
+#else
+#define DUCK_RUN_PARAMS QueryDesc *qd, ScanDirection direction, uint64 count, bool execute_once
+#define DUCK_RUN_ARGS qd, direction, count, execute_once
+#endif
+
+static void duck_ExecutorRun(DUCK_RUN_PARAMS)
 {
 	if (direction == ForwardScanDirection && count == 0)
 	{
 		CmdType cmd = qd->plannedstmt->commandType;
 
-		if (duck_duckdb_only && (cmd == CMD_INSERT || cmd == CMD_UPDATE || cmd == CMD_DELETE || cmd == CMD_MERGE))
+		if (duckdb_only_active() && (cmd == CMD_INSERT || cmd == CMD_UPDATE || cmd == CMD_DELETE || cmd == CMD_MERGE))
 		{
 			route_write(qd);
 			return;
@@ -467,9 +501,9 @@ static void duck_ExecutorRun(QueryDesc *qd, ScanDirection direction, uint64 coun
 			return;
 	}
 	if (prev_ExecutorRun)
-		prev_ExecutorRun(qd, direction, count);
+		prev_ExecutorRun(DUCK_RUN_ARGS);
 	else
-		standard_ExecutorRun(qd, direction, count);
+		standard_ExecutorRun(DUCK_RUN_ARGS);
 }
 
 static bool ddl_statement(Node *stmt)
@@ -570,9 +604,9 @@ static bool utility_allowed(Node *stmt)
 
 static void duck_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
 {
-	bool ddl = duck_duckdb_only && ddl_statement(pstmt->utilityStmt);
+	bool ddl = duckdb_only_active() && ddl_statement(pstmt->utilityStmt);
 
-	if (duck_duckdb_only && !ddl && !utility_allowed(pstmt->utilityStmt))
+	if (duckdb_only_active() && !ddl && !utility_allowed(pstmt->utilityStmt))
 		ereport(ERROR, (errmsg("duck: câu lệnh này ghi dữ liệu nhưng duck.duckdb_only = on chỉ cho phép INSERT/UPDATE/DELETE và DDL")));
 	if (ddl)
 	{
@@ -587,11 +621,15 @@ static void duck_ProcessUtility(PlannedStmt *pstmt, const char *queryString, boo
 		prev_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 	else
 		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
-	if (!duck_duckdb_only && ddl_statement(pstmt->utilityStmt) && ddl_targets_replicated(pstmt->utilityStmt))
+	if (!duckdb_only_active() && ddl_statement(pstmt->utilityStmt) && ddl_targets_replicated(pstmt->utilityStmt))
 	{
 		char *sql = stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len);
 
+#if PG_VERSION_NUM >= 180000
 		LogLogicalMessage("duck_ddl", sql, strlen(sql), true, false);
+#else
+		LogLogicalMessage("duck_ddl", sql, strlen(sql), true);
+#endif
 	}
 }
 

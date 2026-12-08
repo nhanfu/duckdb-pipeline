@@ -22,6 +22,7 @@ char *duck_sql_listen = NULL;
 char *duck_token_file = NULL;
 bool duck_route_reads = true;
 bool duck_duckdb_only = false;
+char *duck_database = NULL;
 static int duck_group_rows = 1000000;
 
 static volatile sig_atomic_t duck_stop = 0;
@@ -107,7 +108,8 @@ void _PG_init(void)
 	DefineCustomIntVariable("duck.group_rows", "Số thay đổi tối đa mỗi transaction DuckDB khi stream", NULL, &duck_group_rows, 1000000, 1, INT_MAX, PGC_POSTMASTER, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("duck.route_reads", "Đọc qua DuckDB, chỉ chuyển về Postgres khi DuckDB không xử lý được", NULL, &duck_route_reads, true, PGC_USERSET, 0, NULL, NULL, NULL);
-	DefineCustomBoolVariable("duck.duckdb_only", "Mọi ghi chỉ vào DuckDB, Postgres không nhận ghi (ảnh hưởng toàn bộ database)", NULL, &duck_duckdb_only, false, PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("duck.duckdb_only", "Mọi ghi chỉ vào DuckDB, Postgres không nhận ghi (ảnh hưởng database trong duck.database, hoặc mọi database nếu duck.database rỗng)", NULL, &duck_duckdb_only, false, PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.database", "Database mà duck phục vụ đọc và duck.duckdb_only ghi, rỗng nghĩa là mọi database", NULL, &duck_database, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
 
 	duck_route_init();
 
