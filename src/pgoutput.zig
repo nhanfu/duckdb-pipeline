@@ -55,6 +55,7 @@ pub const Message = union(enum) {
     insert: struct { rel_oid: u32, new: []Value },
     update: struct { rel_oid: u32, key: ?[]Value, new: []Value },
     delete: struct { rel_oid: u32, key: []Value },
+    logical_message: struct { prefix: []const u8, content: []const u8 },
     other: u8,
 };
 
@@ -120,6 +121,13 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) Error!Message {
             const m = try r.u8v();
             if (m != 'K' and m != 'O') return error.BadMessage;
             return .{ .delete = .{ .rel_oid = oid, .key = try readTuple(&r, a) } };
+        },
+        'M' => {
+            _ = try r.u8v();
+            _ = try r.u64v();
+            const prefix = try r.cstr();
+            const n = try r.u32v();
+            return .{ .logical_message = .{ .prefix = prefix, .content = try r.take(n) } };
         },
         else => return .{ .other = kind },
     }

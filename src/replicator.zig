@@ -1,6 +1,8 @@
 const std = @import("std");
 const c = @import("c");
 const pgo = @import("pgoutput.zig");
+const dblock = @import("dblock.zig");
+const sqlendpoint = @import("sqlendpoint.zig");
 
 const gpa = std.heap.c_allocator;
 const vec_rows: usize = 2048;
@@ -171,6 +173,9 @@ const Repl = struct {
     fn setupTable(self: *Repl, ti: usize, cols: []const pgo.Column) void {
         const t = &self.tables[ti];
         if (t.ready) return;
+        const locked = !self.group_open;
+        if (locked) dblock.lock();
+        defer if (locked) dblock.unlock();
         const kinds = gpa.alloc(Kind, cols.len) catch fail("hết bộ nhớ");
         const names = gpa.alloc([]const u8, cols.len) catch fail("hết bộ nhớ");
         var ddl: std.ArrayList(u8) = .empty;
@@ -228,6 +233,7 @@ const Repl = struct {
 
     fn openGroup(self: *Repl) void {
         if (self.group_open) return;
+        dblock.lock();
         self.exec("BEGIN");
         self.group_open = true;
     }
@@ -430,6 +436,14 @@ const Repl = struct {
         self.queueDelete(ti, key);
     }
 
+    fn applyDdl(self: *Repl, sql: []const u8) void {
+        self.openGroup();
+        for (self.tables, 0..) |_, ti| self.flushAll(ti);
+        self.leaveAppender();
+        self.exec(sql);
+        for (self.tables) |*t| t.ready = false;
+    }
+
     fn applyUpdate(self: *Repl, ti: usize, old_key: ?[]const pgo.Value, new: []const pgo.Value) void {
         const t = &self.tables[ti];
         if (t.writer == .appender) {
@@ -451,6 +465,7 @@ const Repl = struct {
         const meta = std.fmt.bufPrint(&b, "UPDATE _meta SET lsn = {d}", .{end}) catch fail("sql");
         self.exec(meta);
         self.exec("COMMIT");
+        dblock.unlock();
         self.durable = end;
         self.group_open = false;
         self.group_rows = 0;
@@ -463,6 +478,7 @@ const Repl = struct {
         const meta = std.fmt.bufPrint(&b, "UPDATE _meta SET lsn = {d}", .{lsn}) catch fail("sql");
         self.exec(meta);
         self.exec("COMMIT");
+        dblock.unlock();
         self.durable = lsn;
         self.group_open = false;
     }
@@ -574,6 +590,9 @@ const Repl = struct {
             .insert => |m| self.applyInsert(self.byOid(m.rel_oid), m.new),
             .update => |m| self.applyUpdate(self.byOid(m.rel_oid), m.key, m.new),
             .delete => |m| self.applyDelete(self.byOid(m.rel_oid), m.key),
+            .logical_message => |m| {
+                if (std.mem.eql(u8, m.prefix, "duck_ddl")) self.applyDdl(m.content);
+            },
             .other => |k| {
                 std.debug.print("thông điệp {c} chưa hỗ trợ\n", .{k});
                 std.process.exit(1);
@@ -582,7 +601,7 @@ const Repl = struct {
     }
 };
 
-fn parseLsn(s: []const u8) u64 {
+pub fn parseLsn(s: []const u8) u64 {
     const i = std.mem.indexOfScalar(u8, s, '/') orelse fail("lsn sai định dạng");
     const hi = std.fmt.parseInt(u64, s[0..i], 16) catch fail("lsn sai");
     const lo = std.fmt.parseInt(u64, s[i + 1 ..], 16) catch fail("lsn sai");
@@ -625,28 +644,39 @@ fn parseTables(spec: []const u8) []Table {
     return list.items;
 }
 
-pub fn main(init: std.process.Init) !void {
-    var it = try init.minimal.args.iterateAllocator(gpa);
-    defer it.deinit();
-    _ = it.next();
-    var conn_s: []const u8 = "host=/var/run/postgresql dbname=p0_bench";
-    var slot: []const u8 = "duckd_slot";
-    var pub_name: []const u8 = "p0_pub";
-    var tables_spec: []const u8 = "readings:appender";
-    var db_path: []const u8 = "/tmp/duckd_p0.duckdb";
-    var group_max: u64 = 1_000_000;
-    var endpos: u64 = std.math.maxInt(u64);
-    while (it.next()) |arg| {
-        const eq = std.mem.indexOfScalar(u8, arg, '=') orelse fail("tham số phải có dạng khóa=giá_trị");
-        const k = arg[0..eq];
-        const v = arg[eq + 1 ..];
-        if (std.mem.eql(u8, k, "conn")) conn_s = v else if (std.mem.eql(u8, k, "slot")) slot = v else if (std.mem.eql(u8, k, "pub")) pub_name = v else if (std.mem.eql(u8, k, "tables")) tables_spec = v else if (std.mem.eql(u8, k, "db")) db_path = v else if (std.mem.eql(u8, k, "group")) group_max = try std.fmt.parseInt(u64, v, 10) else if (std.mem.eql(u8, k, "endpos")) endpos = parseLsn(v) else fail("tham số không biết");
-    }
+pub const Config = struct {
+    conn: []const u8,
+    slot: []const u8,
+    pub_name: []const u8,
+    tables_spec: []const u8,
+    db_path: []const u8,
+    group_max: u64,
+    endpos: u64,
+    sql_listen: ?[]const u8,
+    token: ?[]const u8,
+    should_stop: ?*const fn () bool = null,
+};
 
+pub fn run(cfg: Config) !void {
+    dblock.init();
+    const conn_s = cfg.conn;
+    const slot = cfg.slot;
+    const pub_name = cfg.pub_name;
+    const tables_spec = cfg.tables_spec;
+    const db_path = cfg.db_path;
+    const group_max = cfg.group_max;
+    const endpos = cfg.endpos;
+    const sql_listen = cfg.sql_listen;
     var db: c.duckdb_database = undefined;
     if (c.duckdb_open(zstr(db_path).ptr, &db) != c.DuckDBSuccess) fail("không mở được file duckdb");
     var dbc: c.duckdb_connection = undefined;
     if (c.duckdb_connect(db, &dbc) != c.DuckDBSuccess) fail("không kết nối được duckdb");
+    if (sql_listen) |listen| {
+        const token = cfg.token orelse fail("sql= cần token");
+        const colon = std.mem.lastIndexOfScalar(u8, listen, ':') orelse fail("sql= phải có dạng host:port");
+        const port = std.fmt.parseInt(u16, listen[colon + 1 ..], 10) catch fail("cổng sql sai");
+        sqlendpoint.start(.{ .host = listen[0..colon], .port = port, .token = token, .db = db });
+    }
     var repl = Repl{
         .db = dbc,
         .tables = parseTables(tables_spec),
@@ -712,7 +742,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var lb: [32]u8 = undefined;
-    const start_sql = try std.fmt.allocPrint(gpa, "START_REPLICATION SLOT {s} LOGICAL {s} (proto_version '1', publication_names '{s}', binary 'true')", .{ slot, lsnText(&lb, start_lsn), pub_name });
+    const start_sql = try std.fmt.allocPrint(gpa, "START_REPLICATION SLOT {s} LOGICAL {s} (proto_version '1', publication_names '{s}', binary 'true', messages 'true')", .{ slot, lsnText(&lb, start_lsn), pub_name });
     const sres = c.PQexec(pg, zstr(start_sql).ptr) orelse fail("PQexec trả null");
     pqCheck(sres, c.PGRES_COPY_BOTH);
     c.PQclear(sres);
@@ -721,6 +751,7 @@ pub fn main(init: std.process.Init) !void {
     const t0 = nowMs();
     const rows_before = repl.total_rows;
     while (!repl.done) {
+        if (cfg.should_stop) |stop| if (stop()) break;
         var buf: [*c]u8 = null;
         const n = c.PQgetCopyData(pg, &buf, 1);
         if (n == 0) {
@@ -732,6 +763,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (n == -1) break;
         if (n < 0) fail("kết nối replication bị lỗi");
+        if (cfg.should_stop) |stop| if (stop()) break;
         defer c.PQfreemem(buf);
         repl.handle(buf[0..@intCast(n)]);
     }

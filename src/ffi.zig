@@ -1,0 +1,37 @@
+const std = @import("std");
+const replicator = @import("replicator.zig");
+
+extern fn duck_stop_requested() c_int;
+
+fn stopRequested() bool {
+    return duck_stop_requested() != 0;
+}
+
+fn span(p: [*:0]const u8) []const u8 {
+    return std.mem.span(p);
+}
+
+pub export fn duck_replicator_run(
+    conn: [*:0]const u8,
+    slot: [*:0]const u8,
+    publication: [*:0]const u8,
+    tables: [*:0]const u8,
+    db_path: [*:0]const u8,
+    sql_listen: ?[*:0]const u8,
+    token: ?[*:0]const u8,
+    group_rows: c_int,
+) c_int {
+    replicator.run(.{
+        .conn = span(conn),
+        .slot = span(slot),
+        .pub_name = span(publication),
+        .tables_spec = span(tables),
+        .db_path = span(db_path),
+        .group_max = @intCast(group_rows),
+        .endpos = std.math.maxInt(u64),
+        .sql_listen = if (sql_listen) |p| span(p) else null,
+        .token = if (token) |p| span(p) else null,
+        .should_stop = stopRequested,
+    }) catch return 1;
+    return 0;
+}

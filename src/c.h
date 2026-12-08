@@ -2,3 +2,8 @@
 #include <libpq-fe.h>
 #include <poll.h>
 #include <time.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
