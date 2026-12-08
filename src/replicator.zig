@@ -57,7 +57,7 @@ fn duckId(k: Kind) c.duckdb_type {
     };
 }
 
-const Writer = enum { appender, sql };
+const Writer = enum { appender, sql, bag };
 
 const Table = struct {
     name: []const u8,
@@ -172,6 +172,9 @@ const Repl = struct {
             if (i > 0) try ddl.appendSlice(gpa, ", ");
             try ddl.print(gpa, "\"{s}\" {s}", .{ col.name, sqlType(kinds[i]) });
         }
+        if (t.writer == .bag) {
+            for (cols, 0..) |_, i| try key.append(gpa, i);
+        }
         if (t.writer == .sql) {
             if (key.items.len == 0) {
                 std.debug.print("bảng {s} ghi bằng sql cần khóa chính\n", .{t.name});
@@ -186,7 +189,7 @@ const Repl = struct {
         }
         try ddl.appendSlice(gpa, ")");
         try self.exec(ddl.items);
-        if (t.writer == .sql) try self.setupDeleteTable(t, cols, kinds, key.items);
+        if (t.writer == .sql or t.writer == .bag) try self.setupDeleteTable(t, cols, kinds, key.items);
 
         const types = try gpa.alloc(c.duckdb_logical_type, cols.len);
         for (kinds, types) |k, *ty| ty.* = c.duckdb_create_logical_type(duckId(k));
@@ -203,6 +206,30 @@ const Repl = struct {
         t.rows = 0;
 
         t.ready = true;
+    }
+
+    fn bagDeleteSql(name: []const u8, del_table: []const u8, cols: []const pgo.Column, key: []const usize) ![]u8 {
+        var plain: std.ArrayList(u8) = .empty;
+        var tq: std.ArrayList(u8) = .empty;
+        var part: std.ArrayList(u8) = .empty;
+        var tcond: std.ArrayList(u8) = .empty;
+        var t2dg: std.ArrayList(u8) = .empty;
+        for (key, 0..) |ki, n| {
+            const cn = cols[ki].name;
+            if (n > 0) {
+                try plain.appendSlice(gpa, ", ");
+                try tq.appendSlice(gpa, ", ");
+                try part.appendSlice(gpa, ", ");
+                try tcond.appendSlice(gpa, " AND ");
+                try t2dg.appendSlice(gpa, " AND ");
+            }
+            try plain.print(gpa, "\"{s}\"", .{cn});
+            try tq.print(gpa, "t.\"{s}\" AS \"{s}\"", .{ cn, cn });
+            try part.print(gpa, "t.\"{s}\"", .{cn});
+            try tcond.print(gpa, "tg.\"{s}\" IS NOT DISTINCT FROM dg.\"{s}\"", .{ cn, cn });
+            try t2dg.print(gpa, "t.\"{s}\" IS NOT DISTINCT FROM dg.\"{s}\"", .{ cn, cn });
+        }
+        return std.fmt.allocPrint(gpa, "DELETE FROM \"{s}\" WHERE rowid IN (WITH dg AS (SELECT {s}, count(*) AS k FROM \"{s}\" GROUP BY {s}), tg AS (SELECT t.rowid AS rid, {s}, row_number() OVER (PARTITION BY {s}) AS rn FROM \"{s}\" t JOIN dg ON {s}) SELECT tg.rid FROM tg JOIN dg ON {s} WHERE tg.rn <= dg.k)", .{ name, plain.items, del_table, plain.items, tq.items, part.items, name, t2dg.items, tcond.items });
     }
 
     fn setupDeleteTable(self: *Repl, t: *Table, cols: []const pgo.Column, kinds: []const Kind, key: []const usize) !void {
@@ -227,7 +254,10 @@ const Repl = struct {
         for (vecs, 0..) |*v, i| v.* = c.duckdb_data_chunk_get_vector(chunk, @intCast(i));
         for (vecs) |v| c.duckdb_vector_ensure_validity_writable(v);
         t.del_table = del_table;
-        t.del_sql = try std.fmt.allocPrint(gpa, "DELETE FROM \"{s}\" WHERE EXISTS (SELECT 1 FROM \"{s}\" d WHERE {s})", .{ t.name, del_table, cond.items });
+        t.del_sql = if (t.writer == .bag)
+            try bagDeleteSql(t.name, del_table, cols, key)
+        else
+            try std.fmt.allocPrint(gpa, "DELETE FROM \"{s}\" WHERE EXISTS (SELECT 1 FROM \"{s}\" d WHERE {s})", .{ t.name, del_table, cond.items });
         t.del_clear = try std.fmt.allocPrint(gpa, "DELETE FROM \"{s}\"", .{del_table});
         t.del_chunk = chunk;
         t.del_vecs = vecs;
@@ -784,7 +814,7 @@ fn parseTables(spec: []const u8) ![]Table {
     while (it.next()) |item| {
         const colon = std.mem.indexOfScalar(u8, item, ':') orelse return fail("tables phải có dạng tên:writer");
         const w = item[colon + 1 ..];
-        const writer: Writer = if (std.mem.eql(u8, w, "appender")) .appender else if (std.mem.eql(u8, w, "sql")) .sql else return fail("writer phải là appender hoặc sql");
+        const writer: Writer = if (std.mem.eql(u8, w, "appender")) .appender else if (std.mem.eql(u8, w, "sql")) .sql else if (std.mem.eql(u8, w, "bag")) .bag else return fail("writer phải là appender, sql hoặc bag");
         try list.append(gpa, .{ .name = item[0..colon], .writer = writer });
     }
     if (list.items.len == 0) return fail("tables trống");
