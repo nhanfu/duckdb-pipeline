@@ -13,7 +13,7 @@ const retry_seconds: u32 = 5;
 
 const Fail = error{ReplFailed};
 
-const Kind = enum { i16v, i32v, i64v, f32v, f64v, boolv, bit1, tstz, ts, text };
+const Kind = enum { i16v, i32v, i64v, f32v, f64v, boolv, bit1, tstz, ts, text, bytea, uuid, json, numeric };
 
 fn kindOf(oid: u32, typmod: i32) ?Kind {
     return switch (oid) {
@@ -27,6 +27,10 @@ fn kindOf(oid: u32, typmod: i32) ?Kind {
         1184 => .tstz,
         1114 => .ts,
         25, 1043 => .text,
+        17 => .bytea,
+        2950 => .uuid,
+        3802 => .json,
+        1700 => .numeric,
         else => null,
     };
 }
@@ -40,7 +44,8 @@ fn sqlType(k: Kind) []const u8 {
         .boolv, .bit1 => "BOOLEAN",
         .tstz => "TIMESTAMPTZ",
         .ts => "TIMESTAMP",
-        .text => "VARCHAR",
+        .text, .uuid, .json, .numeric => "VARCHAR",
+        .bytea => "BLOB",
     };
 }
 
@@ -53,8 +58,107 @@ fn duckId(k: Kind) c.duckdb_type {
         .boolv, .bit1 => c.DUCKDB_TYPE_BOOLEAN,
         .tstz => c.DUCKDB_TYPE_TIMESTAMP_TZ,
         .ts => c.DUCKDB_TYPE_TIMESTAMP,
-        .text => c.DUCKDB_TYPE_VARCHAR,
+        .text, .uuid, .json, .numeric => c.DUCKDB_TYPE_VARCHAR,
+        .bytea => c.DUCKDB_TYPE_BLOB,
     };
+}
+
+// Chuỗi hiển thị của uuid dạng 8-4-4-4-12 chữ số hex.
+fn uuidText(b: []const u8, out: *[36]u8) void {
+    const hex = "0123456789abcdef";
+    var o: usize = 0;
+    for (b[0..16], 0..) |byte, i| {
+        if (i == 4 or i == 6 or i == 8 or i == 10) {
+            out[o] = '-';
+            o += 1;
+        }
+        out[o] = hex[byte >> 4];
+        out[o + 1] = hex[byte & 0x0f];
+        o += 2;
+    }
+}
+
+// Giải mã numeric binary (base 10000) thành chuỗi thập phân đúng dscale. Trả về số byte đã ghi.
+fn numericText(b: []const u8, out: []u8) !usize {
+    const ndigits: i32 = std.mem.readInt(i16, b[0..2], .big);
+    const weight: i32 = std.mem.readInt(i16, b[2..4], .big);
+    const sign = std.mem.readInt(u16, b[4..6], .big);
+    const dscale: i32 = std.mem.readInt(i16, b[6..8], .big);
+    if (sign == 0xC000) return copyLit(out, "NaN");
+    const digit = struct {
+        fn at(bb: []const u8, n: i32, j: i32) i32 {
+            if (j < 0 or j >= n) return 0;
+            const p: usize = 8 + 2 * @as(usize, @intCast(j));
+            return std.mem.readInt(i16, bb[p..][0..2], .big);
+        }
+    }.at;
+    var o: usize = 0;
+    if (sign == 0x4000 and ndigits > 0) {
+        if (o >= out.len) return error.Overflow;
+        out[o] = '-';
+        o += 1;
+    }
+    // Phần nguyên
+    if (weight < 0) {
+        if (o >= out.len) return error.Overflow;
+        out[o] = '0';
+        o += 1;
+    } else {
+        var g: i32 = 0;
+        while (g <= weight) : (g += 1) {
+            const v = digit(b, ndigits, g);
+            var s: [4]u8 = undefined;
+            group4(v, &s);
+            // Nhóm đầu bỏ số 0 ở đầu, các nhóm sau giữ đủ 4 chữ số.
+            const txt: []const u8 = if (g == 0) trimLeadingZeros(&s) else &s;
+            if (o + txt.len > out.len) return error.Overflow;
+            @memcpy(out[o..][0..txt.len], txt);
+            o += txt.len;
+        }
+    }
+    // Phần thập phân: dscale chữ số, bắt đầu từ nhóm weight+1
+    if (dscale > 0) {
+        if (o + 1 + @as(usize, @intCast(dscale)) > out.len) return error.Overflow;
+        out[o] = '.';
+        o += 1;
+        var written: i32 = 0;
+        var j: i32 = weight + 1;
+        while (written < dscale) : (j += 1) {
+            const v = if (j < 0) 0 else digit(b, ndigits, j);
+            var s: [4]u8 = undefined;
+            group4(v, &s);
+            var k: usize = 0;
+            while (k < 4 and written < dscale) : (k += 1) {
+                out[o] = s[k];
+                o += 1;
+                written += 1;
+            }
+        }
+    }
+    return o;
+}
+
+// Ghi đúng 4 chữ số thập phân (có số 0 đệm) của v, v nằm trong 0..9999.
+fn group4(v: i32, s: *[4]u8) void {
+    var x: u32 = @intCast(v);
+    var i: usize = 4;
+    while (i > 0) {
+        i -= 1;
+        s[i] = @intCast('0' + x % 10);
+        x /= 10;
+    }
+}
+
+fn trimLeadingZeros(s: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i + 1 < s.len and s[i] == '0') i += 1;
+    return s[i..];
+}
+
+fn copyLit(out: []u8, s: []const u8) !usize {
+    if (s.len > out.len) return error.Overflow;
+    @memcpy(out[0..s.len], s);
+    return s.len;
 }
 
 const Writer = enum { appender, sql, bag };
@@ -338,6 +442,18 @@ const Repl = struct {
                     .bit1 => dataAt(u8, vec)[row] = b[4] >> 7,
                     .tstz, .ts => dataAt(i64, vec)[row] = std.mem.readInt(i64, b[0..8], .big) + pg_epoch_us,
                     .text => c.duckdb_vector_assign_string_element_len(vec, @intCast(row), b.ptr, b.len),
+                    .bytea => c.duckdb_vector_assign_string_element_len(vec, @intCast(row), b.ptr, b.len),
+                    .uuid => {
+                        var u: [36]u8 = undefined;
+                        uuidText(b, &u);
+                        c.duckdb_vector_assign_string_element_len(vec, @intCast(row), &u, u.len);
+                    },
+                    .json => c.duckdb_vector_assign_string_element_len(vec, @intCast(row), b[1..].ptr, b.len - 1),
+                    .numeric => {
+                        var buf: [16384]u8 = undefined;
+                        const n = numericText(b, &buf) catch std.debug.panic("numeric vượt 16384 byte", .{});
+                        c.duckdb_vector_assign_string_element_len(vec, @intCast(row), &buf, n);
+                    },
                 }
             },
         }
@@ -753,9 +869,11 @@ const Repl = struct {
         c.PQclear(cres);
 
         const ncols = try gpa.alloc(usize, self.tables.len);
+        const collist = try gpa.alloc([]const u8, self.tables.len);
         for (self.tables, 0..) |t, ti| {
             const cols = try loadColumns(self.sqlc, t.name);
             ncols[ti] = cols.len;
+            collist[ti] = try copyColumnList(cols);
             try self.setupTable(ti, cols);
         }
         const t0 = nowMs();
@@ -763,7 +881,7 @@ const Repl = struct {
         try pqRun(self.sqlc, try std.fmt.allocPrint(gpa, "SET TRANSACTION SNAPSHOT '{s}'", .{snap}), c.PGRES_COMMAND_OK);
         try self.openGroup();
         for (self.tables, 0..) |t, ti| {
-            const cp = c.PQexec(self.sqlc, zstr(try std.fmt.allocPrint(gpa, "COPY (SELECT * FROM \"{s}\") TO STDOUT (FORMAT binary)", .{t.name})).ptr) orelse return fail("PQexec trả null");
+            const cp = c.PQexec(self.sqlc, zstr(try std.fmt.allocPrint(gpa, "COPY (SELECT {s} FROM \"{s}\") TO STDOUT (FORMAT binary)", .{ collist[ti], t.name })).ptr) orelse return fail("PQexec trả null");
             try pqCheck(cp, c.PGRES_COPY_OUT);
             c.PQclear(cp);
             try self.loadCopy(self.sqlc, ti, ncols[ti]);
@@ -788,8 +906,18 @@ fn lsnText(buf: []u8, lsn: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{X}/{X}", .{ lsn >> 32, lsn & 0xffffffff }) catch unreachable;
 }
 
+// Danh sách cột "a", "b", ... theo đúng thứ tự loadColumns, để COPY không kéo generated column.
+fn copyColumnList(cols: []const pgo.Column) ![]const u8 {
+    var list: std.ArrayList(u8) = .empty;
+    for (cols, 0..) |col, i| {
+        if (i > 0) try list.appendSlice(gpa, ", ");
+        try list.print(gpa, "\"{s}\"", .{col.name});
+    }
+    return list.items;
+}
+
 fn loadColumns(sqlc: *c.PGconn, table: []const u8) ![]pgo.Column {
-    const q = try std.fmt.allocPrint(gpa, "SELECT a.attname::text, a.atttypid::int8, a.atttypmod::int4, EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY (i.indkey::int2[])) FROM pg_attribute a WHERE a.attrelid = '{s}'::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum", .{table});
+    const q = try std.fmt.allocPrint(gpa, "SELECT a.attname::text, a.atttypid::int8, a.atttypmod::int4, EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY (i.indkey::int2[])) FROM pg_attribute a WHERE a.attrelid = '\"{s}\"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum", .{table});
     const res = c.PQexec(sqlc, zstr(q).ptr) orelse return fail("PQexec trả null");
     defer c.PQclear(res);
     try pqCheck(res, c.PGRES_TUPLES_OK);

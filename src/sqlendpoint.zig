@@ -217,7 +217,15 @@ fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool 
 
     const dml = std.ascii.eqlIgnoreCase(w, "INSERT") or std.ascii.eqlIgnoreCase(w, "UPDATE") or std.ascii.eqlIgnoreCase(w, "DELETE");
     const ncols = c.duckdb_column_count(&r);
-    if (ncols > 0 and !dml) return sendResult(fd, &r, ncols, c.duckdb_row_count(&r), a);
+    if (ncols > 0 and !dml) {
+        // Chưa đọc đúng TIMESTAMPTZ qua C API (trả 0 hoặc NULL), nên báo lỗi thay vì trả giá trị sai.
+        var i: c.idx_t = 0;
+        while (i < ncols) : (i += 1) {
+            if (c.duckdb_column_type(&r, i) == c.DUCKDB_TYPE_TIMESTAMP_TZ)
+                return sendFrame(fd, 'E', "cột TIMESTAMPTZ chưa hỗ trợ qua endpoint, dùng epoch_us(cột) hoặc CAST sang TIMESTAMP");
+        }
+        return sendResult(fd, &r, ncols, c.duckdb_row_count(&r), a);
+    }
 
     const changed: u64 = @intCast(c.duckdb_rows_changed(&r));
     var tag_buf: [64]u8 = undefined;
@@ -254,6 +262,7 @@ fn sendResult(fd: c_int, r: *c.duckdb_result, ncols: c.idx_t, rows: c.idx_t, a: 
                 continue;
             }
             const s = c.duckdb_value_varchar(r, col, row);
+            if (s == null) return false;
             const span = std.mem.span(s);
             payload.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(i32, @intCast(span.len)))) catch return false;
             payload.appendSlice(a, span) catch return false;
