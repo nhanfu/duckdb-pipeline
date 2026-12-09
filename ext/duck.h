@@ -4,6 +4,8 @@
 #include "postgres.h"
 
 #define DUCK_MAX_DBS 16
+#define DUCK_MAX_PARTITIONS 8
+#define DUCK_MAX_BINDINGS 64
 
 typedef struct DuckDbCfg
 {
@@ -16,6 +18,22 @@ typedef struct DuckDbCfg
 	char *conninfo;
 	char *db_file;
 } DuckDbCfg;
+
+typedef struct DuckPartitionCfg
+{
+	char db[NAMEDATALEN];
+	char name[NAMEDATALEN];
+	char key[NAMEDATALEN];
+	char file[MAXPGPATH];
+} DuckPartitionCfg;
+
+typedef struct DuckBindingCfg
+{
+	char db[NAMEDATALEN];
+	char table[NAMEDATALEN];
+	char write_partition[NAMEDATALEN];
+	char read_partition[NAMEDATALEN];
+} DuckBindingCfg;
 
 extern char *duck_sql_listen;
 extern char *duck_token_file;

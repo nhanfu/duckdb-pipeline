@@ -30,6 +30,10 @@ static char *duck_data_dir = NULL;
 
 static DuckDbCfg duck_dbs[DUCK_MAX_DBS];
 static int duck_ndbs = 0;
+static DuckPartitionCfg duck_partitions[DUCK_MAX_PARTITIONS];
+static int duck_npartitions = 0;
+static DuckBindingCfg duck_bindings[DUCK_MAX_BINDINGS];
+static int duck_nbindings = 0;
 
 static volatile sig_atomic_t duck_stop = 0;
 
@@ -140,6 +144,211 @@ static bool parse_db_line(char *line, DuckDbCfg *d)
 	return true;
 }
 
+static bool keyword_is(const char *p, const char *kw)
+{
+	size_t n = strlen(kw);
+
+	return strncmp(p, kw, n) == 0 && (p[n] == ' ' || p[n] == '\t');
+}
+
+static bool valid_ident(const char *s)
+{
+	const char *c;
+
+	if (*s == '\0' || strlen(s) >= NAMEDATALEN)
+		return false;
+	for (c = s; *c != '\0'; c++)
+		if (!(isalnum((unsigned char) *c) || *c == '_'))
+			return false;
+	return true;
+}
+
+static bool parse_partition_line(char *line)
+{
+	char *tok;
+	char *save = NULL;
+	char *db = NULL;
+	char *name = NULL;
+	char *key = NULL;
+	char *file = NULL;
+	DuckPartitionCfg *p;
+	int i;
+
+	strtok_r(line, " \t\r\n", &save);
+	for (tok = strtok_r(NULL, " \t\r\n", &save); tok != NULL; tok = strtok_r(NULL, " \t\r\n", &save))
+	{
+		if (strncmp(tok, "db=", 3) == 0)
+			db = tok + 3;
+		else if (strncmp(tok, "name=", 5) == 0)
+			name = tok + 5;
+		else if (strncmp(tok, "key=", 4) == 0)
+			key = tok + 4;
+		else if (strncmp(tok, "file=", 5) == 0)
+			file = tok + 5;
+		else
+			return false;
+	}
+	if (db == NULL || name == NULL || key == NULL || file == NULL)
+		return false;
+	if (!valid_ident(db) || !valid_ident(name) || !valid_ident(key))
+		return false;
+	if (strlen(file) >= MAXPGPATH || strstr(file, "{key}") == NULL || file[0] == '/' || strstr(file, "..") != NULL)
+		return false;
+	for (i = 0; i < duck_npartitions; i++)
+		if (strcmp(duck_partitions[i].name, name) == 0)
+			return false;
+	if (duck_npartitions >= DUCK_MAX_PARTITIONS)
+	{
+		ereport(WARNING, (errmsg("duck: vượt quá %d partition trong duck.databases_file", DUCK_MAX_PARTITIONS)));
+		return false;
+	}
+	p = &duck_partitions[duck_npartitions++];
+	strlcpy(p->db, db, sizeof p->db);
+	strlcpy(p->name, name, sizeof p->name);
+	strlcpy(p->key, key, sizeof p->key);
+	strlcpy(p->file, file, sizeof p->file);
+	return true;
+}
+
+static bool parse_write_pipeline(const char *write, DuckBindingCfg *b)
+{
+	const char *part;
+	const char *suffix;
+	size_t len;
+
+	if (strcmp(write, "appender") == 0)
+		return true;
+	if (strncmp(write, "partition:", 10) != 0)
+		return false;
+	part = write + 10;
+	suffix = strstr(part, ">appender");
+	if (suffix == NULL || suffix[9] != '\0')
+		return false;
+	len = (size_t) (suffix - part);
+	if (len == 0 || len >= NAMEDATALEN)
+		return false;
+	memcpy(b->write_partition, part, len);
+	b->write_partition[len] = '\0';
+	return valid_ident(b->write_partition);
+}
+
+static bool parse_binding_line(char *line)
+{
+	char *tok;
+	char *save = NULL;
+	char *db = NULL;
+	char *name = NULL;
+	char *write = NULL;
+	char *read = NULL;
+	DuckBindingCfg *b;
+
+	strtok_r(line, " \t\r\n", &save);
+	for (tok = strtok_r(NULL, " \t\r\n", &save); tok != NULL; tok = strtok_r(NULL, " \t\r\n", &save))
+	{
+		if (strncmp(tok, "db=", 3) == 0)
+			db = tok + 3;
+		else if (strncmp(tok, "name=", 5) == 0)
+			name = tok + 5;
+		else if (strncmp(tok, "write=", 6) == 0)
+			write = tok + 6;
+		else if (strncmp(tok, "read=", 5) == 0)
+			read = tok + 5;
+		else
+			return false;
+	}
+	if (db == NULL || name == NULL || write == NULL)
+		return false;
+	if (!valid_ident(db) || !valid_ident(name) || duck_nbindings >= DUCK_MAX_BINDINGS)
+		return false;
+	b = &duck_bindings[duck_nbindings];
+	memset(b, 0, sizeof *b);
+	strlcpy(b->db, db, sizeof b->db);
+	strlcpy(b->table, name, sizeof b->table);
+	if (!parse_write_pipeline(write, b))
+		return false;
+	if (read != NULL && strcmp(read, "default") != 0)
+	{
+		if (strncmp(read, "partition:", 10) != 0 || !valid_ident(read + 10))
+			return false;
+		strlcpy(b->read_partition, read + 10, sizeof b->read_partition);
+	}
+	duck_nbindings++;
+	return true;
+}
+
+static bool table_listed(const char *tables, const char *name)
+{
+	char *copy = pstrdup(tables);
+	char *save = NULL;
+	char *item;
+	bool found = false;
+
+	for (item = strtok_r(copy, ",", &save); item != NULL && !found; item = strtok_r(NULL, ",", &save))
+	{
+		char *colon = strchr(item, ':');
+
+		if (colon != NULL)
+			*colon = '\0';
+		found = strcmp(item, name) == 0;
+	}
+	pfree(copy);
+	return found;
+}
+
+static const DuckPartitionCfg *find_partition(const char *db, const char *name)
+{
+	int i;
+
+	for (i = 0; i < duck_npartitions; i++)
+		if (strcmp(duck_partitions[i].db, db) == 0 && strcmp(duck_partitions[i].name, name) == 0)
+			return &duck_partitions[i];
+	return NULL;
+}
+
+static bool binding_valid(const DuckBindingCfg *b, int kept)
+{
+	const DuckDbCfg *d = duck_db_config(b->db);
+	int j;
+
+	if (d == NULL || !table_listed(d->tables, b->table))
+		return false;
+	for (j = 0; j < kept; j++)
+		if (strcmp(duck_bindings[j].db, b->db) == 0 && strcmp(duck_bindings[j].table, b->table) == 0)
+			return false;
+	if (b->write_partition[0] != '\0')
+	{
+		if (find_partition(b->db, b->write_partition) == NULL)
+			return false;
+		return strcmp(b->read_partition, b->write_partition) == 0;
+	}
+	return b->read_partition[0] == '\0';
+}
+
+static void validate_partitioning(void)
+{
+	int i;
+	int n;
+
+	for (i = 0, n = 0; i < duck_npartitions; i++)
+	{
+		if (duck_db_config(duck_partitions[i].db) != NULL)
+			duck_partitions[n++] = duck_partitions[i];
+		else
+			ereport(WARNING, (errmsg("duck: partition %s tham chiếu db %s không có trong duck.databases_file, bỏ qua", duck_partitions[i].name, duck_partitions[i].db)));
+	}
+	duck_npartitions = n;
+	for (i = 0, n = 0; i < duck_nbindings; i++)
+	{
+		if (binding_valid(&duck_bindings[i], n))
+			duck_bindings[n++] = duck_bindings[i];
+		else
+			ereport(WARNING, (errmsg("duck: bảng %s của db %s có cấu hình partition không hợp lệ, bỏ qua", duck_bindings[i].table, duck_bindings[i].db)));
+	}
+	duck_nbindings = n;
+	if (duck_npartitions > 0 || duck_nbindings > 0)
+		ereport(LOG, (errmsg("duck: %d partition, %d cấu hình bảng", duck_npartitions, duck_nbindings)));
+}
+
 static void load_db_configs(void)
 {
 	FILE *f;
@@ -168,6 +377,18 @@ static void load_db_configs(void)
 			p++;
 		if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0')
 			continue;
+		if (keyword_is(p, "partition"))
+		{
+			if (!parse_partition_line(p))
+				ereport(WARNING, (errmsg("duck: dòng %d của duck.databases_file (partition) không hợp lệ, bỏ qua", lineno)));
+			continue;
+		}
+		if (keyword_is(p, "table"))
+		{
+			if (!parse_binding_line(p))
+				ereport(WARNING, (errmsg("duck: dòng %d của duck.databases_file (table) không hợp lệ, bỏ qua", lineno)));
+			continue;
+		}
 		if (duck_ndbs >= DUCK_MAX_DBS)
 		{
 			ereport(WARNING, (errmsg("duck: vượt quá %d database trong duck.databases_file", DUCK_MAX_DBS)));
@@ -181,6 +402,7 @@ static void load_db_configs(void)
 		duck_ndbs++;
 	}
 	fclose(f);
+	validate_partitioning();
 }
 
 PGDLLEXPORT void duck_worker_main(Datum arg);
