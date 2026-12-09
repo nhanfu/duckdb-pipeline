@@ -3,6 +3,7 @@
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
 #include "storage/ipc.h"
+#include "lib/stringinfo.h"
 #include "utils/guc.h"
 #include "duck.h"
 #include <ctype.h>
@@ -37,7 +38,37 @@ static int duck_nbindings = 0;
 
 static volatile sig_atomic_t duck_stop = 0;
 
-extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *db_path, const char *sql_listen, const char *token, int group_rows);
+extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *partitions, const char *bindings, const char *db_path, const char *sql_listen, const char *token, int group_rows);
+
+static char *duck_partition_spec(const char *db)
+{
+	StringInfoData s;
+	int i;
+
+	initStringInfo(&s);
+	for (i = 0; i < duck_npartitions; i++)
+	{
+		if (strcmp(duck_partitions[i].db, db) != 0)
+			continue;
+		appendStringInfo(&s, "%s%s|%s|%s|%d", s.len > 0 ? ";" : "", duck_partitions[i].name, duck_partitions[i].key, duck_partitions[i].file, duck_partitions[i].max_open_files);
+	}
+	return s.data;
+}
+
+static char *duck_binding_spec(const char *db)
+{
+	StringInfoData s;
+	int i;
+
+	initStringInfo(&s);
+	for (i = 0; i < duck_nbindings; i++)
+	{
+		if (strcmp(duck_bindings[i].db, db) != 0 || duck_bindings[i].write_partition[0] == '\0')
+			continue;
+		appendStringInfo(&s, "%s%s|%s|%s", s.len > 0 ? ";" : "", duck_bindings[i].table, duck_bindings[i].write_partition, duck_bindings[i].read_partition);
+	}
+	return s.data;
+}
 
 int duck_stop_requested(void)
 {
@@ -444,7 +475,7 @@ void duck_worker_main(Datum arg)
 	}
 
 	elog(LOG, "duck: replicator khởi động");
-	rc = duck_replicator_run(conninfo, slot, publication, tables, db_file, listen, token, duck_group_rows);
+	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, listen, token, duck_group_rows);
 	elog(LOG, "duck: replicator dừng, mã %d", rc);
 	proc_exit(rc == 0 ? 0 : 1);
 }

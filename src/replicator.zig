@@ -3,6 +3,7 @@ const c = @import("c");
 const pgo = @import("pgoutput.zig");
 const dblock = @import("dblock.zig");
 const sqlendpoint = @import("sqlendpoint.zig");
+const build_options = @import("build_options");
 
 const gpa = std.heap.c_allocator;
 const vec_rows: usize = 2048;
@@ -11,6 +12,8 @@ const max_group_age_ms: i64 = 1000;
 const pg_epoch_us: i64 = 946684800 * 1_000_000;
 const copy_magic = "PGCOPY\n\xff\r\n\x00";
 const retry_seconds: u32 = 5;
+pub const part_memory_limit = "256MB";
+pub const part_threads = "1";
 
 const Fail = error{ReplFailed};
 
@@ -167,6 +170,10 @@ const Writer = enum { appender, sql, bag };
 const Table = struct {
     name: []const u8,
     writer: Writer,
+    part: ?usize = null,
+    read_part: ?usize = null,
+    cols: []pgo.Column = &.{},
+    cat: []pgo.Column = &.{},
     ready: bool = false,
     oid: u32 = 0,
     col_names: []const []const u8 = &.{},
@@ -184,6 +191,7 @@ const Table = struct {
     del_clear: []const u8 = "",
     del_chunk: c.duckdb_data_chunk = null,
     del_vecs: []c.duckdb_vector = &.{},
+    del_types: []c.duckdb_logical_type = &.{},
 };
 
 fn nowMs() i64 {
@@ -217,16 +225,191 @@ fn pqRun(conn: *c.PGconn, sql: []const u8, want: c.ExecStatusType) !void {
     try pqCheck(res, want);
 }
 
-const Repl = struct {
+const Sink = struct {
+    db: c.duckdb_connection,
+    tables: []Table,
+    app: c.duckdb_appender = null,
+    app_table: ?usize = null,
+};
+
+pub const PartCfg = struct { name: []const u8, key: []const u8, file: []const u8, max_open: usize };
+
+pub const PartSink = struct {
+    id: []const u8,
+    cfg: usize,
+    path: []const u8,
+    database: c.duckdb_database = undefined,
+    sink: Sink,
+    lsn: u64 = 0,
+    in_group: bool = false,
+    last_used: u64 = 0,
+};
+
+pub fn validKey(v: []const u8) bool {
+    if (v.len == 0 or v.len > 64) return false;
+    for (v) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-')) return false;
+    return true;
+}
+
+fn keyIndex(cols: []const pgo.Column, name: []const u8) ?usize {
+    for (cols, 0..) |col, i| if (std.mem.eql(u8, col.name, name)) return i;
+    return null;
+}
+
+fn partIndex(parts: []const PartCfg, name: []const u8) ?usize {
+    for (parts, 0..) |p, i| if (std.mem.eql(u8, p.name, name)) return i;
+    return null;
+}
+
+fn dupCols(cols: []const pgo.Column) ![]pgo.Column {
+    const out = try gpa.alloc(pgo.Column, cols.len);
+    for (cols, out) |col, *o| {
+        o.* = col;
+        o.name = try gpa.dupe(u8, col.name);
+        o.seq = if (col.seq) |q| try gpa.dupe(u8, q) else null;
+    }
+    return out;
+}
+
+fn makeDirs(dir: []const u8) !void {
+    var i: usize = 1;
+    while (i <= dir.len) : (i += 1) {
+        if (i < dir.len and dir[i] != '/') continue;
+        const part = dir[0..i];
+        if (part.len == 0) continue;
+        if (std.c.mkdir(zstr(part).ptr, 0o755) != 0 and std.c._errno().* != @intFromEnum(std.c.E.EXIST)) return fail("không tạo được thư mục partition");
+    }
+}
+
+pub fn openDuck(path: []const u8, memory: [:0]const u8, threads: [:0]const u8, read_only: bool, out: *c.duckdb_database) bool {
+    var cfg: c.duckdb_config = null;
+    if (c.duckdb_create_config(&cfg) != c.DuckDBSuccess) return false;
+    defer c.duckdb_destroy_config(&cfg);
+    _ = c.duckdb_set_config(cfg, "memory_limit", memory.ptr);
+    _ = c.duckdb_set_config(cfg, "threads", threads.ptr);
+    if (read_only) _ = c.duckdb_set_config(cfg, "access_mode", "READ_ONLY");
+    var err: [*c]u8 = null;
+    const zpath = zstr(path);
+    defer gpa.free(zpath);
+    const ok = c.duckdb_open_ext(zpath.ptr, out, cfg, &err) == c.DuckDBSuccess;
+    if (err != null) {
+        if (!ok) std.debug.print("lỗi mở {s}: {s}\n", .{ path, std.mem.span(err) });
+        c.duckdb_free(err);
+    }
+    return ok;
+}
+
+pub fn fileExists(path: []const u8) bool {
+    const z = zstr(path);
+    defer gpa.free(z);
+    return std.c.access(z.ptr, 0) == 0;
+}
+
+fn unlinkPart(path: []const u8) void {
+    const z = zstr(path);
+    defer gpa.free(z);
+    _ = std.c.unlink(z.ptr);
+    const w = std.fmt.allocPrintSentinel(gpa, "{s}.wal", .{path}, 0) catch return;
+    defer gpa.free(w);
+    _ = std.c.unlink(w.ptr);
+}
+
+const Marker = union(enum) { empty, foreign, marked: []u8 };
+
+fn markerOf(conn: c.duckdb_connection, name: []const u8) !Marker {
+    var res: c.duckdb_result = undefined;
+    if (c.duckdb_query(conn, "SELECT count(*) FROM information_schema.tables WHERE table_name = '_meta'", &res) != c.DuckDBSuccess) {
+        c.duckdb_destroy_result(&res);
+        return .foreign;
+    }
+    const has_meta = c.duckdb_value_int64(&res, 0, 0) > 0;
+    c.duckdb_destroy_result(&res);
+    if (!has_meta) return .empty;
+    const q = try std.fmt.allocPrintSentinel(gpa, "SELECT key FROM _partition WHERE name = '{s}'", .{name}, 0);
+    defer gpa.free(q);
+    defer c.duckdb_destroy_result(&res);
+    if (c.duckdb_query(conn, q.ptr, &res) != c.DuckDBSuccess) return .foreign;
+    if (c.duckdb_row_count(&res) == 0) return .foreign;
+    const v = c.duckdb_value_varchar(&res, 0, 0);
+    if (v == null) return .foreign;
+    defer c.duckdb_free(v);
+    return .{ .marked = try gpa.dupe(u8, std.mem.span(v)) };
+}
+
+pub fn keyFromPath(template: []const u8, rel: []const u8) ?[]const u8 {
+    const at = std.mem.indexOf(u8, template, "{key}") orelse return null;
+    if (!std.mem.startsWith(u8, rel, template[0..at])) return null;
+    var len: usize = 1;
+    while (len <= 64 and at + len <= rel.len) : (len += 1) {
+        const k = rel[at .. at + len];
+        if (!validKey(k)) break;
+        const full = std.mem.replaceOwned(u8, gpa, template, "{key}", k) catch return null;
+        defer gpa.free(full);
+        if (std.mem.eql(u8, full, rel)) return k;
+    }
+    return null;
+}
+
+fn releaseTable(t: *Table) void {
+    if (t.chunk != null) c.duckdb_destroy_data_chunk(&t.chunk);
+    if (t.del_chunk != null) c.duckdb_destroy_data_chunk(&t.del_chunk);
+    for (t.types) |*ty| c.duckdb_destroy_logical_type(ty);
+    for (t.del_types) |*ty| c.duckdb_destroy_logical_type(ty);
+    gpa.free(t.types);
+    gpa.free(t.del_types);
+    gpa.free(t.vecs);
+    gpa.free(t.del_vecs);
+    gpa.free(t.kinds);
+    for (t.col_names) |n| gpa.free(n);
+    gpa.free(t.col_names);
+    gpa.free(t.key);
+    for (t.pend_ins.items) |row| Repl.freeRow(row);
+    for (t.pend_del.items) |row| Repl.freeRow(row);
+    t.pend_ins.deinit(gpa);
+    t.pend_del.deinit(gpa);
+    var it = t.ins_keys.keyIterator();
+    while (it.next()) |k| gpa.free(@constCast(k.*));
+    t.ins_keys.deinit(gpa);
+    if (t.del_table.len > 0) gpa.free(t.del_table);
+    gpa.free(t.del_sql);
+    gpa.free(t.del_clear);
+    t.* = .{ .name = t.name, .writer = t.writer, .part = t.part, .read_part = t.read_part };
+}
+
+fn closePartDb(ps: *PartSink) void {
+    for (ps.sink.tables) |*t| releaseTable(t);
+    if (ps.sink.app_table != null) _ = c.duckdb_appender_destroy(&ps.sink.app);
+    ps.sink.app_table = null;
+    c.duckdb_disconnect(&ps.sink.db);
+    c.duckdb_close(&ps.database);
+}
+
+fn closePartHandles(ps: *PartSink) void {
+    closePartDb(ps);
+    gpa.free(ps.sink.tables);
+    gpa.free(ps.id);
+    gpa.free(ps.path);
+    gpa.destroy(ps);
+}
+
+pub var g_repl: ?*Repl = null;
+
+pub const Repl = struct {
     pg: *c.PGconn = undefined,
     sqlc: *c.PGconn = undefined,
     has_conns: bool = false,
-    db: c.duckdb_connection,
-    tables: []Table,
+    main: Sink,
+    sink: *Sink,
+    parts: []PartCfg = &.{},
+    open_parts: std.StringHashMapUnmanaged(*PartSink) = .empty,
+    ddl_enabled: bool = false,
+    db_dir: []const u8 = ".",
+    main_path: []const u8 = "",
+    txn_lsn: u64 = 0,
+    tick: u64 = 0,
+    snapshotting: bool = false,
     group_max: u64,
     endpos: u64,
-    app: c.duckdb_appender = null,
-    app_table: ?usize = null,
     group_open: bool = false,
     group_opened_ms: i64 = 0,
     group_rows: u64 = 0,
@@ -241,26 +424,279 @@ const Repl = struct {
         const z = zstr(sql);
         var r: c.duckdb_result = undefined;
         defer c.duckdb_destroy_result(&r);
-        if (c.duckdb_query(self.db, z.ptr, &r) != c.DuckDBSuccess) {
+        if (c.duckdb_query(self.sink.db, z.ptr, &r) != c.DuckDBSuccess) {
             std.debug.print("lỗi SQL [{s}]: {s}\n", .{ sql, std.mem.span(c.duckdb_result_error(&r)) });
             return error.ReplFailed;
         }
     }
 
+    fn rememberCols(self: *Repl, ti: usize, cols: []const pgo.Column) !void {
+        if (self.main.tables[ti].part == null) return;
+        self.main.tables[ti].cols = try dupCols(cols);
+        self.main.tables[ti].cat = try loadColumns(self.sqlc, self.main.tables[ti].name);
+    }
+
+    fn execOn(self: *Repl, s: *Sink, sql: []const u8) !void {
+        const saved = self.sink;
+        self.sink = s;
+        defer self.sink = saved;
+        try self.exec(sql);
+    }
+
+    fn partHasTable(self: *Repl, name: []const u8) !bool {
+        var buf: [256]u8 = undefined;
+        const q = try std.fmt.bufPrint(&buf, "SELECT count(*) FROM information_schema.tables WHERE table_name = '{s}'", .{name});
+        var res: c.duckdb_result = undefined;
+        if (c.duckdb_query(self.sink.db, zstr(q).ptr, &res) != c.DuckDBSuccess) return fail("không kiểm tra được bảng partition");
+        defer c.duckdb_destroy_result(&res);
+        return c.duckdb_value_int64(&res, 0, 0) > 0;
+    }
+
+    fn partFor(self: *Repl, ti: usize, vals: []const pgo.Value) !?*PartSink {
+        const pi = self.main.tables[ti].part.?;
+        const idx = keyIndex(self.main.tables[ti].cols, self.parts[pi].key) orelse return fail("bảng partition thiếu cột khóa");
+        const b = switch (vals[idx]) {
+            .binary => |x| x,
+            .null => return fail("khóa partition là NULL"),
+        };
+        var kb: [32]u8 = undefined;
+        const v: []const u8 = switch (self.main.tables[ti].kinds[idx]) {
+            .i16v => try std.fmt.bufPrint(&kb, "{d}", .{std.mem.readInt(i16, b[0..2], .big)}),
+            .i32v => try std.fmt.bufPrint(&kb, "{d}", .{std.mem.readInt(i32, b[0..4], .big)}),
+            .i64v => try std.fmt.bufPrint(&kb, "{d}", .{std.mem.readInt(i64, b[0..8], .big)}),
+            .text => b,
+            else => return fail("kiểu cột khóa partition chưa hỗ trợ"),
+        };
+        if (!validKey(v)) return fail("giá trị khóa partition không hợp lệ");
+        var buf: [96]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buf, "{d}:{s}", .{ pi, v });
+        self.tick += 1;
+        const ps = self.open_parts.get(id) orelse try self.openPart(pi, v, id);
+        ps.last_used = self.tick;
+        if (!self.snapshotting and self.txn_lsn <= ps.lsn) return null;
+        return ps;
+    }
+
+    fn ensureBegin(self: *Repl, ps: *PartSink) !void {
+        if (ps.in_group) return;
+        try self.execOn(&ps.sink, "BEGIN");
+        ps.in_group = true;
+    }
+
+    fn insertPart(self: *Repl, ti: usize, vals: []const pgo.Value) !void {
+        const ps = (try self.partFor(ti, vals)) orelse return;
+        try self.ensureBegin(ps);
+        const saved = self.sink;
+        self.sink = &ps.sink;
+        defer self.sink = saved;
+        if (!ps.sink.tables[ti].ready) try self.setupTableCat(ti, self.main.tables[ti].cols, self.main.tables[ti].cat);
+        try self.appendRow(ti, vals);
+    }
+
+    fn routeRow(self: *Repl, ti: usize, vals: []const pgo.Value) !void {
+        if (self.main.tables[ti].part != null) return self.insertPart(ti, vals);
+        try self.appendRow(ti, vals);
+    }
+
+    pub fn partPath(self: *Repl, pi: usize, key: []const u8) ![]u8 {
+        const rel = try std.mem.replaceOwned(u8, gpa, self.parts[pi].file, "{key}", key);
+        defer gpa.free(rel);
+        return std.fs.path.join(gpa, &.{ self.db_dir, rel });
+    }
+
+    pub fn openSink(self: *Repl, pi: usize, key: []const u8) ?*PartSink {
+        var buf: [96]u8 = undefined;
+        const id = std.fmt.bufPrint(&buf, "{d}:{s}", .{ pi, key }) catch return null;
+        return self.open_parts.get(id);
+    }
+
+    pub fn releaseSink(self: *Repl, ps: *PartSink) bool {
+        if (ps.in_group) return false;
+        _ = self.open_parts.remove(ps.id);
+        closePartHandles(ps);
+        return true;
+    }
+
+    fn openPartDb(self: *Repl, ps: *PartSink) !void {
+        _ = self;
+        ps.database = null;
+        ps.sink.db = null;
+        if (!openDuck(ps.path, part_memory_limit, part_threads, false, &ps.database)) return fail("không mở được file partition");
+        if (c.duckdb_connect(ps.database, &ps.sink.db) != c.DuckDBSuccess) {
+            c.duckdb_close(&ps.database);
+            return fail("không kết nối được file partition");
+        }
+    }
+
+    fn openPart(self: *Repl, pi: usize, key: []const u8, id: []const u8) !*PartSink {
+        const path = try self.partPath(pi, key);
+        if (std.mem.eql(u8, path, self.main_path)) return fail("file partition trùng file DuckDB chính");
+        if (std.fs.path.dirname(path)) |d| try makeDirs(d);
+        const existed = fileExists(path);
+        const ps = try gpa.create(PartSink);
+        ps.* = .{ .id = try gpa.dupe(u8, id), .cfg = pi, .path = path, .sink = .{ .db = undefined, .tables = &.{} } };
+        try self.openPartDb(ps);
+        ps.sink.tables = try gpa.alloc(Table, self.main.tables.len);
+        for (self.main.tables, ps.sink.tables) |mt, *t| t.* = .{ .name = mt.name, .writer = mt.writer };
+        errdefer closePartHandles(ps);
+        if (existed) {
+            const mk = try markerOf(ps.sink.db, self.parts[pi].name);
+            switch (mk) {
+                .empty => {},
+                .foreign => {
+                    std.debug.print("file {s} không có dấu partition {s}\n", .{ path, self.parts[pi].name });
+                    return error.ReplFailed;
+                },
+                .marked => |k| {
+                    defer gpa.free(k);
+                    if (!std.mem.eql(u8, k, key)) {
+                        std.debug.print("file {s} mang khóa {s}, cần {s}\n", .{ path, k, key });
+                        return error.ReplFailed;
+                    }
+                },
+            }
+            if (self.snapshotting) {
+                closePartDb(ps);
+                unlinkPart(path);
+                try self.openPartDb(ps);
+            }
+        }
+        const saved = self.sink;
+        self.sink = &ps.sink;
+        defer self.sink = saved;
+        try self.exec("CREATE TABLE IF NOT EXISTS _meta(lsn BIGINT)");
+        try self.exec("INSERT INTO _meta SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM _meta)");
+        try self.exec("CREATE TABLE IF NOT EXISTS _partition(name VARCHAR, key VARCHAR)");
+        try self.exec(try std.fmt.allocPrint(self.arena.allocator(), "INSERT INTO _partition SELECT '{s}', '{s}' WHERE NOT EXISTS (SELECT 1 FROM _partition)", .{ self.parts[pi].name, key }));
+        ps.lsn = try self.readMeta();
+        try self.exec("BEGIN");
+        ps.in_group = true;
+        if (self.ddl_enabled) try self.replayDdl(ps);
+        try self.open_parts.put(gpa, ps.id, ps);
+        return ps;
+    }
+
+    fn replayDdl(self: *Repl, ps: *PartSink) !void {
+        var buf: [96]u8 = undefined;
+        const q = try std.fmt.bufPrint(&buf, "SELECT stmt FROM _ddl WHERE lsn > {d} ORDER BY seq", .{ps.lsn});
+        var res: c.duckdb_result = undefined;
+        if (c.duckdb_query(self.main.db, zstr(q).ptr, &res) != c.DuckDBSuccess) return fail("không đọc được _ddl");
+        defer c.duckdb_destroy_result(&res);
+        const n = c.duckdb_row_count(&res);
+        var i: u64 = 0;
+        while (i < n) : (i += 1) {
+            const sv = c.duckdb_value_varchar(&res, 0, i);
+            defer c.duckdb_free(sv);
+            try self.applyDdlPart(ps, std.mem.span(sv));
+        }
+    }
+
+    fn applyDdlPart(self: *Repl, ps: *PartSink, sql: []const u8) !void {
+        const saved = self.sink;
+        self.sink = &ps.sink;
+        defer self.sink = saved;
+        var hit = false;
+        for (self.main.tables) |mt| {
+            if (mt.part == null) continue;
+            if (!ddlTargets(sql, mt.name)) continue;
+            if (try self.partHasTable(mt.name)) hit = true;
+        }
+        if (hit) try self.exec(sql);
+        for (ps.sink.tables) |*t| releaseTable(t);
+    }
+
+    fn recordDdl(self: *Repl, sql: []const u8) !void {
+        const esc = try std.mem.replaceOwned(u8, gpa, sql, "'", "''");
+        const q = try std.fmt.allocPrint(gpa, "INSERT INTO _ddl SELECT COALESCE(MAX(seq), 0) + 1, {d}, '{s}' FROM _ddl", .{ self.txn_lsn, esc });
+        try self.exec(q);
+    }
+
+    fn flushPart(self: *Repl, ps: *PartSink) !void {
+        const saved = self.sink;
+        self.sink = &ps.sink;
+        defer self.sink = saved;
+        for (ps.sink.tables, 0..) |_, ti| try self.flushAll(ti);
+        try self.leaveAppender();
+    }
+
+    fn commitPart(self: *Repl, ps: *PartSink, lsn: u64) !void {
+        try self.flushPart(ps);
+        const saved = self.sink;
+        self.sink = &ps.sink;
+        defer self.sink = saved;
+        var b: [96]u8 = undefined;
+        const meta = try std.fmt.bufPrint(&b, "UPDATE _meta SET lsn = {d}", .{lsn});
+        try self.exec(meta);
+        try self.exec("COMMIT");
+        ps.lsn = lsn;
+        ps.in_group = false;
+    }
+
+    fn commitParts(self: *Repl, lsn: u64) !usize {
+        var n: usize = 0;
+        var it = self.open_parts.valueIterator();
+        while (it.next()) |pp| if (pp.*.in_group) {
+            try self.commitPart(pp.*, lsn);
+            n += 1;
+        };
+        return n;
+    }
+
+    fn evictPart(self: *Repl, ps: *PartSink, end: u64) !void {
+        if (ps.in_group) try self.commitPart(ps, end);
+        _ = self.open_parts.remove(ps.id);
+        closePartHandles(ps);
+    }
+
+    fn enforceCap(self: *Repl, end: u64) !void {
+        const locked = !self.group_open;
+        if (locked) dblock.lock();
+        defer if (locked) dblock.unlock();
+        for (self.parts, 0..) |pc, pi| {
+            while (true) {
+                var count: usize = 0;
+                var lru: ?*PartSink = null;
+                var it = self.open_parts.valueIterator();
+                while (it.next()) |pp| {
+                    if (pp.*.cfg != pi) continue;
+                    count += 1;
+                    if (lru == null or pp.*.last_used < lru.?.last_used) lru = pp.*;
+                }
+                if (count <= pc.max_open or lru == null) break;
+                try self.evictPart(lru.?, end);
+            }
+        }
+    }
+
+    fn abortParts(self: *Repl) void {
+        const locked = !self.group_open;
+        if (locked) dblock.lock();
+        defer if (locked) dblock.unlock();
+        var it = self.open_parts.valueIterator();
+        while (it.next()) |pp| closePartHandles(pp.*);
+        self.open_parts.clearRetainingCapacity();
+    }
+
     fn tableIndex(self: *Repl, name: []const u8) ?usize {
-        for (self.tables, 0..) |t, i| if (std.mem.eql(u8, t.name, name)) return i;
+        for (self.sink.tables, 0..) |t, i| if (std.mem.eql(u8, t.name, name)) return i;
         return null;
     }
 
     fn byOid(self: *Repl, oid: u32) !usize {
-        for (self.tables, 0..) |t, i| if (t.ready and t.oid == oid) return i;
+        for (self.sink.tables, 0..) |t, i| if (t.ready and t.oid == oid) return i;
         return fail("thông điệp của bảng chưa được cấu hình hoặc chưa có relation");
     }
 
     fn setupTable(self: *Repl, ti: usize, cols: []const pgo.Column) !void {
-        const t = &self.tables[ti];
+        const t = &self.sink.tables[ti];
         if (t.ready) return;
         const cat = try loadColumns(self.sqlc, t.name);
+        return self.setupTableCat(ti, cols, cat);
+    }
+
+    fn setupTableCat(self: *Repl, ti: usize, cols: []const pgo.Column, cat: []const pgo.Column) !void {
+        const t = &self.sink.tables[ti];
+        if (t.ready) return;
         const locked = !self.group_open;
         if (locked) dblock.lock();
         defer if (locked) dblock.unlock();
@@ -373,6 +809,7 @@ const Repl = struct {
         t.del_clear = try std.fmt.allocPrint(gpa, "DELETE FROM \"{s}\"", .{del_table});
         t.del_chunk = chunk;
         t.del_vecs = vecs;
+        t.del_types = types;
     }
 
     fn onRelation(self: *Repl, oid: u32, name: []const u8, cols: []const pgo.Column) !void {
@@ -381,7 +818,8 @@ const Repl = struct {
             return error.ReplFailed;
         };
         try self.setupTable(ti, cols);
-        self.tables[ti].oid = oid;
+        try self.rememberCols(ti, cols);
+        self.sink.tables[ti].oid = oid;
     }
 
     fn openGroup(self: *Repl) !void {
@@ -394,24 +832,24 @@ const Repl = struct {
     }
 
     fn enterAppender(self: *Repl, ti: usize) !void {
-        if (self.app_table) |cur| {
+        if (self.sink.app_table) |cur| {
             if (cur == ti) return;
         }
         try self.leaveAppender();
-        const zname = zstr(self.tables[ti].name);
-        if (c.duckdb_appender_create(self.db, null, zname.ptr, &self.app) != c.DuckDBSuccess) {
+        const zname = zstr(self.sink.tables[ti].name);
+        if (c.duckdb_appender_create(self.sink.db, null, zname.ptr, &self.sink.app) != c.DuckDBSuccess) {
             return fail("không mở được appender");
         }
-        self.app_table = ti;
+        self.sink.app_table = ti;
     }
 
     fn flushChunk(self: *Repl) !void {
-        const ti = self.app_table orelse return;
-        const t = &self.tables[ti];
+        const ti = self.sink.app_table orelse return;
+        const t = &self.sink.tables[ti];
         if (t.rows == 0) return;
         c.duckdb_data_chunk_set_size(t.chunk, @intCast(t.rows));
-        if (c.duckdb_append_data_chunk(self.app, t.chunk) != c.DuckDBSuccess) {
-            std.debug.print("lỗi append: {s}\n", .{std.mem.span(c.duckdb_appender_error(self.app))});
+        if (c.duckdb_append_data_chunk(self.sink.app, t.chunk) != c.DuckDBSuccess) {
+            std.debug.print("lỗi append: {s}\n", .{std.mem.span(c.duckdb_appender_error(self.sink.app))});
             return error.ReplFailed;
         }
         c.duckdb_data_chunk_reset(t.chunk);
@@ -420,18 +858,18 @@ const Repl = struct {
     }
 
     fn leaveAppender(self: *Repl) !void {
-        if (self.app_table == null) return;
+        if (self.sink.app_table == null) return;
         try self.flushChunk();
-        if (c.duckdb_appender_flush(self.app) != c.DuckDBSuccess) {
-            std.debug.print("lỗi flush: {s}\n", .{std.mem.span(c.duckdb_appender_error(self.app))});
+        if (c.duckdb_appender_flush(self.sink.app) != c.DuckDBSuccess) {
+            std.debug.print("lỗi flush: {s}\n", .{std.mem.span(c.duckdb_appender_error(self.sink.app))});
             return error.ReplFailed;
         }
-        _ = c.duckdb_appender_destroy(&self.app);
-        self.app_table = null;
+        _ = c.duckdb_appender_destroy(&self.sink.app);
+        self.sink.app_table = null;
     }
 
     fn writeValue(self: *Repl, ti: usize, col: usize, row: usize, v: pgo.Value) void {
-        const t = &self.tables[ti];
+        const t = &self.sink.tables[ti];
         writeCell(t.vecs[col], t.kinds[col], row, v);
     }
 
@@ -474,7 +912,7 @@ const Repl = struct {
 
     fn appendRow(self: *Repl, ti: usize, vals: []const pgo.Value) !void {
         try self.enterAppender(ti);
-        const t = &self.tables[ti];
+        const t = &self.sink.tables[ti];
         for (vals, 0..) |v, col| self.writeValue(ti, col, t.rows, v);
         t.rows += 1;
         self.total_rows += 1;
@@ -517,7 +955,7 @@ const Repl = struct {
     }
 
     fn queueInsert(self: *Repl, ti: usize, vals: []const pgo.Value) !void {
-        const t = &self.tables[ti];
+        const t = &self.sink.tables[ti];
         const kb = try keyBytes(t, vals);
         try t.ins_keys.put(gpa, kb, {});
         try t.pend_ins.append(gpa, try dupRow(vals));
@@ -525,7 +963,7 @@ const Repl = struct {
     }
 
     fn queueDelete(self: *Repl, ti: usize, vals: []const pgo.Value) !void {
-        const t = &self.tables[ti];
+        const t = &self.sink.tables[ti];
         const kb = try keyBytes(t, vals);
         defer gpa.free(kb);
         if (t.ins_keys.contains(kb)) try self.flushAll(ti);
@@ -545,7 +983,7 @@ const Repl = struct {
 
     fn execDelete(self: *Repl, t: *Table) !void {
         var app: c.duckdb_appender = null;
-        if (c.duckdb_appender_create_ext(self.db, "temp", "main", t.del_table.ptr, &app) != c.DuckDBSuccess) {
+        if (c.duckdb_appender_create_ext(self.sink.db, "temp", "main", t.del_table.ptr, &app) != c.DuckDBSuccess) {
             _ = c.duckdb_appender_destroy(&app);
             return fail("không mở được appender khóa xóa");
         }
@@ -569,7 +1007,7 @@ const Repl = struct {
     }
 
     fn flushAll(self: *Repl, ti: usize) !void {
-        const t = &self.tables[ti];
+        const t = &self.sink.tables[ti];
         if (t.pend_del.items.len == 0 and t.pend_ins.items.len == 0) return;
         try self.leaveAppender();
         if (t.pend_del.items.len > 0) try self.execDelete(t);
@@ -589,7 +1027,8 @@ const Repl = struct {
     fn applyInsert(self: *Repl, ti: usize, vals: []const pgo.Value) !void {
         try self.openGroup();
         self.countChange();
-        if (self.tables[ti].writer == .appender) {
+        if (self.main.tables[ti].part != null) return self.insertPart(ti, vals);
+        if (self.sink.tables[ti].writer == .appender) {
             try self.appendRow(ti, vals);
             return;
         }
@@ -597,8 +1036,9 @@ const Repl = struct {
     }
 
     fn applyDelete(self: *Repl, ti: usize, key: []const pgo.Value) !void {
-        if (self.tables[ti].del_sql.len == 0) {
-            std.debug.print("thông điệp {s} cần khóa chính: bảng {s}\n", .{ "D", self.tables[ti].name });
+        if (self.main.tables[ti].part != null) return partNoDml(self.main.tables[ti].name, "D");
+        if (self.sink.tables[ti].del_sql.len == 0) {
+            std.debug.print("thông điệp {s} cần khóa chính: bảng {s}\n", .{ "D", self.sink.tables[ti].name });
             return error.ReplFailed;
         }
         try self.openGroup();
@@ -608,15 +1048,24 @@ const Repl = struct {
 
     fn applyDdl(self: *Repl, sql: []const u8) !void {
         try self.openGroup();
-        for (self.tables, 0..) |_, ti| try self.flushAll(ti);
+        for (self.main.tables, 0..) |_, ti| try self.flushAll(ti);
         try self.leaveAppender();
         try self.exec(sql);
-        for (self.tables) |*t| t.ready = false;
+        for (self.main.tables) |*t| t.ready = false;
+        if (!self.ddl_enabled) return;
+        try self.recordDdl(sql);
+        var it = self.open_parts.valueIterator();
+        while (it.next()) |pp| {
+            try self.ensureBegin(pp.*);
+            try self.flushPart(pp.*);
+            try self.applyDdlPart(pp.*, sql);
+        }
     }
 
     fn applyUpdate(self: *Repl, ti: usize, old_key: ?[]const pgo.Value, new: []const pgo.Value) !void {
-        if (self.tables[ti].del_sql.len == 0) {
-            std.debug.print("thông điệp {s} cần khóa chính: bảng {s}\n", .{ "U", self.tables[ti].name });
+        if (self.main.tables[ti].part != null) return partNoDml(self.main.tables[ti].name, "U");
+        if (self.sink.tables[ti].del_sql.len == 0) {
+            std.debug.print("thông điệp {s} cần khóa chính: bảng {s}\n", .{ "U", self.sink.tables[ti].name });
             return error.ReplFailed;
         }
         try self.openGroup();
@@ -628,7 +1077,9 @@ const Repl = struct {
 
     fn commitGroup(self: *Repl, end: u64) !void {
         if (!self.group_open) return;
-        for (self.tables, 0..) |_, ti| try self.flushAll(ti);
+        const parts_done = try self.commitParts(end);
+        if (build_options.test_hooks and parts_done > 0) crashAfterParts();
+        for (self.sink.tables, 0..) |_, ti| try self.flushAll(ti);
         try self.leaveAppender();
         var b: [96]u8 = undefined;
         const meta = try std.fmt.bufPrint(&b, "UPDATE _meta SET lsn = {d}", .{end});
@@ -642,6 +1093,7 @@ const Repl = struct {
     }
 
     fn commitSnapshot(self: *Repl, lsn: u64) !void {
+        _ = try self.commitParts(lsn);
         try self.leaveAppender();
         var b: [96]u8 = undefined;
         const meta = try std.fmt.bufPrint(&b, "UPDATE _meta SET lsn = {d}", .{lsn});
@@ -712,7 +1164,7 @@ const Repl = struct {
                     }
                     const l = (try tupleEnd(d, ncols)) orelse break;
                     fillCopy(d, buf);
-                    try self.appendRow(ti, buf);
+                    try self.routeRow(ti, buf);
                     pos += l;
                 }
             }
@@ -752,11 +1204,15 @@ const Repl = struct {
         _ = self.arena.reset(.retain_capacity);
         const msg = pgo.parse(self.arena.allocator(), raw[25..]) catch return fail("không giải mã được pgoutput");
         switch (msg) {
-            .begin => self.in_txn = true,
+            .begin => |b| {
+                self.in_txn = true;
+                self.txn_lsn = b.final_lsn;
+            },
             .commit => |cm| {
                 self.in_txn = false;
                 self.last_end = cm.end_lsn;
                 if (self.group_rows >= self.group_max or cm.end_lsn >= self.endpos) try self.commitGroup(cm.end_lsn);
+                try self.enforceCap(cm.end_lsn);
                 if (cm.end_lsn >= self.endpos) self.done = true;
             },
             .relation => |r| try self.onRelation(r.oid, r.name, r.cols),
@@ -781,19 +1237,21 @@ const Repl = struct {
     }
 
     fn abortAttempt(self: *Repl) void {
+        self.sink = &self.main;
+        self.abortParts();
         self.closeConns();
-        if (self.app_table != null) {
-            _ = c.duckdb_appender_destroy(&self.app);
-            self.app_table = null;
+        if (self.sink.app_table != null) {
+            _ = c.duckdb_appender_destroy(&self.sink.app);
+            self.sink.app_table = null;
         }
         if (self.group_open) {
             var r: c.duckdb_result = undefined;
-            _ = c.duckdb_query(self.db, "ROLLBACK", &r);
+            _ = c.duckdb_query(self.sink.db, "ROLLBACK", &r);
             c.duckdb_destroy_result(&r);
             dblock.unlock();
             self.group_open = false;
         }
-        for (self.tables) |*t| {
+        for (self.sink.tables) |*t| {
             for (t.pend_ins.items) |row| freeRow(row);
             for (t.pend_del.items) |row| freeRow(row);
             t.pend_ins.clearRetainingCapacity();
@@ -865,14 +1323,68 @@ const Repl = struct {
         });
     }
 
+    fn cleanStale(self: *Repl, pi: usize) !void {
+        const pc = self.parts[pi];
+        const pattern = try std.mem.replaceOwned(u8, gpa, pc.file, "{key}", "*");
+        defer gpa.free(pattern);
+        const full = try std.fs.path.join(gpa, &.{ self.db_dir, pattern });
+        defer gpa.free(full);
+        const q = try std.fmt.allocPrintSentinel(gpa, "SELECT file FROM glob('{s}') ORDER BY file", .{full}, 0);
+        defer gpa.free(q);
+        var res: c.duckdb_result = undefined;
+        defer c.duckdb_destroy_result(&res);
+        if (c.duckdb_query(self.main.db, q.ptr, &res) != c.DuckDBSuccess) return fail("không liệt kê được file partition cũ");
+        const prefix_len = self.db_dir.len + 1;
+        var removed: usize = 0;
+        var kept: usize = 0;
+        var i: u64 = 0;
+        while (i < c.duckdb_row_count(&res)) : (i += 1) {
+            const v = c.duckdb_value_varchar(&res, 0, i);
+            defer c.duckdb_free(v);
+            const path = std.mem.span(v);
+            if (path.len <= prefix_len or std.mem.eql(u8, path, self.main_path)) continue;
+            const key = keyFromPath(pc.file, path[prefix_len..]) orelse continue;
+            if (!self.staleOwned(path, pc.name, key)) {
+                kept += 1;
+                continue;
+            }
+            unlinkPart(path);
+            removed += 1;
+        }
+        if (removed > 0 or kept > 0) std.debug.print("snapshot: xóa {d} file partition {s} cũ, giữ {d} file không có dấu partition\n", .{ removed, pc.name, kept });
+    }
+
+    fn staleOwned(self: *Repl, path: []const u8, name: []const u8, key: []const u8) bool {
+        _ = self;
+        var db: c.duckdb_database = null;
+        if (!openDuck(path, part_memory_limit, part_threads, true, &db)) return false;
+        defer c.duckdb_close(&db);
+        var conn: c.duckdb_connection = null;
+        if (c.duckdb_connect(db, &conn) != c.DuckDBSuccess) return false;
+        defer c.duckdb_disconnect(&conn);
+        const mk = markerOf(conn, name) catch return false;
+        return switch (mk) {
+            .marked => |k| blk: {
+                defer gpa.free(k);
+                break :blk std.mem.eql(u8, k, key);
+            },
+            else => false,
+        };
+    }
+
     fn readMeta(self: *Repl) !u64 {
         var meta_res: c.duckdb_result = undefined;
         defer c.duckdb_destroy_result(&meta_res);
-        if (c.duckdb_query(self.db, "SELECT lsn FROM _meta", &meta_res) != c.DuckDBSuccess) return fail("không đọc được _meta");
+        if (c.duckdb_query(self.sink.db, "SELECT lsn FROM _meta", &meta_res) != c.DuckDBSuccess) return fail("không đọc được _meta");
         return @intCast(c.duckdb_value_int64(&meta_res, 0, 0));
     }
 
     fn snapshot(self: *Repl, cfg: Config) !u64 {
+        self.snapshotting = true;
+        self.txn_lsn = 0;
+        defer self.snapshotting = false;
+        self.abortParts();
+        for (self.parts, 0..) |_, pi| try self.cleanStale(pi);
         try pqRun(self.sqlc, try std.fmt.allocPrint(gpa, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '{s}'", .{cfg.slot}), c.PGRES_TUPLES_OK);
         const cres = c.PQexec(self.pg, zstr(try std.fmt.allocPrint(gpa, "CREATE_REPLICATION_SLOT {s} LOGICAL pgoutput EXPORT_SNAPSHOT", .{cfg.slot})).ptr) orelse return fail("PQexec trả null");
         try pqCheck(cres, c.PGRES_TUPLES_OK);
@@ -880,19 +1392,20 @@ const Repl = struct {
         const snap = try gpa.dupe(u8, cell(cres, 0, 2));
         c.PQclear(cres);
 
-        const ncols = try gpa.alloc(usize, self.tables.len);
-        const collist = try gpa.alloc([]const u8, self.tables.len);
-        for (self.tables, 0..) |t, ti| {
+        const ncols = try gpa.alloc(usize, self.sink.tables.len);
+        const collist = try gpa.alloc([]const u8, self.sink.tables.len);
+        for (self.sink.tables, 0..) |t, ti| {
             const cols = try loadColumns(self.sqlc, t.name);
             ncols[ti] = cols.len;
             collist[ti] = try copyColumnList(cols);
             try self.setupTable(ti, cols);
+            try self.rememberCols(ti, cols);
         }
         const t0 = nowMs();
         try pqRun(self.sqlc, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", c.PGRES_COMMAND_OK);
         try pqRun(self.sqlc, try std.fmt.allocPrint(gpa, "SET TRANSACTION SNAPSHOT '{s}'", .{snap}), c.PGRES_COMMAND_OK);
         try self.openGroup();
-        for (self.tables, 0..) |t, ti| {
+        for (self.sink.tables, 0..) |t, ti| {
             const cp = c.PQexec(self.sqlc, zstr(try std.fmt.allocPrint(gpa, "COPY (SELECT {s} FROM \"{s}\") TO STDOUT (FORMAT binary)", .{ collist[ti], t.name })).ptr) orelse return fail("PQexec trả null");
             try pqCheck(cp, c.PGRES_COPY_OUT);
             c.PQclear(cp);
@@ -901,6 +1414,7 @@ const Repl = struct {
         try pqRun(self.sqlc, "COMMIT", c.PGRES_COMMAND_OK);
         const snap_lsn = try parseLsn(consistent);
         try self.commitSnapshot(snap_lsn);
+        try self.enforceCap(snap_lsn);
         const secs = @as(f64, @floatFromInt(nowMs() - t0)) / 1000.0;
         std.debug.print("snapshot: {d} dòng, {d:.3}s, {d:.0} dòng/s, từ {s}\n", .{ self.total_rows, secs, @as(f64, @floatFromInt(self.total_rows)) / secs, consistent });
         return snap_lsn;
@@ -976,11 +1490,192 @@ fn parseTables(spec: []const u8) ![]Table {
     return list.items;
 }
 
+const Tok = struct { text: []const u8, quoted: bool, word: bool };
+
+fn lexSql(sql: []const u8, out: []Tok) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < sql.len and n < out.len) {
+        const ch = sql[i];
+        if (std.ascii.isWhitespace(ch)) {
+            i += 1;
+        } else if (ch == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
+            while (i < sql.len and sql[i] != '\n') i += 1;
+        } else if (ch == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
+            const e = std.mem.indexOfPos(u8, sql, i + 2, "*/") orelse sql.len;
+            i = @min(sql.len, e + 2);
+        } else if (ch == '"') {
+            var j = i + 1;
+            while (j < sql.len) : (j += 1) {
+                if (sql[j] == '"') {
+                    if (j + 1 < sql.len and sql[j + 1] == '"') {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            out[n] = .{ .text = sql[i + 1 .. @min(j, sql.len)], .quoted = true, .word = true };
+            n += 1;
+            i = j + 1;
+        } else if (ch == '\'') {
+            var j = i + 1;
+            while (j < sql.len) : (j += 1) {
+                if (sql[j] == '\'') {
+                    if (j + 1 < sql.len and sql[j + 1] == '\'') {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            out[n] = .{ .text = sql[i..@min(j + 1, sql.len)], .quoted = false, .word = false };
+            n += 1;
+            i = j + 1;
+        } else if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch >= 0x80) {
+            var j = i;
+            while (j < sql.len and (std.ascii.isAlphanumeric(sql[j]) or sql[j] == '_' or sql[j] == '$' or sql[j] >= 0x80)) j += 1;
+            out[n] = .{ .text = sql[i..j], .quoted = false, .word = true };
+            n += 1;
+            i = j;
+        } else {
+            out[n] = .{ .text = sql[i .. i + 1], .quoted = false, .word = false };
+            n += 1;
+            i += 1;
+        }
+    }
+    return n;
+}
+
+fn kw(t: Tok, word: []const u8) bool {
+    return t.word and !t.quoted and std.ascii.eqlIgnoreCase(t.text, word);
+}
+
+pub fn identIs(t: Tok, name: []const u8) bool {
+    if (!t.word) return false;
+    if (t.quoted) return std.mem.eql(u8, t.text, name);
+    return std.ascii.eqlIgnoreCase(t.text, name);
+}
+
+fn qualifiedName(toks: []const Tok, pos: *usize) ?Tok {
+    if (pos.* >= toks.len or !toks[pos.*].word) return null;
+    var last = toks[pos.*];
+    pos.* += 1;
+    while (pos.* + 1 < toks.len and std.mem.eql(u8, toks[pos.*].text, ".") and !toks[pos.*].word and toks[pos.* + 1].word) {
+        last = toks[pos.* + 1];
+        pos.* += 2;
+    }
+    return last;
+}
+
+fn skipWords(toks: []const Tok, pos: *usize, words: []const []const u8) void {
+    while (pos.* < toks.len) {
+        var hit = false;
+        for (words) |w| if (kw(toks[pos.*], w)) {
+            hit = true;
+        };
+        if (!hit) return;
+        pos.* += 1;
+    }
+}
+
+fn ddlTargets(sql: []const u8, table: []const u8) bool {
+    var buf: [256]Tok = undefined;
+    const toks = buf[0..lexSql(sql, &buf)];
+    if (toks.len < 3) return false;
+    var pos: usize = 0;
+    if (kw(toks[0], "ALTER") and kw(toks[1], "TABLE")) {
+        pos = 2;
+        skipWords(toks, &pos, &.{ "IF", "EXISTS", "ONLY" });
+        const t = qualifiedName(toks, &pos) orelse return false;
+        return identIs(t, table);
+    }
+    if (kw(toks[0], "DROP") and kw(toks[1], "TABLE")) {
+        pos = 2;
+        skipWords(toks, &pos, &.{ "IF", "EXISTS" });
+        while (true) {
+            const t = qualifiedName(toks, &pos) orelse return false;
+            if (identIs(t, table)) return true;
+            if (pos >= toks.len or !std.mem.eql(u8, toks[pos].text, ",") or toks[pos].word) return false;
+            pos += 1;
+        }
+    }
+    if (!kw(toks[0], "CREATE")) return false;
+    pos = 1;
+    skipWords(toks, &pos, &.{ "OR", "REPLACE", "UNIQUE", "TEMP", "TEMPORARY", "UNLOGGED" });
+    if (pos >= toks.len) return false;
+    if (kw(toks[pos], "TABLE")) {
+        pos += 1;
+        skipWords(toks, &pos, &.{ "IF", "NOT", "EXISTS" });
+        const t = qualifiedName(toks, &pos) orelse return false;
+        return identIs(t, table);
+    }
+    if (kw(toks[pos], "INDEX")) {
+        while (pos < toks.len and !kw(toks[pos], "ON")) pos += 1;
+        if (pos >= toks.len) return false;
+        pos += 1;
+        skipWords(toks, &pos, &.{"ONLY"});
+        const t = qualifiedName(toks, &pos) orelse return false;
+        return identIs(t, table);
+    }
+    return false;
+}
+
+fn crashAfterParts() void {
+    const p = std.c.getenv("DUCK_TEST_CRASH_AFTER_PARTS") orelse return;
+    if (std.c.access(p, 0) != 0) return;
+    _ = std.c.unlink(p);
+    std.debug.print("duck: test hook dừng tiến trình sau commit partition\n", .{});
+    _ = std.c.kill(std.c.getpid(), .KILL);
+}
+
+fn partNoDml(table: []const u8, kind: []const u8) Fail {
+    std.debug.print("thông điệp {s} trên bảng partition {s}: chỉ hỗ trợ INSERT\n", .{ kind, table });
+    return error.ReplFailed;
+}
+
+fn parsePartitions(spec: []const u8) ![]PartCfg {
+    var list: std.ArrayList(PartCfg) = .empty;
+    if (spec.len == 0) return list.items;
+    var it = std.mem.splitScalar(u8, spec, ';');
+    while (it.next()) |item| {
+        var f = std.mem.splitScalar(u8, item, '|');
+        const name = f.next() orelse return fail("partition sai");
+        const key = f.next() orelse return fail("partition sai");
+        const file = f.next() orelse return fail("partition sai");
+        const max = f.next() orelse return fail("partition sai");
+        if (f.next() != null) return fail("partition sai");
+        const n = std.fmt.parseInt(usize, max, 10) catch return fail("max-open-files sai");
+        if (n < 1) return fail("max-open-files sai");
+        try list.append(gpa, .{ .name = name, .key = key, .file = file, .max_open = n });
+    }
+    return list.items;
+}
+
+fn parseBindings(self: *Repl, spec: []const u8) !void {
+    if (spec.len == 0) return;
+    var it = std.mem.splitScalar(u8, spec, ';');
+    while (it.next()) |item| {
+        var f = std.mem.splitScalar(u8, item, '|');
+        const table = f.next() orelse return fail("binding sai");
+        const part = f.next() orelse return fail("binding sai");
+        const read = f.next() orelse return fail("binding sai");
+        if (f.next() != null) return fail("binding sai");
+        const ti = self.tableIndex(table) orelse return fail("binding tham chiếu bảng không có trong tables");
+        if (self.main.tables[ti].writer != .appender) return fail("bảng partition phải ghi bằng appender");
+        self.main.tables[ti].part = partIndex(self.parts, part) orelse return fail("binding tham chiếu partition không tồn tại");
+        if (!std.mem.eql(u8, read, part)) return fail("partition đọc phải trùng partition ghi");
+        self.main.tables[ti].read_part = self.main.tables[ti].part;
+    }
+}
+
 pub const Config = struct {
     conn: []const u8,
     slot: []const u8,
     pub_name: []const u8,
     tables_spec: []const u8,
+    partitions_spec: []const u8,
+    bindings_spec: []const u8,
     db_path: []const u8,
     group_max: u64,
     endpos: u64,
@@ -1004,21 +1699,35 @@ pub fn run(cfg: Config) !void {
     if (c.duckdb_open(zstr(cfg.db_path).ptr, &db) != c.DuckDBSuccess) return fail("không mở được file duckdb");
     var dbc: c.duckdb_connection = undefined;
     if (c.duckdb_connect(db, &dbc) != c.DuckDBSuccess) return fail("không kết nối được duckdb");
+    const db_dir = std.fs.path.dirname(cfg.db_path) orelse ".";
+    var repl = Repl{
+        .main = .{ .db = dbc, .tables = try parseTables(cfg.tables_spec) },
+        .sink = undefined,
+        .parts = try parsePartitions(cfg.partitions_spec),
+        .db_dir = db_dir,
+        .main_path = try std.fs.path.join(gpa, &.{ db_dir, std.fs.path.basename(cfg.db_path) }),
+        .group_max = cfg.group_max,
+        .endpos = cfg.endpos,
+        .arena = std.heap.ArenaAllocator.init(gpa),
+    };
+    repl.sink = &repl.main;
+    try parseBindings(&repl, cfg.bindings_spec);
+    repl.ddl_enabled = repl.parts.len > 0;
+    try repl.exec("CREATE TABLE IF NOT EXISTS _meta(lsn BIGINT)");
+    try repl.exec("INSERT INTO _meta SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM _meta)");
+    if (repl.ddl_enabled) try repl.exec("CREATE TABLE IF NOT EXISTS _ddl(seq BIGINT, lsn BIGINT, stmt VARCHAR)");
+    g_repl = &repl;
+    defer {
+        dblock.lock();
+        g_repl = null;
+        dblock.unlock();
+    }
     if (cfg.sql_listen) |listen| {
         const token = cfg.token orelse return fail("sql= cần token");
         const colon = std.mem.lastIndexOfScalar(u8, listen, ':') orelse return fail("sql= phải có dạng host:port");
         const port = std.fmt.parseInt(u16, listen[colon + 1 ..], 10) catch return fail("cổng sql sai");
         sqlendpoint.start(.{ .host = listen[0..colon], .port = port, .token = token, .db = db });
     }
-    var repl = Repl{
-        .db = dbc,
-        .tables = try parseTables(cfg.tables_spec),
-        .group_max = cfg.group_max,
-        .endpos = cfg.endpos,
-        .arena = std.heap.ArenaAllocator.init(gpa),
-    };
-    try repl.exec("CREATE TABLE IF NOT EXISTS _meta(lsn BIGINT)");
-    try repl.exec("INSERT INTO _meta SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM _meta)");
 
     while (true) {
         if (cfg.should_stop) |stop| if (stop()) return;

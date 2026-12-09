@@ -1,6 +1,7 @@
 const std = @import("std");
 const c = @import("c");
 const dblock = @import("dblock.zig");
+const partread = @import("partread.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -68,7 +69,7 @@ fn readAll(fd: c_int, buf: []u8) bool {
     return true;
 }
 
-fn writeAll(fd: c_int, buf: []const u8) bool {
+pub fn writeAll(fd: c_int, buf: []const u8) bool {
     var off: usize = 0;
     while (off < buf.len) {
         const n = c.send(fd, @ptrCast(buf.ptr + off), buf.len - off, 0);
@@ -84,6 +85,22 @@ fn sendFrame(fd: c_int, kind: u8, payload: []const u8) bool {
     std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
     return writeAll(fd, &hdr) and writeAll(fd, payload);
 }
+
+pub const Out = struct {
+    fd: c_int,
+    buf: ?*std.ArrayList(u8) = null,
+    a: std.mem.Allocator,
+
+    pub fn frame(self: Out, kind: u8, payload: []const u8) bool {
+        const b = self.buf orelse return sendFrame(self.fd, kind, payload);
+        var hdr: [5]u8 = undefined;
+        hdr[0] = kind;
+        std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
+        b.appendSlice(self.a, &hdr) catch return false;
+        b.appendSlice(self.a, payload) catch return false;
+        return true;
+    }
+};
 
 fn recvFrame(fd: c_int, a: std.mem.Allocator) !struct { kind: u8, payload: []u8 } {
     var hdr: [5]u8 = undefined;
@@ -146,7 +163,7 @@ fn singleStatement(sql: []const u8) bool {
     return std.mem.indexOfScalar(u8, t, ';') == null;
 }
 
-fn firstWord(sql: []const u8) []const u8 {
+pub fn firstWord(sql: []const u8) []const u8 {
     const t = std.mem.trimStart(u8, sql, " \t\r\n(");
     const end = std.mem.indexOfAny(u8, t, " \t\r\n(;") orelse t.len;
     return t[0..end];
@@ -170,7 +187,7 @@ fn typeName(t: c.duckdb_type) []const u8 {
     };
 }
 
-fn anyOf(w: []const u8, words: []const []const u8) bool {
+pub fn anyOf(w: []const u8, words: []const []const u8) bool {
     for (words) |x| if (std.ascii.eqlIgnoreCase(w, x)) return true;
     return false;
 }
@@ -208,6 +225,7 @@ fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool 
         return control(fd, sess, "ROLLBACK", "ROLLBACK", false);
     }
     if (anyOf(w, &.{ "SAVEPOINT", "RELEASE" })) return sendFrame(fd, 'E', "SAVEPOINT chưa được hỗ trợ qua endpoint SQL");
+    if (partread.serve(fd, sess.conn, sql, a)) |keep| return keep;
 
     const zsql = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return false;
     var r: c.duckdb_result = undefined;
@@ -217,15 +235,7 @@ fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool 
 
     const dml = std.ascii.eqlIgnoreCase(w, "INSERT") or std.ascii.eqlIgnoreCase(w, "UPDATE") or std.ascii.eqlIgnoreCase(w, "DELETE");
     const ncols = c.duckdb_column_count(&r);
-    if (ncols > 0 and !dml) {
-        // Chưa đọc đúng TIMESTAMPTZ qua C API (trả 0 hoặc NULL), nên báo lỗi thay vì trả giá trị sai.
-        var i: c.idx_t = 0;
-        while (i < ncols) : (i += 1) {
-            if (c.duckdb_column_type(&r, i) == c.DUCKDB_TYPE_TIMESTAMP_TZ)
-                return sendFrame(fd, 'E', "cột TIMESTAMPTZ chưa hỗ trợ qua endpoint, dùng epoch_us(cột) hoặc CAST sang TIMESTAMP");
-        }
-        return sendResult(fd, &r, ncols, c.duckdb_row_count(&r), a);
-    }
+    if (ncols > 0 and !dml) return sendRows(.{ .fd = fd, .a = a }, &r);
 
     const changed: u64 = @intCast(c.duckdb_rows_changed(&r));
     var tag_buf: [64]u8 = undefined;
@@ -238,7 +248,19 @@ fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool 
     return sendFrame(fd, 'C', tag);
 }
 
-fn sendResult(fd: c_int, r: *c.duckdb_result, ncols: c.idx_t, rows: c.idx_t, a: std.mem.Allocator) bool {
+pub fn sendRows(out: Out, r: *c.duckdb_result) bool {
+    const ncols = c.duckdb_column_count(r);
+    // Chưa đọc đúng TIMESTAMPTZ qua C API (trả 0 hoặc NULL), nên báo lỗi thay vì trả giá trị sai.
+    var i: c.idx_t = 0;
+    while (i < ncols) : (i += 1) {
+        if (c.duckdb_column_type(r, i) == c.DUCKDB_TYPE_TIMESTAMP_TZ)
+            return out.frame('E', "cột TIMESTAMPTZ chưa hỗ trợ qua endpoint, dùng epoch_us(cột) hoặc CAST sang TIMESTAMP");
+    }
+    return sendResult(out, r, ncols, c.duckdb_row_count(r));
+}
+
+fn sendResult(out: Out, r: *c.duckdb_result, ncols: c.idx_t, rows: c.idx_t) bool {
+    const a = out.a;
     var hdr: std.ArrayList(u8) = .empty;
     hdr.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(ncols)))) catch return false;
     var col: c.idx_t = 0;
@@ -250,7 +272,7 @@ fn sendResult(fd: c_int, r: *c.duckdb_result, ncols: c.idx_t, rows: c.idx_t, a: 
         hdr.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(name.len)))) catch return false;
         hdr.appendSlice(a, name) catch return false;
     }
-    if (!sendFrame(fd, 'H', hdr.items)) return false;
+    if (!out.frame('H', hdr.items)) return false;
     var row: c.idx_t = 0;
     while (row < rows) : (row += 1) {
         var payload: std.ArrayList(u8) = .empty;
@@ -268,9 +290,9 @@ fn sendResult(fd: c_int, r: *c.duckdb_result, ncols: c.idx_t, rows: c.idx_t, a: 
             payload.appendSlice(a, span) catch return false;
             c.duckdb_free(s);
         }
-        if (!sendFrame(fd, 'R', payload.items)) return false;
+        if (!out.frame('R', payload.items)) return false;
     }
     var tag_buf: [64]u8 = undefined;
     const tag = std.fmt.bufPrint(&tag_buf, "SELECT {d}", .{rows}) catch "SELECT";
-    return sendFrame(fd, 'C', tag);
+    return out.frame('C', tag);
 }

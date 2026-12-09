@@ -500,6 +500,8 @@ static bool route_read(QueryDesc *qd)
 	int rc;
 
 	rc = endpoint_exec(statement_text(qd), &res, err, sizeof err);
+	if (rc == 1 && strncmp(err, "partition: ", 11) == 0)
+		ereport(ERROR, (errmsg("duck: đọc bảng partition bị từ chối: %s", err + 11)));
 	if (txn_open && rc != 0)
 		ereport(ERROR, (errmsg("duck: đọc trong giao dịch DuckDB thất bại: %s", rc == 1 ? err : "mất kết nối endpoint SQL")));
 	if (rc != 0)

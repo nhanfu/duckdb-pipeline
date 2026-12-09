@@ -6,6 +6,9 @@ pub fn build(b: *std.Build) void {
     const duckdb_dir = b.option([]const u8, "duckdb_dir", "Thư mục chứa duckdb.h và libduckdb.so") orelse "/opt/duckdb";
     const pq_include = b.option([]const u8, "pq_include", "Thư mục chứa libpq-fe.h") orelse "/usr/include/postgresql";
     const pg_include = b.option([]const u8, "pg_include", "Thư mục include server của Postgres (để build ext)");
+    const test_hooks = b.option(bool, "test_hooks", "Bật hook dùng cho test e2e (không dùng cho bản chạy thật)") orelse false;
+    const opts = b.addOptions();
+    opts.addOption(bool, "test_hooks", test_hooks);
 
     const tc = b.addTranslateC(.{
         .root_source_file = b.path("src/c.h"),
@@ -25,6 +28,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         ext_mod.addImport("c", c_mod);
+        ext_mod.addOptions("build_options", opts);
         ext_mod.addLibraryPath(.{ .cwd_relative = duckdb_dir });
         ext_mod.addRPath(.{ .cwd_relative = duckdb_dir });
         ext_mod.linkSystemLibrary("duckdb", .{});
