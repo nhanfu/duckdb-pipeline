@@ -7,6 +7,7 @@ const sqlendpoint = @import("sqlendpoint.zig");
 const gpa = std.heap.c_allocator;
 const vec_rows: usize = 2048;
 const batch_flush_rows: usize = 10000;
+const max_group_age_ms: i64 = 1000;
 const pg_epoch_us: i64 = 946684800 * 1_000_000;
 const copy_magic = "PGCOPY\n\xff\r\n\x00";
 const retry_seconds: u32 = 5;
@@ -227,6 +228,7 @@ const Repl = struct {
     app: c.duckdb_appender = null,
     app_table: ?usize = null,
     group_open: bool = false,
+    group_opened_ms: i64 = 0,
     group_rows: u64 = 0,
     in_txn: bool = false,
     last_end: u64 = 0,
@@ -383,6 +385,7 @@ const Repl = struct {
         errdefer dblock.unlock();
         try self.exec("BEGIN");
         self.group_open = true;
+        self.group_opened_ms = nowMs();
     }
 
     fn enterAppender(self: *Repl, ti: usize) !void {
@@ -733,7 +736,11 @@ const Repl = struct {
     fn handle(self: *Repl, raw: []const u8) !void {
         if (raw.len == 0) return;
         if (raw[0] == 'k') {
-            if (raw.len >= 18 and raw[17] == 1) try self.sendStatus(self.durable, false);
+            if (raw.len < 18) return;
+            const wal_end = std.mem.readInt(u64, raw[1..9], .big);
+            const advance = !self.in_txn and !self.group_open and wal_end > self.durable;
+            if (advance) self.durable = wal_end;
+            if (advance or raw[17] == 1) try self.sendStatus(self.durable, false);
             return;
         }
         if (raw[0] != 'w' or raw.len < 25) return fail("gói WAL không hợp lệ");
@@ -830,6 +837,7 @@ const Repl = struct {
         const rows_before = self.total_rows;
         while (!self.done) {
             if (cfg.should_stop) |stop| if (stop()) break;
+            if (self.group_open and !self.in_txn and nowMs() - self.group_opened_ms >= max_group_age_ms) try self.commitGroup(self.last_end);
             var buf: [*c]u8 = null;
             const n = c.PQgetCopyData(self.pg, &buf, 1);
             if (n == 0) {

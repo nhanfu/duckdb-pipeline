@@ -45,7 +45,7 @@ Worker chỉ được đăng ký khi đã preload extension và có đủ `duck.
    - Bằng 0: chụp snapshot. Tạo slot với `EXPORT_SNAPSHOT`, `COPY` từng bảng trong cùng snapshot, ghi `_meta.lsn` cùng transaction với dữ liệu, rồi stream từ LSN của snapshot.
    - Khác 0: tạo slot nếu chưa có, rồi stream từ `_meta.lsn`.
 3. `START_REPLICATION` với `proto_version '1'`, `binary 'true'`, `messages 'true'`.
-4. Mỗi transaction Postgres được gom vào một group DuckDB. Group commit khi đạt `duck.group_rows`, hoặc khi chạm endpos. Trong cùng transaction DuckDB có cập nhật `_meta.lsn`, rồi mới gửi standby status cho Postgres. Vì vậy LSN Postgres nhận được chỉ tiến khi dữ liệu đã bền trong DuckDB.
+4. Mỗi transaction Postgres được gom vào một group DuckDB. Group commit khi đạt `duck.group_rows`, khi group đã mở quá 1 giây, hoặc khi chạm endpos. Trong cùng transaction DuckDB có cập nhật `_meta.lsn`, rồi mới gửi standby status cho Postgres. Vì vậy LSN Postgres nhận được chỉ tiến khi dữ liệu đã bền trong DuckDB. Khi không có group nào đang mở, keepalive của Postgres cũng làm LSN tiến, để WAL của bảng không publish không bị giữ lại.
 5. Lỗi trong stream không làm dừng worker. Replicator rollback group đang mở, nhả mutex, đóng kết nối Postgres, rồi thử lại sau 5 giây. Endpoint vẫn phục vụ trong lúc đó.
 
 ## DDL
