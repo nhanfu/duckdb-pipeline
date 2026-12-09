@@ -260,6 +260,7 @@ const Repl = struct {
     fn setupTable(self: *Repl, ti: usize, cols: []const pgo.Column) !void {
         const t = &self.tables[ti];
         if (t.ready) return;
+        const cat = try loadColumns(self.sqlc, t.name);
         const locked = !self.group_open;
         if (locked) dblock.lock();
         defer if (locked) dblock.unlock();
@@ -277,6 +278,10 @@ const Repl = struct {
             if (col.is_key) try key.append(gpa, i);
             if (i > 0) try ddl.appendSlice(gpa, ", ");
             try ddl.print(gpa, "\"{s}\" {s}", .{ col.name, sqlType(kinds[i]) });
+            if (seqOf(cat, col.name)) |seq| {
+                try self.exec(try std.fmt.allocPrint(gpa, "CREATE SEQUENCE IF NOT EXISTS \"{s}\"", .{seq}));
+                try ddl.print(gpa, " DEFAULT nextval('{s}')", .{seq});
+            }
         }
         if (t.writer == .bag) {
             for (cols, 0..) |_, i| try key.append(gpa, i);
@@ -923,8 +928,21 @@ fn copyColumnList(cols: []const pgo.Column) ![]const u8 {
     return list.items;
 }
 
+fn seqOf(cat: []const pgo.Column, name: []const u8) ?[]const u8 {
+    for (cat) |col| if (std.mem.eql(u8, col.name, name)) return col.seq;
+    return null;
+}
+
+fn seqName(dflt: []const u8) !?[]const u8 {
+    const prefix = "nextval('";
+    if (!std.mem.startsWith(u8, dflt, prefix)) return null;
+    const rest = dflt[prefix.len..];
+    const end = std.mem.indexOfScalar(u8, rest, '\'') orelse return null;
+    return try gpa.dupe(u8, rest[0..end]);
+}
+
 fn loadColumns(sqlc: *c.PGconn, table: []const u8) ![]pgo.Column {
-    const q = try std.fmt.allocPrint(gpa, "SELECT a.attname::text, a.atttypid::int8, a.atttypmod::int4, EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY (i.indkey::int2[])) FROM pg_attribute a WHERE a.attrelid = '\"{s}\"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum", .{table});
+    const q = try std.fmt.allocPrint(gpa, "SELECT a.attname::text, a.atttypid::int8, a.atttypmod::int4, EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY (i.indkey::int2[])), COALESCE((SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum), '') FROM pg_attribute a WHERE a.attrelid = '\"{s}\"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum", .{table});
     const res = c.PQexec(sqlc, zstr(q).ptr) orelse return fail("PQexec trả null");
     defer c.PQclear(res);
     try pqCheck(res, c.PGRES_TUPLES_OK);
@@ -933,11 +951,13 @@ fn loadColumns(sqlc: *c.PGconn, table: []const u8) ![]pgo.Column {
     for (cols, 0..) |*col, i| {
         const ri: c_int = @intCast(i);
         const oid = std.fmt.parseInt(u32, cell(res, ri, 1), 10) catch return fail("oid sai");
+        const dflt = cell(res, ri, 4);
         col.* = .{
             .name = try gpa.dupe(u8, cell(res, ri, 0)),
             .type_oid = oid,
             .typmod = std.fmt.parseInt(i32, cell(res, ri, 2), 10) catch return fail("typmod sai"),
             .is_key = cell(res, ri, 3)[0] == 't',
+            .seq = try seqName(dflt),
         };
     }
     return cols;

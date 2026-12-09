@@ -42,6 +42,7 @@ pub const Column = struct {
     type_oid: u32,
     typmod: i32,
     is_key: bool,
+    seq: ?[]const u8 = null,
 };
 
 pub const Value = union(enum) {

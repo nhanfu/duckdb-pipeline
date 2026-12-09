@@ -394,7 +394,7 @@ static bool read_eligible(QueryDesc *qd)
 	ListCell *lc;
 	int nrel = 0;
 
-	if (!duck_route_reads || !read_scope() || replicator_session() || qd->operation != CMD_SELECT || qd->dest == NULL || qd->dest->mydest != DestRemote)
+	if (!duck_route_reads || !read_scope() || replicator_session() || qd->operation != CMD_SELECT || qd->dest == NULL || (qd->dest->mydest != DestRemote && qd->dest->mydest != DestRemoteExecute))
 		return false;
 	if (ps->rowMarks != NIL || ps->hasModifyingCTE)
 		return false;
@@ -635,8 +635,11 @@ static bool ddl_targets_replicated(Node *stmt)
 		case T_DropStmt:
 			foreach (lc, ((DropStmt *) stmt)->objects)
 			{
-				List *names = lfirst(lc);
+				Node *obj = lfirst(lc);
+				List *names = IsA(obj, TypeName) ? ((TypeName *) obj)->names : (List *) obj;
 
+				if (names == NIL)
+					continue;
 				if (replicated_name(strVal(llast(names))))
 					return true;
 			}
@@ -1028,6 +1031,68 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 		SetQueryCompletion(qc, CMDTAG_COPY, (uint64) total);
 }
 
+static const char *serial_duck_type(const char *name)
+{
+	if (pg_strcasecmp(name, "serial") == 0 || pg_strcasecmp(name, "serial4") == 0)
+		return "INTEGER";
+	if (pg_strcasecmp(name, "bigserial") == 0 || pg_strcasecmp(name, "serial8") == 0)
+		return "BIGINT";
+	if (pg_strcasecmp(name, "smallserial") == 0 || pg_strcasecmp(name, "serial2") == 0)
+		return "SMALLINT";
+	return NULL;
+}
+
+static char *duck_ddl_text(const char *src, Node *stmt, int stmt_loc, List **seqs)
+{
+	CreateStmt *cs;
+	StringInfoData out;
+	ListCell *lc;
+	const char *cur = src;
+	bool any = false;
+
+	*seqs = NIL;
+	if (stmt_loc < 0 || nodeTag(stmt) != T_CreateStmt)
+		return (char *) src;
+	cs = (CreateStmt *) stmt;
+	initStringInfo(&out);
+	foreach (lc, cs->tableElts)
+	{
+		Node *elt = lfirst(lc);
+		ColumnDef *cd;
+		TypeName *tn;
+		const char *tname;
+		const char *dtype;
+		char seq[NAMEDATALEN * 2 + 8];
+		int off;
+		size_t len;
+
+		if (!IsA(elt, ColumnDef))
+			continue;
+		cd = (ColumnDef *) elt;
+		tn = cd->typeName;
+		if (tn == NULL || tn->location < 0 || list_length(tn->names) != 1)
+			continue;
+		tname = strVal(linitial(tn->names));
+		dtype = serial_duck_type(tname);
+		if (dtype == NULL)
+			continue;
+		off = tn->location - stmt_loc;
+		len = strlen(tname);
+		if (off < (int) (cur - src) || (size_t) off + len > strlen(src) || pg_strncasecmp(src + off, tname, len) != 0)
+			continue;
+		snprintf(seq, sizeof seq, "%s_%s_seq", cs->relation->relname, cd->colname);
+		appendBinaryStringInfo(&out, cur, src + off - cur);
+		appendStringInfo(&out, "%s DEFAULT nextval('%s')", dtype, seq);
+		*seqs = lappend(*seqs, psprintf("CREATE SEQUENCE IF NOT EXISTS %s", seq));
+		cur = src + off + len;
+		any = true;
+	}
+	if (!any)
+		return (char *) src;
+	appendStringInfoString(&out, cur);
+	return out.data;
+}
+
 static int utility_depth = 0;
 
 static void run_utility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
@@ -1049,24 +1114,43 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 	}
 	if (duckdb_only_active() && !ddl && !utility_allowed(pstmt->utilityStmt) && !replica_identity_stmt(pstmt->utilityStmt))
 		ereport(ERROR, (errmsg("duck: câu lệnh này ghi dữ liệu nhưng duck.duckdb_only = on chỉ cho phép INSERT/UPDATE/DELETE và DDL")));
+	char *repl_sql = NULL;
+	List *repl_seqs = NIL;
+
 	if (ddl)
 	{
 		DuckResult res;
-		char *sql = stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len);
+		List *seqs;
+		char *sql = duck_ddl_text(stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len), pstmt->utilityStmt, pstmt->stmt_location, &seqs);
+		ListCell *sc;
 
 		txn_begin_if_needed();
 		txn_wrote = true;
+		foreach (sc, seqs)
+			duck_exec_or_error((char *) lfirst(sc), &res, "tạo sequence trong DuckDB");
 		duck_exec_or_error(sql, &res, "áp DDL vào DuckDB");
 	}
-	run_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 	if (!duckdb_only_active() && ddl_statement(pstmt->utilityStmt) && !replica_identity_stmt(pstmt->utilityStmt) && ddl_targets_replicated(pstmt->utilityStmt))
+		repl_sql = duck_ddl_text(stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len), pstmt->utilityStmt, pstmt->stmt_location, &repl_seqs);
+	run_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	if (repl_sql != NULL)
 	{
-		char *sql = stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len);
+		ListCell *rc;
+
+		foreach (rc, repl_seqs)
+		{
+			char *seq_sql = (char *) lfirst(rc);
 
 #if PG_VERSION_NUM >= 180000
-		LogLogicalMessage("duck_ddl", sql, strlen(sql), true, false);
+			LogLogicalMessage("duck_ddl", seq_sql, strlen(seq_sql), true, false);
 #else
-		LogLogicalMessage("duck_ddl", sql, strlen(sql), true);
+			LogLogicalMessage("duck_ddl", seq_sql, strlen(seq_sql), true);
+#endif
+		}
+#if PG_VERSION_NUM >= 180000
+		LogLogicalMessage("duck_ddl", repl_sql, strlen(repl_sql), true, false);
+#else
+		LogLogicalMessage("duck_ddl", repl_sql, strlen(repl_sql), true);
 #endif
 	}
 }
