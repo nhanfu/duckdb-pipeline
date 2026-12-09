@@ -171,6 +171,9 @@ static bool parse_partition_line(char *line)
 	char *name = NULL;
 	char *key = NULL;
 	char *file = NULL;
+	char *max_open_files = NULL;
+	long n = 32;
+	char *end = NULL;
 	DuckPartitionCfg *p;
 	int i;
 
@@ -185,11 +188,19 @@ static bool parse_partition_line(char *line)
 			key = tok + 4;
 		else if (strncmp(tok, "file=", 5) == 0)
 			file = tok + 5;
+		else if (strncmp(tok, "max-open-files=", 15) == 0)
+			max_open_files = tok + 15;
 		else
 			return false;
 	}
 	if (db == NULL || name == NULL || key == NULL || file == NULL)
 		return false;
+	if (max_open_files != NULL)
+	{
+		n = strtol(max_open_files, &end, 10);
+		if (*max_open_files == '\0' || *end != '\0' || n < 1 || n > DUCK_MAX_OPEN_PARTITIONS)
+			return false;
+	}
 	if (!valid_ident(db) || !valid_ident(name) || !valid_ident(key))
 		return false;
 	if (strlen(file) >= MAXPGPATH || strstr(file, "{key}") == NULL || file[0] == '/' || strstr(file, "..") != NULL)
@@ -207,6 +218,7 @@ static bool parse_partition_line(char *line)
 	strlcpy(p->name, name, sizeof p->name);
 	strlcpy(p->key, key, sizeof p->key);
 	strlcpy(p->file, file, sizeof p->file);
+	p->max_open_files = (int) n;
 	return true;
 }
 

@@ -6,6 +6,7 @@
 #define DUCK_MAX_DBS 16
 #define DUCK_MAX_PARTITIONS 8
 #define DUCK_MAX_BINDINGS 64
+#define DUCK_MAX_OPEN_PARTITIONS 1024
 
 typedef struct DuckDbCfg
 {
@@ -25,6 +26,7 @@ typedef struct DuckPartitionCfg
 	char name[NAMEDATALEN];
 	char key[NAMEDATALEN];
 	char file[MAXPGPATH];
+	int max_open_files;
 } DuckPartitionCfg;
 
 typedef struct DuckBindingCfg
