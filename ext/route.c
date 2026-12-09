@@ -257,7 +257,7 @@ static int endpoint_exec(const char *sql, DuckResult *res, char *err, size_t err
 					cell[cl] = '\0';
 					off += (uint32) cl;
 				}
-				if (res->nrows * res->ncols >= res->cap)
+				while (res->nrows * res->ncols + c >= res->cap)
 				{
 					res->cap = res->cap == 0 ? 256 : res->cap * 2;
 					if (res->cells == NULL)
