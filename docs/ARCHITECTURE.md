@@ -8,11 +8,18 @@ duck là extension của Postgres 18. Nó replicate dữ liệu từ Postgres v�
 |---|---|---|
 | Extension và worker | `ext/duck.c` | Đăng ký GUC, đăng ký background worker `duck replicator`, bắt SIGTERM để dừng sạch |
 | Định tuyến | `ext/route.c` | Hook `ExecutorRun` và `ProcessUtility`, client endpoint phía backend, xact callback |
-| Replicator | `src/replicator.zig` | Snapshot, đọc WAL logical, áp thay đổi vào DuckDB theo group transaction |
-| Giải mã pgoutput | `src/pgoutput.zig` | Parse các message Begin, Commit, Relation, Insert, Update, Delete, Logical message |
-| Endpoint SQL | `src/sqlendpoint.zig` | Server TCP, xác thực token, mỗi client có một connection DuckDB riêng |
-| Khóa | `src/dblock.zig` | Mutex pthread, giữ trong suốt một group của replicator và từng lệnh của endpoint |
+| Replicator | `src/handlers/replicator.zig` | Snapshot, đọc WAL logical, áp thay đổi vào DuckDB theo group transaction |
+| Partition sink | `src/sink/partsink.zig` | Ghi dòng vào DuckDB, vòng đời file partition, LRU, DDL fan-out; dùng chung với endpoint qua `Ctx` |
+| Quản lý partition | `src/common/partmanager.zig` | Kiểu dùng chung (PartSink, PartCfg, Ctx), registry file đang mở, đường dẫn và đóng file; partread chỉ dùng file này |
+| Giải mã pgoutput | `src/common/pgoutput.zig` | Parse các message Begin, Commit, Relation, Insert, Update, Delete, Logical message |
+| Endpoint SQL | `src/common/sqlendpoint.zig` | Server TCP, xác thực token, mỗi client có một connection DuckDB riêng |
+| Entry và định tuyến | `src/handlers/handlers.zig` | Điểm vào chung: `run` khởi động replicator, `serve` chọn handler theo config (`duck.duckdb_only`) và loại câu lệnh (đọc, ghi duckonly, từ chối) |
+| Đọc partition | `src/handlers/partread.zig` | Phân tích SELECT trên bảng partition và chạy truy vấn trên đúng file |
+| Ghi duckonly | `src/handlers/duckonly_writer.zig` | Ghi INSERT vào bảng partition qua SQL endpoint khi duckdb_only |
+| Lexer SQL | `src/common/sqllex.zig` | Tách token và nhận diện DDL cho replicator và partsink |
+| Khóa | `src/common/dblock.zig` | Mutex pthread, giữ trong suốt một group của replicator và từng lệnh của endpoint |
 | Cầu nối | `src/ffi.zig` | Hàm C `duck_replicator_run` để `ext/duck.c` gọi vào Zig |
+| Header C | `src/common/c.h` | Khai báo C dùng cho module `c` |
 
 ## Cấu hình
 
@@ -67,7 +74,7 @@ Worker chỉ được đăng ký khi đã preload extension và có đủ `duck.
 - `PREPARE TRANSACTION` bị chặn khi có ghi DuckDB.
 - Abort của subtransaction sau khi đã ghi DuckDB làm transaction bị đánh dấu hỏng, và lỗi ở commit. Đây là cách bảo thủ vì DuckDB không có savepoint.
 
-## Endpoint SQL (`src/sqlendpoint.zig`)
+## Endpoint SQL (`src/common/`)
 
 - Giao thức theo frame: `kind (1 byte) + độ dài u32 big-endian + payload`.
 - Client gửi `A` (token), nhận `O` hoặc `E`. Sau đó gửi `Q` (câu lệnh), nhận `H` (tên cột), `R` (từng dòng), rồi `C` (tag) hoặc `E` (lỗi).
@@ -81,16 +88,16 @@ Mỗi test dựng một cluster Postgres riêng trong thư mục tạm, nạp `l
 
 | Test | Kiểm tra |
 |---|---|
-| `e2e_extension_converges` | Snapshot và stream ghi trộn `appender` và `sql` khớp với Postgres |
-| `e2e_extension_appender_update_delete` | Bảng `appender` áp dụng UPDATE và DELETE, DuckDB khớp Postgres |
-| `e2e_extension_grant_under_duckdb_only` | GRANT, REVOKE và lệnh role chạy trên Postgres khi `duckdb_only` bật, không vào DuckDB |
-| `e2e_extension_kill_resume` | Kill worker giữa lúc ghi, Postgres khôi phục, DuckDB khớp lại |
-| `e2e_extension_endpoint_guards` | Token sai, nhiều câu lệnh, transaction không rò sang phiên khác |
-| `e2e_extension_read_routing` | SELECT đi qua DuckDB, catalog và bảng ngoài replicate về Postgres |
-| `e2e_extension_duckdb_only` | INSERT, UPDATE, DELETE, DDL đi vào DuckDB, Postgres không đổi |
-| `e2e_extension_duckdb_txn` | ROLLBACK và lỗi giữa giao dịch hủy đúng cả DML lẫn DDL |
-| `e2e_extension_ddl_wal` | DDL qua WAL áp dụng đúng, bảng ngoài `duck.tables` bị lọc |
-| `e2e_extension_stream_retry` | Stream lỗi, worker thử lại, endpoint vẫn phục vụ |
+| `converges` | Snapshot và stream ghi trộn `appender` và `sql` khớp với Postgres |
+| `appender_update_delete` | Bảng `appender` áp dụng UPDATE và DELETE, DuckDB khớp Postgres |
+| `grant_under_duckdb_only` | GRANT, REVOKE và lệnh role chạy trên Postgres khi `duckdb_only` bật, không vào DuckDB |
+| `kill_resume` | Kill worker giữa lúc ghi, Postgres khôi phục, DuckDB khớp lại |
+| `endpoint_guards` | Token sai, nhiều câu lệnh, transaction không rò sang phiên khác |
+| `read_routing` | SELECT đi qua DuckDB, catalog và bảng ngoài replicate về Postgres |
+| `duckdb_only` | INSERT, UPDATE, DELETE, DDL đi vào DuckDB, Postgres không đổi |
+| `duckdb_txn` | ROLLBACK và lỗi giữa giao dịch hủy đúng cả DML lẫn DDL |
+| `ddl_wal` | DDL qua WAL áp dụng đúng, bảng ngoài `duck.tables` bị lọc |
+| `stream_retry` | Stream lỗi, worker thử lại, endpoint vẫn phục vụ |
 
 ## Giới hạn hiện tại
 

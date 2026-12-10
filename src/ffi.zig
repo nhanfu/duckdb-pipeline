@@ -1,5 +1,5 @@
 const std = @import("std");
-const replicator = @import("replicator.zig");
+const handlers = @import("handlers/handlers.zig");
 
 extern fn duck_stop_requested() c_int;
 
@@ -24,7 +24,7 @@ pub export fn duck_replicator_run(
     group_rows: c_int,
     duckdb_only: c_int,
 ) c_int {
-    replicator.run(.{
+    handlers.run(.{
         .conn = span(conn),
         .slot = span(slot),
         .pub_name = span(publication),

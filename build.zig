@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "test_hooks", test_hooks);
 
     const tc = b.addTranslateC(.{
-        .root_source_file = b.path("src/c.h"),
+        .root_source_file = b.path("src/common/c.h"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

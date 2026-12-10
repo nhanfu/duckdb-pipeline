@@ -1,36 +1,37 @@
 const std = @import("std");
 const c = @import("c");
-const pgo = @import("pgoutput.zig");
-const dblock = @import("dblock.zig");
-const sqlendpoint = @import("sqlendpoint.zig");
+const pgo = @import("../common/pgoutput.zig");
+const dblock = @import("../common/dblock.zig");
+const sqlendpoint = @import("../common/sqlendpoint.zig");
 const build_options = @import("build_options");
 
 const max_group_age_ms: i64 = 1000;
 const copy_magic = "PGCOPY\n\xff\r\n\x00";
 const retry_seconds: u32 = 5;
 
-const partsink = @import("partsink.zig");
+const partsink = @import("../sink/partsink.zig");
+const partmanager = @import("../common/partmanager.zig");
 const pg_epoch_us = partsink.pg_epoch_us;
 const part_memory_limit = partsink.part_memory_limit;
 const part_threads = partsink.part_threads;
-const freeRow = partsink.freeRow;
-const gpa = partsink.gpa;
-const Fail = partsink.Fail;
-const Table = partsink.Table;
-const Sink = partsink.Sink;
-const zstr = partsink.zstr;
-const fail = partsink.fail;
+const freeRow = partmanager.freeRow;
+const gpa = partmanager.gpa;
+const Fail = partmanager.Fail;
+const Table = partmanager.Table;
+const Sink = partmanager.Sink;
+const zstr = partmanager.zstr;
+const fail = partmanager.fail;
 const markerOf = partsink.markerOf;
-const PartCfg = partsink.PartCfg;
-const PartSink = partsink.PartSink;
-const validKey = partsink.validKey;
+const PartCfg = partmanager.PartCfg;
+const PartSink = partmanager.PartSink;
+const validKey = partmanager.validKey;
 const keyIndex = partsink.keyIndex;
 const partIndex = partsink.partIndex;
 const dupCols = partsink.dupCols;
-const openDuck = partsink.openDuck;
+const openDuck = partmanager.openDuck;
 const unlinkPart = partsink.unlinkPart;
 const keyFromPath = partsink.keyFromPath;
-const closePartHandles = partsink.closePartHandles;
+const closePartHandles = partmanager.closePartHandles;
 const partNoDml = partsink.partNoDml;
 const parsePartitions = partsink.parsePartitions;
 
@@ -68,8 +69,8 @@ pub const Repl = struct {
     has_conns: bool = false,
     main: Sink,
     parts: []PartCfg = &.{},
-    open_parts: partsink.OpenParts = .empty,
-    ctx: partsink.Ctx = undefined,
+    open_parts: partmanager.OpenParts = .empty,
+    ctx: partmanager.Ctx = undefined,
     ddl_enabled: bool = false,
     db_dir: []const u8 = ".",
     main_path: []const u8 = "",
@@ -100,7 +101,7 @@ pub const Repl = struct {
 
     fn acquirePart(self: *Repl, pi: usize, key: []const u8) !*PartSink {
         var buf: [96]u8 = undefined;
-        const id = try partsink.partId(&buf, pi, key);
+        const id = try partmanager.partId(&buf, pi, key);
         self.tick += 1;
         const ps = self.open_parts.get(id) orelse try self.openPart(pi, key, id);
         ps.last_used = self.tick;
@@ -130,7 +131,7 @@ pub const Repl = struct {
     }
 
     fn openPart(self: *Repl, pi: usize, key: []const u8, id: []const u8) !*PartSink {
-        const path = try partsink.partPath(self.parts[pi], self.db_dir, key);
+        const path = try partmanager.partPath(self.parts[pi], self.db_dir, key);
         if (std.mem.eql(u8, path, self.main_path)) return fail("file partition trùng file DuckDB chính");
         const ps = try partsink.openPart(.{
             .cfg = self.parts[pi],
@@ -187,7 +188,7 @@ pub const Repl = struct {
         const locked = !self.group_open;
         if (locked) dblock.lock();
         defer if (locked) dblock.unlock();
-        partsink.closeAll(&self.open_parts);
+        partmanager.closeAll(&self.open_parts);
     }
 
     fn tableIndex(self: *Repl, name: []const u8) ?usize {
@@ -755,10 +756,10 @@ pub fn run(cfg: Config) !void {
     defer {
         dblock.lock();
         g_repl = null;
-        partsink.g_ctx = null;
+        partmanager.g_ctx = null;
         dblock.unlock();
     }
-    partsink.g_ctx = &repl.ctx;
+    partmanager.g_ctx = &repl.ctx;
     if (cfg.sql_listen) |listen| {
         const token = cfg.token orelse return fail("sql= cần token");
         const colon = std.mem.lastIndexOfScalar(u8, listen, ':') orelse return fail("sql= phải có dạng host:port");
