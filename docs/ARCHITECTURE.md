@@ -23,7 +23,7 @@ Tất cả là GUC, đặt trong `postgresql.conf`. Ví dụ đầy đủ ở `d
 | `duck.conninfo` | postmaster | Chuỗi kết nối libpq tới database nguồn |
 | `duck.slot` | postmaster | Tên replication slot |
 | `duck.publication` | postmaster | Tên publication |
-| `duck.tables` | postmaster | `tên:writer,...`, writer là `appender` hoặc `sql` |
+| `duck.tables` | postmaster | `tên:appender,...`, writer chỉ có thể là `appender` |
 | `duck.database_file` | postmaster | Đường dẫn file DuckDB |
 | `duck.group_rows` | postmaster | Số thay đổi tối đa trong một transaction DuckDB khi stream |
 | `duck.sql_listen` | postmaster | `host:port` của endpoint SQL, rỗng là tắt |
@@ -35,8 +35,7 @@ Worker chỉ được đăng ký khi đã preload extension và có đủ `duck.
 
 ## Writer của từng bảng
 
-- **`appender`**: INSERT đi qua DuckDB appender theo chunk 2048 dòng. DELETE và UPDATE được áp qua đường SQL như writer `sql`, sau khi appender đã flush; bảng không có khóa chính thì DELETE và UPDATE làm stream dừng với thông báo rõ ràng.
-- **`sql`**: cần khóa chính. INSERT đi qua appender, DELETE gom thành lệnh `IN (...)` tối đa 1000 khóa, UPDATE được tách thành DELETE rồi INSERT.
+- **`appender`** là writer duy nhất. INSERT được gom theo lô rồi ghi qua DuckDB appender theo chunk 2048 dòng. Bảng có khóa chính: DELETE và UPDATE xóa theo khóa, trước khi ghi lại dòng mới. Bảng không có khóa chính: DELETE và UPDATE khớp theo toàn bộ dòng (đa tập hợp, NULL khớp NULL).
 
 ## Replicator
 

@@ -6,7 +6,7 @@ ROWS=${ROWS:-1200}
 TIMEOUT_S=${TIMEOUT_S:-60}
 COLS="id, customer, qty, small, price, ratio, ok, flag, ts, tstz"
 
-cluster_init "duck.tables = 'copy_t:sql'"
+cluster_init "duck.tables = 'copy_t:appender'"
 cluster_start
 PSQL $DBNAME "CREATE TABLE copy_t(id bigint PRIMARY KEY, customer text, qty int4, small int2, price float8, ratio real, ok boolean, flag bit(1), ts timestamp, tstz timestamptz)" >/dev/null
 PSQL $DBNAME "CREATE PUBLICATION duck_ext_pub FOR TABLE copy_t" >/dev/null

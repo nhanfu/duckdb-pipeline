@@ -12,11 +12,9 @@ pub const part_threads = "1";
 pub const Fail = error{ReplFailed};
 pub const Kind = enum { i16v, i32v, i64v, f32v, f64v, boolv, bit1, tstz, ts, text, bytea, uuid, json, numeric };
 
-pub const Writer = enum { appender, sql, bag };
-
 pub const Table = struct {
     name: []const u8,
-    writer: Writer,
+    bag: bool = false,
     part: ?usize = null,
     read_part: ?usize = null,
     cols: []pgo.Column = &.{},
@@ -200,7 +198,7 @@ pub fn releaseTable(t: *Table) void {
     if (t.del_table.len > 0) gpa.free(t.del_table);
     gpa.free(t.del_sql);
     gpa.free(t.del_clear);
-    t.* = .{ .name = t.name, .writer = t.writer, .part = t.part, .read_part = t.read_part };
+    t.* = .{ .name = t.name, .part = t.part, .read_part = t.read_part };
 }
 
 pub fn execDb(conn: c.duckdb_connection, sql: []const u8) !void {
@@ -432,6 +430,11 @@ pub fn exec(s: *Sink, sql: []const u8) !void {
     try execDb(s.db, sql);
 }
 
+fn catKey(cat: []const pgo.Column, name: []const u8) bool {
+    for (cat) |cc| if (std.mem.eql(u8, cc.name, name)) return cc.is_key;
+    return false;
+}
+
 pub fn setupTable(s: *Sink, ti: usize, cols: []const pgo.Column, cat: []const pgo.Column) !void {
     const t = &s.tables[ti];
     if (t.ready) return;
@@ -446,7 +449,7 @@ pub fn setupTable(s: *Sink, ti: usize, cols: []const pgo.Column, cat: []const pg
             return error.ReplFailed;
         };
         names[i] = try gpa.dupe(u8, col.name);
-        if (col.is_key) try key.append(gpa, i);
+        if (catKey(cat, col.name)) try key.append(gpa, i);
         if (i > 0) try ddl.appendSlice(gpa, ", ");
         try ddl.print(gpa, "\"{s}\" {s}", .{ col.name, sqlType(kinds[i]) });
         if (seqOf(cat, col.name)) |seq| {
@@ -454,25 +457,20 @@ pub fn setupTable(s: *Sink, ti: usize, cols: []const pgo.Column, cat: []const pg
             try ddl.print(gpa, " DEFAULT nextval('{s}')", .{seq});
         }
     }
-    if (t.writer == .bag) {
-        for (cols, 0..) |_, i| try key.append(gpa, i);
-    }
-    if (t.writer == .sql) {
-        if (key.items.len == 0) {
-            std.debug.print("bảng {s} ghi bằng sql cần khóa chính\n", .{t.name});
-            return error.ReplFailed;
-        }
+    t.bag = key.items.len == 0;
+    if (!t.bag) {
         try ddl.appendSlice(gpa, ", PRIMARY KEY(");
         for (key.items, 0..) |ki, n| {
             if (n > 0) try ddl.appendSlice(gpa, ", ");
             try ddl.print(gpa, "\"{s}\"", .{cols[ki].name});
         }
         try ddl.appendSlice(gpa, ")");
+    } else {
+        for (cols, 0..) |_, i| try key.append(gpa, i);
     }
     try ddl.appendSlice(gpa, ")");
     try exec(s, ddl.items);
-    const deletable = t.writer == .sql or t.writer == .bag or (t.writer == .appender and key.items.len > 0);
-    if (deletable) try setupDeleteTable(s, t, cols, kinds, key.items);
+    try setupDeleteTable(s, t, cols, kinds, key.items);
 
     const types = try gpa.alloc(c.duckdb_logical_type, cols.len);
     for (kinds, types) |k, *ty| ty.* = c.duckdb_create_logical_type(duckId(k));
@@ -537,7 +535,7 @@ fn setupDeleteTable(s: *Sink, t: *Table, cols: []const pgo.Column, kinds: []cons
     for (vecs, 0..) |*v, i| v.* = c.duckdb_data_chunk_get_vector(chunk, @intCast(i));
     for (vecs) |v| c.duckdb_vector_ensure_validity_writable(v);
     t.del_table = del_table;
-    t.del_sql = if (t.writer == .bag)
+    t.del_sql = if (t.bag)
         try bagDeleteSql(t.name, del_table, cols, key)
     else
         try std.fmt.allocPrint(gpa, "DELETE FROM \"{s}\" WHERE EXISTS (SELECT 1 FROM \"{s}\" d WHERE {s})", .{ t.name, del_table, cond.items });
@@ -655,7 +653,8 @@ fn keyBytes(t: *const Table, vals: []const pgo.Value) ![]u8 {
 pub fn queueInsert(s: *Sink, ti: usize, vals: []const pgo.Value) !usize {
     const t = &s.tables[ti];
     const kb = try keyBytes(t, vals);
-    try t.ins_keys.put(gpa, kb, {});
+    const gop = try t.ins_keys.getOrPut(gpa, kb);
+    if (gop.found_existing) gpa.free(kb);
     try t.pend_ins.append(gpa, try dupRow(vals));
     if (t.pend_ins.items.len >= batch_flush_rows) return flushAll(s, ti);
     return 0;
@@ -743,6 +742,22 @@ pub fn writeLsn(s: *Sink, lsn: u64) !void {
 
 pub const OpenParts = std.StringHashMapUnmanaged(*PartSink);
 
+pub const Ctx = struct {
+    main: *Sink,
+    parts: []const PartCfg,
+    open_parts: *OpenParts,
+    db_dir: []const u8,
+    main_path: []const u8,
+    sql_part_writes: bool,
+    open_sql: *const fn (pi: usize, key: []const u8) anyerror!*PartSink,
+
+    pub fn openSql(self: *Ctx, pi: usize, key: []const u8) !*PartSink {
+        return self.open_sql(pi, key);
+    }
+};
+
+pub var g_ctx: ?*Ctx = null;
+
 pub fn partId(buf: []u8, pi: usize, key: []const u8) ![]u8 {
     return std.fmt.bufPrint(buf, "{d}:{s}", .{ pi, key });
 }
@@ -823,7 +838,7 @@ pub fn openPart(spec: OpenSpec) !*PartSink {
     ps.* = .{ .id = try gpa.dupe(u8, spec.id), .cfg = spec.pi, .path = path, .sink = .{ .db = undefined, .tables = &.{} } };
     try openPartDb(ps);
     ps.sink.tables = try gpa.alloc(Table, spec.tables.len);
-    for (spec.tables, ps.sink.tables) |mt, *t| t.* = .{ .name = mt.name, .writer = mt.writer };
+    for (spec.tables, ps.sink.tables) |mt, *t| t.* = .{ .name = mt.name };
     errdefer closePartHandles(ps);
     if (existed) {
         const mk = try markerOf(ps.sink.db, spec.cfg.name);

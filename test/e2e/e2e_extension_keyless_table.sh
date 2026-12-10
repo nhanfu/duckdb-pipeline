@@ -4,7 +4,7 @@ source "$(dirname "$0")/../lib/cluster.sh"
 trap cluster_cleanup EXIT
 TIMEOUT_S=${TIMEOUT_S:-60}
 
-cluster_init "duck.tables = 'bagt:bag'"
+cluster_init "duck.tables = 'bagt:appender'"
 cluster_start
 PSQL $DBNAME "CREATE TABLE bagt(a int, b text)" >/dev/null
 PSQL $DBNAME "ALTER TABLE bagt REPLICA IDENTITY FULL" >/dev/null
@@ -36,4 +36,4 @@ PSQL $DBNAME "DELETE FROM bagt WHERE a = 5 AND b IS NULL AND ctid = (SELECT min(
 
 wait_equal "$(sum_pg)"
 
-echo "PASS: bảng không khóa chính (writer bag) replicate đúng bản sao trùng, UPDATE, DELETE và giá trị NULL, DuckDB khớp Postgres"
+echo "PASS: bảng không khóa chính (ghi bằng appender) replicate đúng bản sao trùng, UPDATE, DELETE và giá trị NULL, DuckDB khớp Postgres"

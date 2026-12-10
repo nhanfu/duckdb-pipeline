@@ -491,7 +491,7 @@ void duck_worker_main(Datum arg)
 	}
 
 	elog(LOG, "duck: replicator khởi động");
-	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, listen, token, duck_group_rows, d != NULL && d->only ? 1 : 0);
+	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, listen, token, duck_group_rows, (d != NULL ? d->only : (duck_duckdb_only && (duck_database == NULL || *duck_database == '\0'))) ? 1 : 0);
 	elog(LOG, "duck: replicator dừng, mã %d", rc);
 	proc_exit(rc == 0 ? 0 : 1);
 }
@@ -519,7 +519,7 @@ void _PG_init(void)
 	DefineCustomStringVariable("duck.conninfo", "Chuỗi kết nối libpq tới database nguồn", NULL, &duck_conninfo, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.slot", "Tên replication slot", NULL, &duck_slot, "duck_slot", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.publication", "Tên publication", NULL, &duck_publication, "duck_pub", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.tables", "Các bảng và writer, dạng tên:writer,... (writer: appender hoặc sql)", NULL, &duck_tables, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.tables", "Các bảng và writer, dạng tên:writer,... (writer: appender; sql khi duck.duckdb_only = on)", NULL, &duck_tables, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.database_file", "File DuckDB cục bộ (đường dẫn tuyệt đối)", NULL, &duck_database_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.sql_listen", "host:port của endpoint SQL, rỗng thì tắt", NULL, &duck_sql_listen, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.token_file", "File chứa token của endpoint SQL", NULL, &duck_token_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);

@@ -9,7 +9,7 @@ PORT_A=${EPORT:-9602}
 PORT_B=${EPORT_B:-9603}
 qp() { python3 "$CLIENT" 127.0.0.1 "$1" "$TOKEN" "$2"; }
 
-printf "db=%s tables=orders:sql only=on listen=127.0.0.1:%s\ndb=%s tables=items:sql only=off listen=127.0.0.1:%s\n" \
+printf "db=%s tables=orders:appender only=on listen=127.0.0.1:%s\ndb=%s tables=items:appender only=off listen=127.0.0.1:%s\n" \
   "$DB_A" "$PORT_A" "$DB_B" "$PORT_B" > "$WORK/databases.conf"
 cluster_init "duck.databases_file = '$WORK/databases.conf'
 duck.data_dir = '$WORK'

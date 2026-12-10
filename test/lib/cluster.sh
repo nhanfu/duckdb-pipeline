@@ -55,4 +55,6 @@ cluster_start() {
   PSQL postgres "CREATE DATABASE $DBNAME" >/dev/null
 }
 
+cluster_restart() { "$PG_BIN/pg_ctl" -D "$D" -l "$PG_LOG" -w start >/dev/null || cluster_fail "không khởi động lại được Postgres: $(tail -5 "$PG_LOG")"; }
+
 cluster_cleanup() { cluster_stop; [ -n "${CLUSTER_FAILED:-}" ] || [ -n "${KEEP_WORK:-}" ] || rm -rf "$WORK"; }

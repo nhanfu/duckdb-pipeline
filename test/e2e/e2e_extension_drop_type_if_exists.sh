@@ -3,7 +3,7 @@ set -euo pipefail
 source "$(dirname "$0")/../lib/cluster.sh"
 trap cluster_cleanup EXIT
 
-cluster_init "duck.tables = 'orders:sql'"
+cluster_init "duck.tables = 'orders:appender'"
 cluster_start
 PSQL $DBNAME "CREATE TABLE orders(id bigint PRIMARY KEY, amount float8)" >/dev/null
 PSQL $DBNAME "CREATE PUBLICATION duck_ext_pub FOR TABLE orders" >/dev/null

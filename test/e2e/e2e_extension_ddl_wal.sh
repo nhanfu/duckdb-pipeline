@@ -5,7 +5,7 @@ trap cluster_cleanup EXIT
 BASE=${BASE:-1000}
 TIMEOUT_S=${TIMEOUT_S:-90}
 
-cluster_init "duck.tables = 'orders:sql'"
+cluster_init "duck.tables = 'orders:appender'"
 cluster_start
 PSQL $DBNAME "CREATE TABLE orders(id bigint PRIMARY KEY, customer text, amount double precision, status text, updated_at timestamptz, paid boolean)" >/dev/null
 PSQL $DBNAME "CREATE PUBLICATION duck_ext_pub FOR TABLE orders" >/dev/null

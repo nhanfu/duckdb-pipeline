@@ -1,5 +1,5 @@
 #!/bin/bash
-# Đo writer sql khi UPDATE/DELETE rơi vào khóa rải khắp bảng (hoán vị (k * 7919) % BASE + 1),
+# Đo writer appender khi UPDATE/DELETE rơi vào khóa rải khắp bảng (hoán vị (k * 7919) % BASE + 1),
 # không phải một dải liền. Mỗi vòng là một transaction Postgres: insert INS dòng mới ở cuối,
 # update UPD khóa rải, delete DEL khóa rải (tập khóa update và delete không giao nhau).
 # Dùng BASE khác nhau (200000, 2000000) để xem thời gian có phụ thuộc kích thước bảng không.
@@ -14,7 +14,7 @@ DEL=${DEL:-5000}
 WAIT_S=${WAIT_S:-600}
 (( ROUNDS * (UPD + DEL) <= BASE )) || { echo "BASE quá nhỏ cho ROUNDS * (UPD + DEL)"; exit 1; }
 
-cluster_init "duck.tables = 'orders:sql'"
+cluster_init "duck.tables = 'orders:appender'"
 cluster_start
 PSQL $DBNAME "CREATE TABLE orders(id bigint PRIMARY KEY, customer text, amount double precision)" >/dev/null
 PSQL $DBNAME "CREATE PUBLICATION duck_ext_pub FOR TABLE orders" >/dev/null
@@ -56,5 +56,5 @@ END_MS=$(date +%s%3N)
 [ "$DK_V" = "$PG_V" ] || cluster_fail "DuckDB chưa khớp: postgres=$PG_V duckdb=$DK_V"
 MS=$((END_MS - START_MS))
 RATE=$(( OPS * 1000 / (MS > 0 ? MS : 1) ))
-echo "PERF stream scattered keys writer sql: BASE=$BASE, $OPS thao tác trong ${MS} ms (Postgres tự chạy ${PG_MS} ms), khoảng ${RATE} thao tác/s"
-echo "PASS: update/delete khóa rải vào writer sql đã đồng bộ và khớp Postgres"
+echo "PERF stream scattered keys writer appender: BASE=$BASE, $OPS thao tác trong ${MS} ms (Postgres tự chạy ${PG_MS} ms), khoảng ${RATE} thao tác/s"
+echo "PASS: update/delete khóa rải vào writer appender đã đồng bộ và khớp Postgres"

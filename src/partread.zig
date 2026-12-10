@@ -1,13 +1,11 @@
 const std = @import("std");
 const c = @import("c");
 const dblock = @import("dblock.zig");
-const replicator = @import("replicator.zig");
 const partsink = @import("partsink.zig");
 const sqlendpoint = @import("sqlendpoint.zig");
 const duckonly_writer = @import("duckonly_writer.zig");
 
 const Value = std.json.Value;
-const Repl = replicator.Repl;
 
 const read_memory_limit = "1GB";
 const read_threads = "2";
@@ -17,7 +15,7 @@ const Base = struct { ti: usize, qual: []const u8 };
 
 const Scan = struct {
     a: std.mem.Allocator,
-    repl: *Repl,
+    repl: *partsink.Ctx,
     refs: std.ArrayList(usize) = .empty,
     keys: std.ArrayList([]const u8) = .empty,
     err: ?[]const u8 = null,
@@ -40,7 +38,7 @@ const Scan = struct {
 pub const Col = struct { name: []const u8, type_name: []const u8 };
 
 pub fn serve(fd: c_int, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator, in_txn: bool) ?bool {
-    const repl = replicator.g_repl orelse return null;
+    const repl = partsink.g_ctx orelse return null;
     if (!mentions(repl, sql)) return null;
     var buf: std.ArrayList(u8) = .empty;
     const out: sqlendpoint.Out = .{ .fd = fd, .buf = &buf, .a = a };
@@ -76,7 +74,7 @@ fn mentionsWord(sql: []const u8, word: []const u8) bool {
     return false;
 }
 
-pub fn partTable(repl: *Repl, name: []const u8) ?usize {
+pub fn partTable(repl: *partsink.Ctx, name: []const u8) ?usize {
     for (repl.main.tables, 0..) |t, ti| {
         if (t.read_part == null) continue;
         if (std.ascii.eqlIgnoreCase(t.name, name)) return ti;
@@ -84,7 +82,7 @@ pub fn partTable(repl: *Repl, name: []const u8) ?usize {
     return null;
 }
 
-fn mentions(repl: *Repl, sql: []const u8) bool {
+fn mentions(repl: *partsink.Ctx, sql: []const u8) bool {
     for (repl.main.tables) |t| {
         if (t.read_part != null and mentionsWord(sql, t.name)) return true;
     }
@@ -301,7 +299,7 @@ pub fn execOn(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) 
     return null;
 }
 
-fn fastPath(out: sqlendpoint.Out, repl: *Repl, ps: *partsink.PartSink, refs: []const usize, main_cols: []const []Col, sql: []const u8) bool {
+fn fastPath(out: sqlendpoint.Out, repl: *partsink.Ctx, ps: *partsink.PartSink, refs: []const usize, main_cols: []const []Col, sql: []const u8) bool {
     var pc: c.duckdb_connection = null;
     if (c.duckdb_connect(ps.database, &pc) != c.DuckDBSuccess) return false;
     defer c.duckdb_disconnect(&pc);
@@ -312,11 +310,11 @@ fn fastPath(out: sqlendpoint.Out, repl: *Repl, ps: *partsink.PartSink, refs: []c
     return runOn(out, pc, sql);
 }
 
-fn scratchPath(out: sqlendpoint.Out, repl: *Repl, pi: usize, keys: []const []const u8, refs: []const usize, main_cols: []const []Col, sql: []const u8) bool {
+fn scratchPath(out: sqlendpoint.Out, repl: *partsink.Ctx, pi: usize, keys: []const []const u8, refs: []const usize, main_cols: []const []Col, sql: []const u8) bool {
     const a = out.a;
     for (keys) |k| {
-        if (partsink.findOpen(&repl.open_parts, pi, k)) |ps| {
-            if (!partsink.releaseIdle(&repl.open_parts, ps)) return rejectFmt(out, "file {s} đang có giao dịch ghi", .{k});
+        if (partsink.findOpen(repl.open_parts, pi, k)) |ps| {
+            if (!partsink.releaseIdle(repl.open_parts, ps)) return rejectFmt(out, "file {s} đang có giao dịch ghi", .{k});
         }
     }
     var db: c.duckdb_database = null;
@@ -369,7 +367,7 @@ fn scratchPath(out: sqlendpoint.Out, repl: *Repl, pi: usize, keys: []const []con
 }
 
 fn route(out: sqlendpoint.Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator, in_txn: bool) bool {
-    const repl = replicator.g_repl orelse return false;
+    const repl = partsink.g_ctx orelse return false;
     if (!mentions(repl, sql)) return false;
     const w = sqlendpoint.firstWord(sql);
     if (std.ascii.eqlIgnoreCase(w, "INSERT")) return duckonly_writer.insert(out, conn, sql, a, in_txn, repl);
@@ -395,7 +393,7 @@ fn route(out: sqlendpoint.Out, conn: c.duckdb_connection, sql: []const u8, a: st
         if (mc.len == 0) return rejectFmt(out, "bảng {s} chưa có trong DuckDB", .{repl.main.tables[ti].name});
     }
     if (st.keys.items.len == 1) {
-        if (partsink.findOpen(&repl.open_parts, pi, st.keys.items[0])) |ps| {
+        if (partsink.findOpen(repl.open_parts, pi, st.keys.items[0])) |ps| {
             if (!ps.in_group and fastPath(out, repl, ps, st.refs.items, main_cols, sql)) return true;
         }
     }

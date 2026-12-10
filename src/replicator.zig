@@ -16,7 +16,6 @@ const part_threads = partsink.part_threads;
 const freeRow = partsink.freeRow;
 const gpa = partsink.gpa;
 const Fail = partsink.Fail;
-const Writer = partsink.Writer;
 const Table = partsink.Table;
 const Sink = partsink.Sink;
 const zstr = partsink.zstr;
@@ -59,6 +58,10 @@ fn pqRun(conn: *c.PGconn, sql: []const u8, want: c.ExecStatusType) !void {
 
 pub var g_repl: ?*Repl = null;
 
+fn sqlOpenHook(pi: usize, key: []const u8) !*PartSink {
+    return g_repl.?.sqlOpenPart(pi, key);
+}
+
 pub const Repl = struct {
     pg: *c.PGconn = undefined,
     sqlc: *c.PGconn = undefined,
@@ -66,8 +69,8 @@ pub const Repl = struct {
     main: Sink,
     parts: []PartCfg = &.{},
     open_parts: partsink.OpenParts = .empty,
+    ctx: partsink.Ctx = undefined,
     ddl_enabled: bool = false,
-    sql_part_writes: bool = false,
     db_dir: []const u8 = ".",
     main_path: []const u8 = "",
     txn_lsn: u64 = 0,
@@ -260,19 +263,11 @@ pub const Repl = struct {
         try self.openGroup();
         self.countChange();
         if (self.main.tables[ti].part != null) return self.insertPart(ti, vals);
-        if (self.main.tables[ti].writer == .appender) {
-            try self.appendRow(ti, vals);
-            return;
-        }
         try self.queueInsert(ti, vals);
     }
 
     fn applyDelete(self: *Repl, ti: usize, key: []const pgo.Value) !void {
         if (self.main.tables[ti].part != null) return partNoDml(self.main.tables[ti].name, "D");
-        if (self.main.tables[ti].del_sql.len == 0) {
-            std.debug.print("thông điệp {s} cần khóa chính: bảng {s}\n", .{ "D", self.main.tables[ti].name });
-            return error.ReplFailed;
-        }
         try self.openGroup();
         self.countChange();
         try self.queueDelete(ti, key);
@@ -295,10 +290,6 @@ pub const Repl = struct {
 
     fn applyUpdate(self: *Repl, ti: usize, old_key: ?[]const pgo.Value, new: []const pgo.Value) !void {
         if (self.main.tables[ti].part != null) return partNoDml(self.main.tables[ti].name, "U");
-        if (self.main.tables[ti].del_sql.len == 0) {
-            std.debug.print("thông điệp {s} cần khóa chính: bảng {s}\n", .{ "U", self.main.tables[ti].name });
-            return error.ReplFailed;
-        }
         try self.openGroup();
         self.countChange();
         if (old_key) |k| try self.queueDelete(ti, k);
@@ -481,6 +472,8 @@ pub const Repl = struct {
             for (t.pend_del.items) |row| freeRow(row);
             t.pend_ins.clearRetainingCapacity();
             t.pend_del.clearRetainingCapacity();
+            var kit = t.ins_keys.keyIterator();
+            while (kit.next()) |k| gpa.free(@constCast(k.*));
             t.ins_keys.clearRetainingCapacity();
             t.rows = 0;
             t.ready = false;
@@ -647,7 +640,7 @@ fn seqName(dflt: []const u8) !?[]const u8 {
 }
 
 fn loadColumns(sqlc: *c.PGconn, table: []const u8) ![]pgo.Column {
-    const q = try std.fmt.allocPrint(gpa, "SELECT a.attname::text, a.atttypid::int8, a.atttypmod::int4, EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY (i.indkey::int2[])), COALESCE((SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum), '') FROM pg_attribute a WHERE a.attrelid = '\"{s}\"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum", .{table});
+    const q = try std.fmt.allocPrint(gpa, "SELECT a.attname::text, a.atttypid::int8, a.atttypmod::int4, EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND a.attnum = ANY (i.indkey::int2[]) AND (i.indisreplident OR (i.indisprimary AND NOT EXISTS (SELECT 1 FROM pg_index j WHERE j.indrelid = a.attrelid AND j.indisreplident)))), COALESCE((SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum), '') FROM pg_attribute a WHERE a.attrelid = '\"{s}\"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum", .{table});
     const res = c.PQexec(sqlc, zstr(q).ptr) orelse return fail("PQexec trả null");
     defer c.PQclear(res);
     try pqCheck(res, c.PGRES_TUPLES_OK);
@@ -668,14 +661,20 @@ fn loadColumns(sqlc: *c.PGconn, table: []const u8) ![]pgo.Column {
     return cols;
 }
 
-fn parseTables(spec: []const u8) ![]Table {
+fn parseTables(spec: []const u8, duckdb_only: bool) ![]Table {
     var list: std.ArrayList(Table) = .empty;
     var it = std.mem.splitScalar(u8, spec, ',');
     while (it.next()) |item| {
-        const colon = std.mem.indexOfScalar(u8, item, ':') orelse return fail("tables phải có dạng tên:writer");
+        const colon = std.mem.indexOfScalar(u8, item, ':') orelse return fail("tables phải có dạng tên:appender");
         const w = item[colon + 1 ..];
-        const writer: Writer = if (std.mem.eql(u8, w, "appender")) .appender else if (std.mem.eql(u8, w, "sql")) .sql else if (std.mem.eql(u8, w, "bag")) .bag else return fail("writer phải là appender, sql hoặc bag");
-        try list.append(gpa, .{ .name = item[0..colon], .writer = writer });
+        if (std.mem.eql(u8, w, "sql") and !duckdb_only) {
+            std.debug.print("cảnh báo: bảng {s} dùng writer sql khi duck.duckdb_only tắt, coi như appender\n", .{item[0..colon]});
+        } else if (std.mem.eql(u8, w, "bag")) {
+            std.debug.print("cảnh báo: bảng {s} dùng writer bag đã bỏ, coi như appender\n", .{item[0..colon]});
+        } else if (!std.mem.eql(u8, w, "appender") and !std.mem.eql(u8, w, "sql")) {
+            return fail("writer của bảng phải là appender, hoặc sql khi duck.duckdb_only = on");
+        }
+        try list.append(gpa, .{ .name = item[0..colon] });
     }
     if (list.items.len == 0) return fail("tables trống");
     return list.items;
@@ -699,7 +698,6 @@ fn parseBindings(self: *Repl, spec: []const u8) !void {
         const read = f.next() orelse return fail("binding sai");
         if (f.next() != null) return fail("binding sai");
         const ti = self.tableIndex(table) orelse return fail("binding tham chiếu bảng không có trong tables");
-        if (self.main.tables[ti].writer != .appender) return fail("bảng partition phải ghi bằng appender");
         self.main.tables[ti].part = partIndex(self.parts, part) orelse return fail("binding tham chiếu partition không tồn tại");
         if (!std.mem.eql(u8, read, part)) return fail("partition đọc phải trùng partition ghi");
         self.main.tables[ti].read_part = self.main.tables[ti].part;
@@ -739,7 +737,7 @@ pub fn run(cfg: Config) !void {
     if (c.duckdb_connect(db, &dbc) != c.DuckDBSuccess) return fail("không kết nối được duckdb");
     const db_dir = std.fs.path.dirname(cfg.db_path) orelse ".";
     var repl = Repl{
-        .main = .{ .db = dbc, .tables = try parseTables(cfg.tables_spec) },
+        .main = .{ .db = dbc, .tables = try parseTables(cfg.tables_spec, cfg.duckdb_only) },
         .parts = try parsePartitions(cfg.partitions_spec),
         .db_dir = db_dir,
         .main_path = try std.fs.path.join(gpa, &.{ db_dir, std.fs.path.basename(cfg.db_path) }),
@@ -749,7 +747,7 @@ pub fn run(cfg: Config) !void {
     };
     try parseBindings(&repl, cfg.bindings_spec);
     repl.ddl_enabled = repl.parts.len > 0;
-    repl.sql_part_writes = cfg.duckdb_only;
+    repl.ctx = .{ .main = &repl.main, .parts = repl.parts, .open_parts = &repl.open_parts, .db_dir = repl.db_dir, .main_path = repl.main_path, .sql_part_writes = cfg.duckdb_only, .open_sql = sqlOpenHook };
     try repl.exec("CREATE TABLE IF NOT EXISTS _meta(lsn BIGINT)");
     try repl.exec("INSERT INTO _meta SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM _meta)");
     if (repl.ddl_enabled) try repl.exec("CREATE TABLE IF NOT EXISTS _ddl(seq BIGINT, lsn BIGINT, stmt VARCHAR)");
@@ -757,8 +755,10 @@ pub fn run(cfg: Config) !void {
     defer {
         dblock.lock();
         g_repl = null;
+        partsink.g_ctx = null;
         dblock.unlock();
     }
+    partsink.g_ctx = &repl.ctx;
     if (cfg.sql_listen) |listen| {
         const token = cfg.token orelse return fail("sql= cần token");
         const colon = std.mem.lastIndexOfScalar(u8, listen, ':') orelse return fail("sql= phải có dạng host:port");

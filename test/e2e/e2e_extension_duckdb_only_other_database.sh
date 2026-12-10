@@ -5,7 +5,7 @@ trap cluster_cleanup EXIT
 BASE=${BASE:-1000}
 TIMEOUT_S=${TIMEOUT_S:-60}
 
-cluster_init "duck.tables = 'orders:sql'
+cluster_init "duck.tables = 'orders:appender'
 duck.duckdb_only = on
 duck.database = 'database_khac'"
 cluster_start

@@ -5,7 +5,7 @@ trap cluster_cleanup EXIT
 BATCHES=${BATCHES:-200}
 TIMEOUT_S=${TIMEOUT_S:-120}
 
-cluster_init "duck.tables = 'readings:appender,orders:sql'"
+cluster_init "duck.tables = 'readings:appender,orders:appender'"
 cluster_start
 PSQL $DBNAME "CREATE TABLE readings(device_id int4 NOT NULL, sensor_id int2 NOT NULL, ts timestamptz NOT NULL, value float8, quality int2, note text, PRIMARY KEY(device_id, sensor_id, ts))" >/dev/null
 PSQL $DBNAME "CREATE TABLE orders(id bigint PRIMARY KEY, customer text, amount double precision, status text, updated_at timestamptz, paid boolean)" >/dev/null

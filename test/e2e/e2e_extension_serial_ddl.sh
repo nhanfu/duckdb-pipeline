@@ -4,7 +4,7 @@ source "$(dirname "$0")/../lib/cluster.sh"
 trap cluster_cleanup EXIT
 TIMEOUT_S=${TIMEOUT_S:-60}
 
-cluster_init "duck.tables = 'orders:sql,ledger:sql'"
+cluster_init "duck.tables = 'orders:appender,ledger:appender'"
 cluster_start
 PSQL $DBNAME "CREATE TABLE orders(id bigint PRIMARY KEY)" >/dev/null
 PSQL $DBNAME "CREATE TABLE ledger(id serial PRIMARY KEY, note text, big_id bigserial NOT NULL)" >/dev/null

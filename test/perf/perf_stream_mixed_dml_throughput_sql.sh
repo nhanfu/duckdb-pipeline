@@ -7,7 +7,7 @@ ROUNDS=${ROUNDS:-10}
 BATCH=${BATCH:-50000}
 WAIT_S=${WAIT_S:-600}
 
-cluster_init "duck.tables = 'orders:sql'"
+cluster_init "duck.tables = 'orders:appender'"
 cluster_start
 PSQL $DBNAME "CREATE TABLE orders(id bigint PRIMARY KEY, customer text, amount double precision)" >/dev/null
 PSQL $DBNAME "CREATE PUBLICATION duck_ext_pub FOR TABLE orders" >/dev/null
@@ -41,5 +41,5 @@ END_MS=$(date +%s%3N)
 [ "$DK_V" = "$PG_V" ] || cluster_fail "DuckDB chưa khớp: postgres=$PG_V duckdb=$DK_V"
 MS=$((END_MS - START_MS))
 RATE=$(( OPS * 1000 / (MS > 0 ? MS : 1) ))
-echo "PERF stream mixed DML writer sql: khoảng $OPS thao tác (insert, update, delete) trong ${MS} ms, khoảng ${RATE} thao tác/s"
-echo "PASS: DML hỗn hợp vào writer sql đã đồng bộ và khớp Postgres"
+echo "PERF stream mixed DML writer appender: khoảng $OPS thao tác (insert, update, delete) trong ${MS} ms, khoảng ${RATE} thao tác/s"
+echo "PASS: DML hỗn hợp vào writer appender đã đồng bộ và khớp Postgres"
