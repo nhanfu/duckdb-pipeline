@@ -6,6 +6,7 @@
 #include "lib/stringinfo.h"
 #include "utils/guc.h"
 #include "duck.h"
+#include "libpq-fe.h"
 #include <ctype.h>
 #include <limits.h>
 #include <signal.h>
@@ -464,6 +465,24 @@ static void load_db_configs(void)
 	validate_partitioning();
 }
 
+static bool duck_conninfo_in_scope(const char *conninfo)
+{
+	PQconninfoOption *opts;
+	PQconninfoOption *o;
+	bool match = false;
+
+	if (duck_database == NULL || *duck_database == '\0')
+		return true;
+	opts = PQconninfoParse(conninfo, NULL);
+	if (opts == NULL)
+		return false;
+	for (o = opts; o->keyword != NULL; o++)
+		if (strcmp(o->keyword, "dbname") == 0 && o->val != NULL && strcmp(o->val, duck_database) == 0)
+			match = true;
+	PQconninfoFree(opts);
+	return match;
+}
+
 PGDLLEXPORT void duck_worker_main(Datum arg);
 
 void duck_worker_main(Datum arg)
@@ -491,7 +510,7 @@ void duck_worker_main(Datum arg)
 	}
 
 	elog(LOG, "duck: replicator khởi động");
-	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, listen, token, duck_group_rows, (d != NULL ? d->only : (duck_duckdb_only && (duck_database == NULL || *duck_database == '\0'))) ? 1 : 0);
+	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, listen, token, duck_group_rows, (d != NULL ? d->only : (duck_duckdb_only && duck_conninfo_in_scope(conninfo))) ? 1 : 0);
 	elog(LOG, "duck: replicator dừng, mã %d", rc);
 	proc_exit(rc == 0 ? 0 : 1);
 }

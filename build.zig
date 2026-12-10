@@ -34,6 +34,7 @@ pub fn build(b: *std.Build) void {
         ext_mod.linkSystemLibrary("duckdb", .{});
         ext_mod.linkSystemLibrary("pq", .{});
         ext_mod.addIncludePath(.{ .cwd_relative = inc });
+        ext_mod.addIncludePath(.{ .cwd_relative = pq_include });
         const c_flags: []const []const u8 = &.{ "-fPIC", "-fno-strict-aliasing", "-fwrapv" };
         ext_mod.addCSourceFile(.{ .file = b.path("ext/duck.c"), .flags = c_flags });
         ext_mod.addCSourceFile(.{ .file = b.path("ext/route.c"), .flags = c_flags });

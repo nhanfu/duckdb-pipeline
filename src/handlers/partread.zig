@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const partmanager = @import("../common/partmanager.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
+const sqllex = @import("../common/sqllex.zig");
 
 const Value = std.json.Value;
 
@@ -45,21 +46,6 @@ pub fn rejectFmt(out: sqlendpoint.Out, comptime f: []const u8, args: anytype) bo
     return reject(out, msg);
 }
 
-fn isIdent(ch: u8) bool {
-    return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '$' or ch >= 0x80;
-}
-
-fn mentionsWord(sql: []const u8, word: []const u8) bool {
-    var i: usize = 0;
-    while (i + word.len <= sql.len) : (i += 1) {
-        if (!std.ascii.eqlIgnoreCase(sql[i .. i + word.len], word)) continue;
-        if (i > 0 and isIdent(sql[i - 1])) continue;
-        if (i + word.len < sql.len and isIdent(sql[i + word.len])) continue;
-        return true;
-    }
-    return false;
-}
-
 pub fn partTable(repl: *partmanager.Ctx, name: []const u8) ?usize {
     for (repl.main.tables, 0..) |t, ti| {
         if (t.read_part == null) continue;
@@ -69,8 +55,19 @@ pub fn partTable(repl: *partmanager.Ctx, name: []const u8) ?usize {
 }
 
 pub fn mentions(repl: *partmanager.Ctx, sql: []const u8) bool {
+    var lx: sqllex.Lexer = .{ .sql = sql };
+    while (lx.next()) |tok| {
+        if (!tok.word) continue;
+        for (repl.main.tables) |t| {
+            if (t.read_part != null and sqllex.identIs(tok, t.name)) return true;
+        }
+    }
+    return false;
+}
+
+pub fn refsPartition(repl: *partmanager.Ctx, sql: []const u8) bool {
     for (repl.main.tables) |t| {
-        if (t.read_part != null and mentionsWord(sql, t.name)) return true;
+        if (t.read_part != null and sqllex.tableRef(sql, t.name)) return true;
     }
     return false;
 }

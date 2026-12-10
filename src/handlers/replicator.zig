@@ -294,7 +294,7 @@ pub const Repl = struct {
         try self.openGroup();
         self.countChange();
         if (old_key) |k| try self.queueDelete(ti, k);
-        try self.queueDelete(ti, new);
+        if (!self.main.tables[ti].bag) try self.queueDelete(ti, new);
         try self.queueInsert(ti, new);
     }
 

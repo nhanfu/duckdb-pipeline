@@ -56,17 +56,6 @@ fn rejectFmt(out: Out, comptime f: []const u8, args: anytype) bool {
     return reject(out, msg);
 }
 
-fn wordRefsPartition(repl: *partmanager.Ctx, text: []const u8) bool {
-    var lx: sqllex.Lexer = .{ .sql = text };
-    while (lx.next()) |t| {
-        if (!t.word) continue;
-        for (repl.main.tables) |mt| {
-            if (mt.read_part != null and sqllex.identIs(t, mt.name)) return true;
-        }
-    }
-    return false;
-}
-
 fn parseInsert(sql: []const u8, a: std.mem.Allocator, why: *[]const u8) ?Parsed {
     var tk: Toks = .{ .lx = .{ .sql = sql }, .a = a };
     if (!tk.isKw(0, "INSERT")) {
@@ -237,18 +226,18 @@ pub fn handle(req: sqlendpoint.Request) bool {
 fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator, in_txn: bool, repl: *partmanager.Ctx) bool {
     var why: []const u8 = "";
     const p = parseInsert(sql, a, &why) orelse {
-        if (!wordRefsPartition(repl, sql)) return false;
+        if (!partread.refsPartition(repl, sql)) return false;
         return reject(out, why);
     };
     const ti = partread.partTable(repl, p.table) orelse {
-        if (!wordRefsPartition(repl, sql)) return false;
+        if (!partread.refsPartition(repl, sql)) return false;
         return reject(out, "partition: ghi vào bảng khác bằng dữ liệu đọc từ bảng partition chưa được hỗ trợ");
     };
     const pi = repl.main.tables[ti].part orelse return reject(out, "partition: bảng không có partition ghi");
     if (!repl.sql_part_writes) return reject(out, "partition: ghi trực tiếp vào bảng partition qua endpoint chỉ được hỗ trợ khi database bật only=on");
     const table = repl.main.tables[ti].name;
     if (in_txn) return rejectFmt(out, "INSERT vào bảng {s} không được chạy trong giao dịch mở (BEGIN), hãy ghi ở chế độ autocommit", .{table});
-    if (wordRefsPartition(repl, p.source)) return rejectFmt(out, "INSERT vào bảng {s} không được đọc từ bảng partition", .{table});
+    if (partread.refsPartition(repl, p.source)) return rejectFmt(out, "INSERT vào bảng {s} không được đọc từ bảng partition", .{table});
     const main_cols = mainColumns(conn, table, a) orelse return reject(out, "partition: không đọc được danh sách cột");
     if (main_cols.len == 0) return rejectFmt(out, "bảng {s} chưa có trong DuckDB", .{table});
     const key = repl.parts[pi].key;
@@ -529,6 +518,8 @@ fn createTable(sql: []const u8) bool {
 pub const Pending = std.ArrayList([]u8);
 
 pub fn afterDdl(pending: *Pending, in_txn: bool, conn: c.duckdb_connection, sql: []const u8) void {
+    dblock.lock();
+    defer dblock.unlock();
     const repl = partmanager.g_ctx orelse return;
     if (!repl.sql_part_writes or !ddlTouches(repl, sql)) return;
     if (in_txn) {
@@ -536,8 +527,6 @@ pub fn afterDdl(pending: *Pending, in_txn: bool, conn: c.duckdb_connection, sql:
         pending.append(gpa, copy) catch gpa.free(copy);
         return;
     }
-    dblock.lock();
-    defer dblock.unlock();
     fanOut(conn, sql);
 }
 

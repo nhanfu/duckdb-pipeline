@@ -84,6 +84,72 @@ pub fn qualifiedName(toks: []const Tok, pos: *usize) ?Tok {
     return last;
 }
 
+fn sym(t: Tok, s: []const u8) bool {
+    return !t.word and std.mem.eql(u8, t.text, s);
+}
+
+fn kwAny(t: Tok, words: []const []const u8) bool {
+    for (words) |w| if (kw(t, w)) return true;
+    return false;
+}
+
+const table_kw = [_][]const u8{ "JOIN", "INTO", "UPDATE", "USING", "TABLE", "COPY" };
+const list_kw = [_][]const u8{ "FROM", "TRUNCATE" };
+const prefix_kw = [_][]const u8{ "ONLY", "LATERAL", "IF", "EXISTS", "TABLE" };
+const end_kw = [_][]const u8{ "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "WINDOW", "QUALIFY", "UNION", "EXCEPT", "INTERSECT", "SET", "RETURNING", "VALUES", "SELECT", "WHEN" };
+const max_depth = 64;
+
+pub fn tableRef(sql: []const u8, name: []const u8) bool {
+    var lx: Lexer = .{ .sql = sql };
+    var in_list: [max_depth]bool = @splat(false);
+    var depth: usize = 0;
+    var want = false;
+    var cand: ?Tok = null;
+    var dot = false;
+    while (lx.next()) |t| {
+        if (cand) |cd| {
+            if (dot and t.word) {
+                cand = t;
+                dot = false;
+                continue;
+            }
+            if (!dot and sym(t, ".")) {
+                dot = true;
+                continue;
+            }
+            if (identIs(cd, name)) return true;
+            cand = null;
+            dot = false;
+        }
+        if (want) {
+            if (kwAny(t, &prefix_kw)) continue;
+            want = false;
+            if (t.word) {
+                cand = t;
+                continue;
+            }
+        }
+        if (sym(t, "(")) {
+            depth = @min(depth + 1, max_depth - 1);
+            in_list[depth] = false;
+        } else if (sym(t, ")")) {
+            in_list[depth] = false;
+            if (depth > 0) depth -= 1;
+        } else if (sym(t, ",")) {
+            if (in_list[depth]) want = true;
+        } else if (kwAny(t, &list_kw)) {
+            want = true;
+            in_list[depth] = true;
+        } else if (kwAny(t, &table_kw)) {
+            want = true;
+        } else if (kwAny(t, &end_kw)) {
+            in_list[depth] = false;
+        }
+    }
+    if (cand) |cd| return identIs(cd, name);
+    return false;
+}
+
 fn skipWords(toks: []const Tok, pos: *usize, words: []const []const u8) void {
     while (pos.* < toks.len) {
         var hit = false;
