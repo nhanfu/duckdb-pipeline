@@ -13,6 +13,7 @@ pub const Table = struct {
     bag: bool = false,
     part: ?usize = null,
     read_part: ?usize = null,
+    only: bool = false,
     cols: []pgo.Column = &.{},
     cat: []pgo.Column = &.{},
     ready: bool = false,
@@ -36,11 +37,11 @@ pub const Table = struct {
 };
 
 pub fn zstr(s: []const u8) [:0]u8 {
-    return std.fmt.allocPrintSentinel(gpa, "{s}", .{s}, 0) catch @panic("hết bộ nhớ");
+    return std.fmt.allocPrintSentinel(gpa, "{s}", .{s}, 0) catch @panic("out of memory");
 }
 
 pub fn fail(msg: []const u8) Fail {
-    std.debug.print("lỗi: {s}\n", .{msg});
+    std.debug.print("error: {s}\n", .{msg});
     return error.ReplFailed;
 }
 
@@ -84,7 +85,7 @@ pub fn openDuck(path: []const u8, memory: [:0]const u8, threads: [:0]const u8, r
     defer gpa.free(zpath);
     const ok = c.duckdb_open_ext(zpath.ptr, out, cfg, &err) == c.DuckDBSuccess;
     if (err != null) {
-        if (!ok) std.debug.print("lỗi mở {s}: {s}\n", .{ path, std.mem.span(err) });
+        if (!ok) std.debug.print("open error {s}: {s}\n", .{ path, std.mem.span(err) });
         c.duckdb_free(err);
     }
     return ok;
@@ -163,6 +164,10 @@ pub const Ctx = struct {
 
     pub fn openSql(self: *Ctx, pi: usize, key: []const u8) !*PartSink {
         return self.open_sql(pi, key);
+    }
+
+    pub fn writable(self: *const Ctx, t: Table) bool {
+        return self.sql_part_writes or t.only;
     }
 };
 

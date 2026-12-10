@@ -64,7 +64,7 @@ pub fn makeDirs(dir: []const u8) !void {
         if (i < dir.len and dir[i] != '/') continue;
         const part = dir[0..i];
         if (part.len == 0) continue;
-        if (std.c.mkdir(zstr(part).ptr, 0o755) != 0 and std.c._errno().* != @backingInt(std.c.E.EXIST)) return fail("không tạo được thư mục partition");
+        if (std.c.mkdir(zstr(part).ptr, 0o755) != 0 and std.c._errno().* != @backingInt(std.c.E.EXIST)) return fail("cannot create the partition directory");
     }
 }
 
@@ -119,7 +119,7 @@ pub fn execDb(conn: c.duckdb_connection, sql: []const u8) !void {
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
     if (c.duckdb_query(conn, z.ptr, &r) != c.DuckDBSuccess) {
-        std.debug.print("lỗi SQL [{s}]: {s}\n", .{ sql, std.mem.span(c.duckdb_result_error(&r)) });
+        std.debug.print("SQL error [{s}]: {s}\n", .{ sql, std.mem.span(c.duckdb_result_error(&r)) });
         return error.ReplFailed;
     }
 }
@@ -127,7 +127,7 @@ pub fn execDb(conn: c.duckdb_connection, sql: []const u8) !void {
 pub fn readMetaOn(conn: c.duckdb_connection) !u64 {
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
-    if (c.duckdb_query(conn, "SELECT lsn FROM _meta", &r) != c.DuckDBSuccess) return fail("không đọc được _meta");
+    if (c.duckdb_query(conn, "SELECT lsn FROM _meta", &r) != c.DuckDBSuccess) return fail("cannot read _meta");
     return @intCast(c.duckdb_value_int64(&r, 0, 0));
 }
 
@@ -136,12 +136,12 @@ pub fn hasTableOn(conn: c.duckdb_connection, name: []const u8) !bool {
     defer gpa.free(q);
     var res: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&res);
-    if (c.duckdb_query(conn, q.ptr, &res) != c.DuckDBSuccess) return fail("không kiểm tra được bảng partition");
+    if (c.duckdb_query(conn, q.ptr, &res) != c.DuckDBSuccess) return fail("cannot check the partition table");
     return c.duckdb_value_int64(&res, 0, 0) > 0;
 }
 
 pub fn partNoDml(table: []const u8, kind: []const u8) Fail {
-    std.debug.print("thông điệp {s} trên bảng partition {s}: chỉ hỗ trợ INSERT\n", .{ kind, table });
+    std.debug.print("message {s} on partition table {s}: only INSERT is supported\n", .{ kind, table });
     return error.ReplFailed;
 }
 
@@ -159,7 +159,7 @@ pub fn parsePartitions(spec: []const u8) ![]PartCfg {
         if (f.next() != null) return fail("partition sai");
         const n = std.fmt.parseInt(usize, max, 10) catch return fail("max-open-files sai");
         if (n < 1) return fail("max-open-files sai");
-        const writer: PartWriter = if (std.mem.eql(u8, w, "appender")) .appender else if (std.mem.eql(u8, w, "insert")) .insert else return fail("writer của partition phải là insert hoặc appender");
+        const writer: PartWriter = if (std.mem.eql(u8, w, "appender")) .appender else if (std.mem.eql(u8, w, "insert")) .insert else return fail("partition writer must be insert or appender");
         try list.append(gpa, .{ .name = name, .key = key, .file = file, .max_open = n, .writer = writer });
     }
     return list.items;
@@ -329,7 +329,7 @@ pub fn setupTable(s: *Sink, ti: usize, cols: []const pgo.Column, cat: []const pg
     var key: std.ArrayList(usize) = .empty;
     for (cols, 0..) |col, i| {
         kinds[i] = kindOf(col.type_oid, col.typmod) orelse {
-            std.debug.print("kiểu oid {d} của cột {s} chưa hỗ trợ\n", .{ col.type_oid, col.name });
+            std.debug.print("unsupported type oid {d} for column {s}\n", .{ col.type_oid, col.name });
             return error.ReplFailed;
         };
         names[i] = try gpa.dupe(u8, col.name);
@@ -436,7 +436,7 @@ fn enterAppender(s: *Sink, ti: usize) !void {
     try leaveAppender(s);
     const zname = zstr(s.tables[ti].name);
     if (c.duckdb_appender_create(s.db, null, zname.ptr, &s.app) != c.DuckDBSuccess) {
-        return fail("không mở được appender");
+        return fail("cannot open the appender");
     }
     s.app_table = ti;
 }
@@ -447,7 +447,7 @@ fn flushChunk(s: *Sink) !void {
     if (t.rows == 0) return;
     c.duckdb_data_chunk_set_size(t.chunk, @intCast(t.rows));
     if (c.duckdb_append_data_chunk(s.app, t.chunk) != c.DuckDBSuccess) {
-        std.debug.print("lỗi append: {s}\n", .{std.mem.span(c.duckdb_appender_error(s.app))});
+        std.debug.print("append error: {s}\n", .{std.mem.span(c.duckdb_appender_error(s.app))});
         return error.ReplFailed;
     }
     c.duckdb_data_chunk_reset(t.chunk);
@@ -459,7 +459,7 @@ pub fn leaveAppender(s: *Sink) !void {
     if (s.app_table == null) return;
     try flushChunk(s);
     if (c.duckdb_appender_flush(s.app) != c.DuckDBSuccess) {
-        std.debug.print("lỗi flush: {s}\n", .{std.mem.span(c.duckdb_appender_error(s.app))});
+        std.debug.print("flush error: {s}\n", .{std.mem.span(c.duckdb_appender_error(s.app))});
         return error.ReplFailed;
     }
     _ = c.duckdb_appender_destroy(&s.app);
@@ -491,7 +491,7 @@ fn writeCell(vec: c.duckdb_vector, kind: Kind, row: usize, v: pgo.Value) void {
                 .json => c.duckdb_vector_assign_string_element_len(vec, @intCast(row), b[1..].ptr, b.len - 1),
                 .numeric => {
                     var buf: [16384]u8 = undefined;
-                    const n = numericText(b, &buf) catch std.debug.panic("numeric vượt 16384 byte", .{});
+                    const n = numericText(b, &buf) catch std.debug.panic("numeric exceeds 16384 bytes", .{});
                     c.duckdb_vector_assign_string_element_len(vec, @intCast(row), &buf, n);
                 },
             }
@@ -558,7 +558,7 @@ pub fn queueDelete(s: *Sink, ti: usize, vals: []const pgo.Value) !usize {
 fn appendDeleteChunk(app: c.duckdb_appender, t: *Table, rows: usize) !void {
     c.duckdb_data_chunk_set_size(t.del_chunk, @intCast(rows));
     if (c.duckdb_append_data_chunk(app, t.del_chunk) != c.DuckDBSuccess) {
-        std.debug.print("lỗi append khóa xóa: {s}\n", .{std.mem.span(c.duckdb_appender_error(app))});
+        std.debug.print("delete-key append error: {s}\n", .{std.mem.span(c.duckdb_appender_error(app))});
         return error.ReplFailed;
     }
     c.duckdb_data_chunk_reset(t.del_chunk);
@@ -569,7 +569,7 @@ fn execDelete(s: *Sink, t: *Table) !void {
     var app: c.duckdb_appender = null;
     if (c.duckdb_appender_create_ext(s.db, "temp", "main", t.del_table.ptr, &app) != c.DuckDBSuccess) {
         _ = c.duckdb_appender_destroy(&app);
-        return fail("không mở được appender khóa xóa");
+        return fail("cannot open the delete-key appender");
     }
     defer _ = c.duckdb_appender_destroy(&app);
     var n: usize = 0;
@@ -583,7 +583,7 @@ fn execDelete(s: *Sink, t: *Table) !void {
     }
     if (n > 0) try appendDeleteChunk(app, t, n);
     if (c.duckdb_appender_flush(app) != c.DuckDBSuccess) {
-        std.debug.print("lỗi flush khóa xóa: {s}\n", .{std.mem.span(c.duckdb_appender_error(app))});
+        std.debug.print("delete-key flush error: {s}\n", .{std.mem.span(c.duckdb_appender_error(app))});
         return error.ReplFailed;
     }
     try exec(s, t.del_sql);
@@ -627,26 +627,26 @@ pub fn writeLsn(s: *Sink, lsn: u64) !void {
 pub fn keyText(kind: Kind, v: pgo.Value, buf: []u8) ![]const u8 {
     const b = switch (v) {
         .binary => |x| x,
-        .null => return fail("khóa partition là NULL"),
+        .null => return fail("partition key is NULL"),
     };
     const out: []const u8 = switch (kind) {
         .i16v => try std.fmt.bufPrint(buf, "{d}", .{std.mem.readInt(i16, b[0..2], .big)}),
         .i32v => try std.fmt.bufPrint(buf, "{d}", .{std.mem.readInt(i32, b[0..4], .big)}),
         .i64v => try std.fmt.bufPrint(buf, "{d}", .{std.mem.readInt(i64, b[0..8], .big)}),
         .text => b,
-        else => return fail("kiểu cột khóa partition chưa hỗ trợ"),
+        else => return fail("partition key column type is not supported"),
     };
-    if (!validKey(out)) return fail("giá trị khóa partition không hợp lệ");
+    if (!validKey(out)) return fail("partition key value is not valid");
     return out;
 }
 
 fn openPartDb(ps: *PartSink) !void {
     ps.database = null;
     ps.sink.db = null;
-    if (!openDuck(ps.path, part_memory_limit, part_threads, false, &ps.database)) return fail("không mở được file partition");
+    if (!openDuck(ps.path, part_memory_limit, part_threads, false, &ps.database)) return fail("cannot open the partition file");
     if (c.duckdb_connect(ps.database, &ps.sink.db) != c.DuckDBSuccess) {
         c.duckdb_close(&ps.database);
-        return fail("không kết nối được file partition");
+        return fail("cannot connect to the partition file");
     }
 }
 
@@ -678,13 +678,13 @@ pub fn openPart(spec: OpenSpec) !*PartSink {
         switch (mk) {
             .empty => {},
             .foreign => {
-                std.debug.print("file {s} không có dấu partition {s}\n", .{ path, spec.cfg.name });
+                std.debug.print("file {s} does not carry the partition mark {s}\n", .{ path, spec.cfg.name });
                 return error.ReplFailed;
             },
             .marked => |k| {
                 defer gpa.free(k);
                 if (!std.mem.eql(u8, k, spec.key)) {
-                    std.debug.print("file {s} mang khóa {s}, cần {s}\n", .{ path, k, spec.key });
+                    std.debug.print("file {s} carries key {s}, expected {s}\n", .{ path, k, spec.key });
                     return error.ReplFailed;
                 }
             },
@@ -713,7 +713,7 @@ pub fn replayDdl(ps: *PartSink, src: DdlSource) !void {
     var buf: [96]u8 = undefined;
     const q = try std.fmt.bufPrint(&buf, "SELECT stmt FROM _ddl WHERE lsn > {d} ORDER BY seq", .{ps.lsn});
     var res: c.duckdb_result = undefined;
-    if (c.duckdb_query(src.db, zstr(q).ptr, &res) != c.DuckDBSuccess) return fail("không đọc được _ddl");
+    if (c.duckdb_query(src.db, zstr(q).ptr, &res) != c.DuckDBSuccess) return fail("cannot read _ddl");
     defer c.duckdb_destroy_result(&res);
     const n = c.duckdb_row_count(&res);
     var i: u64 = 0;

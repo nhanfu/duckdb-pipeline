@@ -26,23 +26,23 @@ pub fn start(cfg: Config) void {
     g_db = cfg.db;
     g_token = cfg.token;
     const lfd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
-    if (lfd < 0) fatal("không tạo được socket");
+    if (lfd < 0) fatal("cannot create socket");
     var yes: c_int = 1;
     _ = c.setsockopt(lfd, c.SOL_SOCKET, c.SO_REUSEADDR, &yes, @sizeOf(c_int));
     var addr = std.mem.zeroes(c.struct_sockaddr_in);
     addr.sin_family = c.AF_INET;
     addr.sin_port = std.mem.nativeToBig(u16, cfg.port);
-    const host = std.fmt.allocPrintSentinel(gpa, "{s}", .{cfg.host}, 0) catch fatal("hết bộ nhớ");
-    if (c.inet_pton(c.AF_INET, host.ptr, &addr.sin_addr) != 1) fatal("host không hợp lệ");
-    if (c.bind(lfd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_in)) != 0) fatal("không bind được cổng SQL");
-    if (c.listen(lfd, 16) != 0) fatal("không listen được");
+    const host = std.fmt.allocPrintSentinel(gpa, "{s}", .{cfg.host}, 0) catch fatal("out of memory");
+    if (c.inet_pton(c.AF_INET, host.ptr, &addr.sin_addr) != 1) fatal("invalid host");
+    if (c.bind(lfd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_in)) != 0) fatal("cannot bind the SQL port");
+    if (c.listen(lfd, 16) != 0) fatal("cannot listen");
     var tid: c.pthread_t = undefined;
-    if (c.pthread_create(&tid, null, acceptLoop, @ptrFromInt(@as(usize, @intCast(lfd)))) != 0) fatal("không tạo được thread listener");
+    if (c.pthread_create(&tid, null, acceptLoop, @ptrFromInt(@as(usize, @intCast(lfd)))) != 0) fatal("cannot create listener thread");
     _ = c.pthread_detach(tid);
 }
 
 fn fatal(msg: []const u8) noreturn {
-    std.debug.print("lỗi: {s}\n", .{msg});
+    std.debug.print("error: {s}\n", .{msg});
     std.process.exit(1);
 }
 
@@ -153,7 +153,7 @@ fn serve(fd: c_int, arena: *std.heap.ArenaAllocator, sess: *Session) !void {
     const a = arena.allocator();
     const auth = try recvFrame(fd, a);
     if (auth.kind != 'A' or !std.mem.eql(u8, auth.payload, g_token)) {
-        _ = sendFrame(fd, 'E', "xác thực thất bại");
+        _ = sendFrame(fd, 'E', "authentication failed");
         return;
     }
     if (!sendFrame(fd, 'O', "")) return;
@@ -164,7 +164,7 @@ fn serve(fd: c_int, arena: *std.heap.ArenaAllocator, sess: *Session) !void {
             'Q' => if (!query(fd, sess, req.payload, a)) return,
             'X' => return,
             else => {
-                _ = sendFrame(fd, 'E', "lệnh không biết");
+                _ = sendFrame(fd, 'E', "unknown command");
                 return;
             },
         }
@@ -225,21 +225,21 @@ fn control(fd: c_int, sess: *Session, duck_sql: [:0]const u8, tag: []const u8, b
 }
 
 fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool {
-    if (!singleStatement(sql)) return sendFrame(fd, 'E', "chỉ chấp nhận một câu lệnh mỗi lần");
+    if (!singleStatement(sql)) return sendFrame(fd, 'E', "only one statement is accepted at a time");
     const w = firstWord(sql);
     if (anyOf(w, &.{ "BEGIN", "START" })) {
-        if (sess.in_txn) return sendFrame(fd, 'E', "đã có giao dịch đang mở");
+        if (sess.in_txn) return sendFrame(fd, 'E', "a transaction is already open");
         return control(fd, sess, "BEGIN TRANSACTION", "BEGIN", true);
     }
     if (anyOf(w, &.{ "COMMIT", "END" })) {
-        if (!sess.in_txn) return sendFrame(fd, 'E', "không có giao dịch đang mở");
+        if (!sess.in_txn) return sendFrame(fd, 'E', "no transaction is open");
         return control(fd, sess, "COMMIT", "COMMIT", false);
     }
     if (anyOf(w, &.{ "ROLLBACK", "ABORT" })) {
         if (!sess.in_txn) return sendFrame(fd, 'C', "ROLLBACK");
         return control(fd, sess, "ROLLBACK", "ROLLBACK", false);
     }
-    if (anyOf(w, &.{ "SAVEPOINT", "RELEASE" })) return sendFrame(fd, 'E', "SAVEPOINT chưa được hỗ trợ qua endpoint SQL");
+    if (anyOf(w, &.{ "SAVEPOINT", "RELEASE" })) return sendFrame(fd, 'E', "SAVEPOINT is not supported through the SQL endpoint");
     if (handlers.serve(fd, sess.conn, sql, a, sess.in_txn)) |keep| return keep;
 
     const zsql = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return false;
@@ -267,11 +267,11 @@ fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool 
 
 pub fn sendRows(out: Out, r: *c.duckdb_result) bool {
     const ncols = c.duckdb_column_count(r);
-    // Chưa đọc đúng TIMESTAMPTZ qua C API (trả 0 hoặc NULL), nên báo lỗi thay vì trả giá trị sai.
+    // TIMESTAMPTZ is not read correctly through the C API (returns 0 or NULL), so report an error instead of a wrong value.
     var i: c.idx_t = 0;
     while (i < ncols) : (i += 1) {
         if (c.duckdb_column_type(r, i) == c.DUCKDB_TYPE_TIMESTAMP_TZ)
-            return out.frame('E', "cột TIMESTAMPTZ chưa hỗ trợ qua endpoint, dùng epoch_us(cột) hoặc CAST sang TIMESTAMP");
+            return out.frame('E', "TIMESTAMPTZ columns are not supported through the endpoint yet; use epoch_us(column) or CAST to TIMESTAMP");
     }
     return sendResult(out, r, ncols, c.duckdb_row_count(r));
 }

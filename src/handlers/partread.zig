@@ -22,14 +22,14 @@ const Scan = struct {
     fn addRef(st: *Scan, ti: usize) void {
         for (st.refs.items) |x| if (x == ti) return;
         st.refs.append(st.a, ti) catch {
-            st.err = "partition: hết bộ nhớ";
+            st.err = "partition: out of memory";
         };
     }
 
     fn addKey(st: *Scan, k: []const u8) void {
         for (st.keys.items) |x| if (std.mem.eql(u8, x, k)) return;
         st.keys.append(st.a, k) catch {
-            st.err = "partition: hết bộ nhớ";
+            st.err = "partition: out of memory";
         };
     }
 };
@@ -42,7 +42,7 @@ pub fn reject(out: sqlendpoint.Out, msg: []const u8) bool {
 }
 
 pub fn rejectFmt(out: sqlendpoint.Out, comptime f: []const u8, args: anytype) bool {
-    const msg = std.fmt.allocPrint(out.a, "partition: " ++ f, args) catch "partition: hết bộ nhớ";
+    const msg = std.fmt.allocPrint(out.a, "partition: " ++ f, args) catch "partition: out of memory";
     return reject(out, msg);
 }
 
@@ -101,7 +101,7 @@ fn collect(st: *Scan, v: Value, list: *std.ArrayList(Base)) void {
                 const ti = partTable(st.repl, name) orelse return;
                 const alias = str(o.get("alias"));
                 list.append(st.a, .{ .ti = ti, .qual = if (alias.len > 0) alias else name }) catch {
-                    st.err = "partition: hết bộ nhớ";
+                    st.err = "partition: out of memory";
                 };
                 return;
             }
@@ -194,14 +194,14 @@ fn checkNode(st: *Scan, node: Value) void {
             found = true;
             for (ks.items) |k| {
                 if (!partmanager.validKey(k)) {
-                    st.err = std.fmt.allocPrint(st.a, "partition: giá trị {s} = '{s}' không hợp lệ", .{ key, k }) catch "partition: hết bộ nhớ";
+                    st.err = std.fmt.allocPrint(st.a, "partition: value {s} = '{s}' is not valid", .{ key, k }) catch "partition: out of memory";
                     return;
                 }
                 st.addKey(k);
             }
         }
         if (!found) {
-            st.err = std.fmt.allocPrint(st.a, "partition: bảng {s} cần điều kiện {s} = hằng số hoặc {s} IN (hằng số, ...) trong WHERE của chính SELECT đọc bảng (nối bằng AND; khi có JOIN phải ghi {s}.{s})", .{ st.repl.main.tables[b.ti].name, key, key, b.qual, key }) catch "partition: hết bộ nhớ";
+            st.err = std.fmt.allocPrint(st.a, "partition: table {s} requires the condition {s} = constant or {s} IN (constants, ...) in the WHERE of the SELECT that reads it (combined with AND; with JOIN write {s}.{s})", .{ st.repl.main.tables[b.ti].name, key, key, b.qual, key }) catch "partition: out of memory";
             return;
         }
     }
@@ -266,7 +266,7 @@ fn hasCol(cols: []const Col, name: []const u8) bool {
 }
 
 fn runOn(out: sqlendpoint.Out, conn: c.duckdb_connection, sql: []const u8) bool {
-    const z = std.fmt.allocPrintSentinel(out.a, "{s}", .{sql}, 0) catch return reject(out, "partition: hết bộ nhớ");
+    const z = std.fmt.allocPrintSentinel(out.a, "{s}", .{sql}, 0) catch return reject(out, "partition: out of memory");
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
     if (c.duckdb_query(conn, z.ptr, &r) != c.DuckDBSuccess) return reject(out, std.mem.span(c.duckdb_result_error(&r)));
@@ -275,10 +275,10 @@ fn runOn(out: sqlendpoint.Out, conn: c.duckdb_connection, sql: []const u8) bool 
 }
 
 pub fn execOn(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) ?[]const u8 {
-    const z = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return "hết bộ nhớ";
+    const z = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return "out of memory";
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
-    if (c.duckdb_query(conn, z.ptr, &r) != c.DuckDBSuccess) return a.dupe(u8, std.mem.span(c.duckdb_result_error(&r))) catch "lỗi DuckDB";
+    if (c.duckdb_query(conn, z.ptr, &r) != c.DuckDBSuccess) return a.dupe(u8, std.mem.span(c.duckdb_result_error(&r))) catch "DuckDB error";
     return null;
 }
 
@@ -297,30 +297,30 @@ fn scratchPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, pi: usize, keys: []
     const a = out.a;
     for (keys) |k| {
         if (partmanager.findOpen(repl.open_parts, pi, k)) |ps| {
-            if (!partmanager.releaseIdle(repl.open_parts, ps)) return rejectFmt(out, "file {s} đang có giao dịch ghi", .{k});
+            if (!partmanager.releaseIdle(repl.open_parts, ps)) return rejectFmt(out, "file {s} has an open write transaction", .{k});
         }
     }
     var db: c.duckdb_database = null;
-    if (!partmanager.openDuck(":memory:", read_memory_limit, read_threads, false, &db)) return reject(out, "partition: không mở được DuckDB tạm để đọc");
+    if (!partmanager.openDuck(":memory:", read_memory_limit, read_threads, false, &db)) return reject(out, "partition: cannot open the temporary DuckDB for reading");
     defer c.duckdb_close(&db);
     var sc: c.duckdb_connection = null;
-    if (c.duckdb_connect(db, &sc) != c.DuckDBSuccess) return reject(out, "partition: không kết nối được DuckDB tạm");
+    if (c.duckdb_connect(db, &sc) != c.DuckDBSuccess) return reject(out, "partition: cannot connect to the temporary DuckDB");
     defer c.duckdb_disconnect(&sc);
-    const views = a.alloc(std.ArrayList(u8), refs.len) catch return reject(out, "partition: hết bộ nhớ");
+    const views = a.alloc(std.ArrayList(u8), refs.len) catch return reject(out, "partition: out of memory");
     for (views) |*v| v.* = .empty;
     var n: usize = 0;
     for (keys) |k| {
-        const path = partmanager.partPath(repl.parts[pi], repl.db_dir, k) catch return reject(out, "partition: hết bộ nhớ");
+        const path = partmanager.partPath(repl.parts[pi], repl.db_dir, k) catch return reject(out, "partition: out of memory");
         defer std.heap.c_allocator.free(path);
         if (!partmanager.fileExists(path)) continue;
-        const alias = std.fmt.allocPrint(a, "p{d}", .{n}) catch return reject(out, "partition: hết bộ nhớ");
-        const esc = std.mem.replaceOwned(u8, a, path, "'", "''") catch return reject(out, "partition: hết bộ nhớ");
-        const att = std.fmt.allocPrint(a, "ATTACH '{s}' AS {s} (READ_ONLY)", .{ esc, alias }) catch return reject(out, "partition: hết bộ nhớ");
-        if (execOn(sc, att, a)) |e| return rejectFmt(out, "không mở được file {s}: {s}", .{ path, e });
+        const alias = std.fmt.allocPrint(a, "p{d}", .{n}) catch return reject(out, "partition: out of memory");
+        const esc = std.mem.replaceOwned(u8, a, path, "'", "''") catch return reject(out, "partition: out of memory");
+        const att = std.fmt.allocPrint(a, "ATTACH '{s}' AS {s} (READ_ONLY)", .{ esc, alias }) catch return reject(out, "partition: out of memory");
+        if (execOn(sc, att, a)) |e| return rejectFmt(out, "cannot open file {s}: {s}", .{ path, e });
         n += 1;
         for (refs, main_cols, views) |ti, mc, *v| {
             const name = repl.main.tables[ti].name;
-            const fc = columns(sc, alias, name, a) orelse return reject(out, "partition: không đọc được danh sách cột");
+            const fc = columns(sc, alias, name, a) orelse return reject(out, "partition: cannot read the column list");
             if (fc.len == 0) continue;
             if (v.items.len > 0) v.appendSlice(a, " UNION ALL ") catch return false;
             v.appendSlice(a, "SELECT ") catch return false;
@@ -344,7 +344,7 @@ fn scratchPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, pi: usize, keys: []
             v.appendSlice(a, " WHERE false") catch return false;
         }
         const ddl = std.fmt.allocPrint(a, "CREATE VIEW \"{s}\" AS {s}", .{ repl.main.tables[ti].name, v.items }) catch return false;
-        if (execOn(sc, ddl, a)) |e| return rejectFmt(out, "không dựng được view đọc: {s}", .{e});
+        if (execOn(sc, ddl, a)) |e| return rejectFmt(out, "cannot build the read view: {s}", .{e});
     }
     return runOn(out, sc, sql);
 }
@@ -355,24 +355,24 @@ pub fn read(req: sqlendpoint.Request, w: []const u8) bool {
     const conn = req.conn;
     const sql = req.sql;
     const a = req.a;
-    const json = serialize(conn, sql, a) orelse return reject(out, "partition: không phân tích được câu lệnh");
-    const root = std.json.parseFromSliceLeaky(Value, a, json, .{}) catch return reject(out, "partition: không đọc được cây cú pháp");
+    const json = serialize(conn, sql, a) orelse return reject(out, "partition: cannot parse the statement");
+    const root = std.json.parseFromSliceLeaky(Value, a, json, .{}) catch return reject(out, "partition: cannot read the syntax tree");
     if (field(root, "error")) |e| if (e == .bool and e.bool) {
         if (sqlendpoint.anyOf(w, &.{ "CREATE", "ALTER", "DROP", "COMMENT", "DESCRIBE", "SHOW", "EXPLAIN", "PRAGMA", "SUMMARIZE" })) return false;
         const msg = str(field(root, "error_message"));
-        return rejectFmt(out, "chỉ hỗ trợ SELECT trên bảng partition ({s})", .{msg});
+        return rejectFmt(out, "only SELECT is supported on partition tables ({s})", .{msg});
     };
     var st: Scan = .{ .a = a, .repl = repl };
     walk(&st, field(root, "statements") orelse return false);
     if (st.err) |e| return reject(out, e);
     if (st.refs.items.len == 0) return false;
-    if (st.keys.items.len > max_keys) return rejectFmt(out, "tối đa {d} giá trị khóa mỗi truy vấn", .{max_keys});
+    if (st.keys.items.len > max_keys) return rejectFmt(out, "at most {d} key values per query", .{max_keys});
     const pi = repl.main.tables[st.refs.items[0]].read_part.?;
-    for (st.refs.items) |ti| if (repl.main.tables[ti].read_part.? != pi) return reject(out, "partition: một truy vấn chỉ đọc được các bảng cùng một partition");
+    for (st.refs.items) |ti| if (repl.main.tables[ti].read_part.? != pi) return reject(out, "partition: a query can only read tables of the same partition");
     const main_cols = a.alloc([]Col, st.refs.items.len) catch return false;
     for (st.refs.items, main_cols) |ti, *mc| {
-        mc.* = columns(conn, null, repl.main.tables[ti].name, a) orelse return reject(out, "partition: không đọc được danh sách cột");
-        if (mc.len == 0) return rejectFmt(out, "bảng {s} chưa có trong DuckDB", .{repl.main.tables[ti].name});
+        mc.* = columns(conn, null, repl.main.tables[ti].name, a) orelse return reject(out, "partition: cannot read the column list");
+        if (mc.len == 0) return rejectFmt(out, "table {s} does not exist in DuckDB yet", .{repl.main.tables[ti].name});
     }
     if (st.keys.items.len == 1) {
         if (partmanager.findOpen(repl.open_parts, pi, st.keys.items[0])) |ps| {

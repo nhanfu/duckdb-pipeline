@@ -52,31 +52,31 @@ fn reject(out: Out, msg: []const u8) bool {
 }
 
 fn rejectFmt(out: Out, comptime f: []const u8, args: anytype) bool {
-    const msg = std.fmt.allocPrint(out.a, "partition: " ++ f, args) catch "partition: hết bộ nhớ";
+    const msg = std.fmt.allocPrint(out.a, "partition: " ++ f, args) catch "partition: out of memory";
     return reject(out, msg);
 }
 
 fn parseInsert(sql: []const u8, a: std.mem.Allocator, why: *[]const u8) ?Parsed {
     var tk: Toks = .{ .lx = .{ .sql = sql }, .a = a };
     if (!tk.isKw(0, "INSERT")) {
-        why.* = "partition: câu lệnh không bắt đầu bằng INSERT";
+        why.* = "partition: statement does not start with INSERT";
         return null;
     }
     if (tk.isKw(1, "OR")) {
-        why.* = "partition: INSERT OR REPLACE/IGNORE không được hỗ trợ trên bảng partition";
+        why.* = "partition: INSERT OR REPLACE/IGNORE is not supported on partition tables";
         return null;
     }
     if (!tk.isKw(1, "INTO")) {
-        why.* = "partition: cần INSERT INTO <bảng>";
+        why.* = "partition: expected INSERT INTO <table>";
         return null;
     }
     var i: usize = 2;
     var name = tk.at(i) orelse {
-        why.* = "partition: thiếu tên bảng";
+        why.* = "partition: missing table name";
         return null;
     };
     if (!name.word) {
-        why.* = "partition: thiếu tên bảng";
+        why.* = "partition: missing table name";
         return null;
     }
     while (tk.isSym(i + 1, ".")) {
@@ -92,11 +92,11 @@ fn parseInsert(sql: []const u8, a: std.mem.Allocator, why: *[]const u8) ?Parsed 
         i += 1;
         while (true) {
             const t = tk.at(i) orelse {
-                why.* = "partition: danh sách cột chưa đóng";
+                why.* = "partition: column list is not closed";
                 return null;
             };
             if (!t.word) {
-                why.* = "partition: danh sách cột không hợp lệ";
+                why.* = "partition: invalid column list";
                 return null;
             }
             list.append(a, t.text) catch return null;
@@ -109,22 +109,22 @@ fn parseInsert(sql: []const u8, a: std.mem.Allocator, why: *[]const u8) ?Parsed 
                 i += 1;
                 break;
             }
-            why.* = "partition: danh sách cột không hợp lệ";
+            why.* = "partition: invalid column list";
             return null;
         }
         cols = list.items;
     }
     if (tk.isKw(i, "DEFAULT")) {
-        why.* = "partition: INSERT ... DEFAULT VALUES không được hỗ trợ trên bảng partition";
+        why.* = "partition: INSERT ... DEFAULT VALUES is not supported on partition tables";
         return null;
     }
     const first = tk.at(i) orelse {
-        why.* = "partition: thiếu VALUES hoặc SELECT";
+        why.* = "partition: missing VALUES or SELECT";
         return null;
     };
     const is_src = sqllex.kw(first, "VALUES") or sqllex.kw(first, "SELECT") or sqllex.kw(first, "WITH") or (!first.word and std.mem.eql(u8, first.text, "("));
     if (!is_src) {
-        why.* = "partition: chỉ hỗ trợ INSERT INTO <bảng> [(cột, ...)] VALUES ... hoặc INSERT INTO <bảng> [(cột, ...)] SELECT ...";
+        why.* = "partition: only INSERT INTO <table> [(column, ...)] VALUES ... or INSERT INTO <table> [(column, ...)] SELECT ... are supported";
         return null;
     }
     const start = @intFromPtr(first.text.ptr) - @intFromPtr(sql.ptr);
@@ -138,22 +138,22 @@ fn parseInsert(sql: []const u8, a: std.mem.Allocator, why: *[]const u8) ?Parsed 
             if (std.mem.eql(u8, t.text, "(")) depth += 1;
             if (std.mem.eql(u8, t.text, ")") and depth > 0) depth -= 1;
             if (std.mem.eql(u8, t.text, "?")) {
-                why.* = "partition: câu lệnh có tham số bind chưa được hỗ trợ trên bảng partition";
+                why.* = "partition: statements with bind parameters are not supported on partition tables";
                 return null;
             }
             continue;
         }
         if (prev) |pv| if (!pv.word and std.mem.eql(u8, pv.text, "$") and t.text.len > 0 and std.ascii.isDigit(t.text[0])) {
-            why.* = "partition: câu lệnh có tham số bind chưa được hỗ trợ trên bảng partition";
+            why.* = "partition: statements with bind parameters are not supported on partition tables";
             return null;
         };
         if (depth != 0) continue;
         if (sqllex.kw(t, "RETURNING")) {
-            why.* = "partition: RETURNING không được hỗ trợ trên bảng partition";
+            why.* = "partition: RETURNING is not supported on partition tables";
             return null;
         }
         if (sqllex.kw(t, "CONFLICT")) if (prev) |pv| if (sqllex.kw(pv, "ON")) {
-            why.* = "partition: ON CONFLICT không được hỗ trợ trên bảng partition";
+            why.* = "partition: ON CONFLICT is not supported on partition tables";
             return null;
         };
     }
@@ -231,26 +231,26 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
     };
     const ti = partread.partTable(repl, p.table) orelse {
         if (!partread.refsPartition(repl, sql)) return false;
-        return reject(out, "partition: ghi vào bảng khác bằng dữ liệu đọc từ bảng partition chưa được hỗ trợ");
+        return reject(out, "partition: writing to another table from data read from a partition table is not supported yet");
     };
-    const pi = repl.main.tables[ti].part orelse return reject(out, "partition: bảng không có partition ghi");
-    if (!repl.sql_part_writes) return reject(out, "partition: ghi trực tiếp vào bảng partition qua endpoint chỉ được hỗ trợ khi database bật only=on");
+    const pi = repl.main.tables[ti].part orelse return reject(out, "partition: table has no partition writer");
+    if (!repl.writable(repl.main.tables[ti])) return reject(out, "partition: writing directly to a partition table through the endpoint requires only=on for the database or the table");
     const table = repl.main.tables[ti].name;
-    if (in_txn) return rejectFmt(out, "INSERT vào bảng {s} không được chạy trong giao dịch mở (BEGIN), hãy ghi ở chế độ autocommit", .{table});
-    if (partread.refsPartition(repl, p.source)) return rejectFmt(out, "INSERT vào bảng {s} không được đọc từ bảng partition", .{table});
-    const main_cols = mainColumns(conn, table, a) orelse return reject(out, "partition: không đọc được danh sách cột");
-    if (main_cols.len == 0) return rejectFmt(out, "bảng {s} chưa có trong DuckDB", .{table});
+    if (in_txn) return rejectFmt(out, "INSERT into table {s} cannot run inside an open transaction (BEGIN); write in autocommit mode", .{table});
+    if (partread.refsPartition(repl, p.source)) return rejectFmt(out, "INSERT into table {s} cannot read from a partition table", .{table});
+    const main_cols = mainColumns(conn, table, a) orelse return reject(out, "partition: cannot read the column list");
+    if (main_cols.len == 0) return rejectFmt(out, "table {s} does not exist in DuckDB yet", .{table});
     const key = repl.parts[pi].key;
-    const key_idx = findMain(main_cols, key) orelse return rejectFmt(out, "bảng {s} không có cột khóa {s}", .{ table, key });
-    if (!snapshotDone(conn, a)) return reject(out, "partition: replicator chưa xong snapshot đầu tiên, thử lại sau");
+    const key_idx = findMain(main_cols, key) orelse return rejectFmt(out, "table {s} has no key column {s}", .{ table, key });
+    if (!snapshotDone(conn, a)) return reject(out, "partition: replicator has not finished the first snapshot yet, retry later");
 
-    const target = a.alloc(?usize, main_cols.len) catch return reject(out, "partition: hết bộ nhớ");
+    const target = a.alloc(?usize, main_cols.len) catch return reject(out, "partition: out of memory");
     @memset(target, null);
     var ntarget: usize = 0;
     if (p.cols) |cols| {
         for (cols, 0..) |cn, j| {
-            const mi = findMain(main_cols, cn) orelse return rejectFmt(out, "bảng {s} không có cột {s}", .{ table, cn });
-            if (target[mi] != null) return rejectFmt(out, "cột {s} xuất hiện hai lần", .{cn});
+            const mi = findMain(main_cols, cn) orelse return rejectFmt(out, "table {s} has no column {s}", .{ table, cn });
+            if (target[mi] != null) return rejectFmt(out, "column {s} appears twice", .{cn});
             target[mi] = j;
         }
         ntarget = cols.len;
@@ -275,10 +275,10 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
 
     dropStaging(conn, a);
     defer dropStaging(conn, a);
-    const src_sql = std.fmt.allocPrint(a, "CREATE TEMP TABLE {s} AS {s}", .{ src_table, p.source }) catch return reject(out, "partition: hết bộ nhớ");
+    const src_sql = std.fmt.allocPrint(a, "CREATE TEMP TABLE {s} AS {s}", .{ src_table, p.source }) catch return reject(out, "partition: out of memory");
     if (partread.execOn(conn, src_sql, a)) |e| return reject(out, e);
-    const src_cols = partread.columns(conn, "temp", "__duck_part_src", a) orelse return reject(out, "partition: không đọc được cột của nguồn INSERT");
-    if (src_cols.len != ntarget) return rejectFmt(out, "INSERT có {d} cột giá trị nhưng {d} cột đích", .{ src_cols.len, ntarget });
+    const src_cols = partread.columns(conn, "temp", "__duck_part_src", a) orelse return reject(out, "partition: cannot read the columns of the INSERT source");
+    if (src_cols.len != ntarget) return rejectFmt(out, "INSERT has {d} value columns but {d} target columns", .{ src_cols.len, ntarget });
 
     var stage: std.ArrayList(u8) = .empty;
     stage.print(a, "CREATE TEMP TABLE {s} AS SELECT ", .{stage_table}) catch return false;
@@ -297,8 +297,8 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
 
     const kname = main_cols[key_idx].name;
     const nulls_q = std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ stage_table, qi(a, kname) }) catch return false;
-    const nulls = scalarText(conn, nulls_q, a) orelse return reject(out, "partition: không kiểm tra được cột khóa");
-    if (!std.mem.eql(u8, nulls, "0")) return rejectFmt(out, "{s} dòng có {s} là NULL", .{ nulls, kname });
+    const nulls = scalarText(conn, nulls_q, a) orelse return reject(out, "partition: cannot check the key column");
+    if (!std.mem.eql(u8, nulls, "0")) return rejectFmt(out, "{s} rows have NULL {s}", .{ nulls, kname });
     const keys_q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT CAST({s} AS VARCHAR) AS k FROM {s} ORDER BY k LIMIT {d}", .{ qi(a, kname), stage_table, max_keys + 1 }, 0) catch return false;
     var kr: c.duckdb_result = undefined;
     if (c.duckdb_query(conn, keys_q.ptr, &kr) != c.DuckDBSuccess) {
@@ -312,8 +312,8 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
     };
     for (keys, 0..) |*k, i| k.* = valueText(&kr, 0, i, a) orelse "";
     c.duckdb_destroy_result(&kr);
-    if (nk > max_keys) return rejectFmt(out, "tối đa {d} giá trị {s} mỗi câu INSERT", .{ max_keys, kname });
-    for (keys) |k| if (!partmanager.validKey(k)) return rejectFmt(out, "giá trị {s} = '{s}' không hợp lệ", .{ kname, k });
+    if (nk > max_keys) return rejectFmt(out, "at most {d} values of {s} per INSERT statement", .{ max_keys, kname });
+    for (keys) |k| if (!partmanager.validKey(k)) return rejectFmt(out, "value {s} = '{s}' is not valid", .{ kname, k });
     if (nk == 0) return out.frame('C', "INSERT 0 0");
 
     var opened: std.ArrayList(*PartSink) = .empty;
@@ -321,16 +321,16 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
     var failed: ?[]const u8 = null;
     for (keys) |k| {
         const ps = repl.openSql(pi, k) catch {
-            failed = std.fmt.allocPrint(a, "partition: không mở được file của {s} = {s}", .{ kname, k }) catch "partition: không mở được file";
+            failed = std.fmt.allocPrint(a, "partition: cannot open the file of {s} = {s}", .{ kname, k }) catch "partition: cannot open the file";
             break;
         };
         opened.append(a, ps) catch {
-            failed = "partition: hết bộ nhớ";
+            failed = "partition: out of memory";
             _ = partsink.endPart(ps, false);
             break;
         };
         total += writeKey(repl, conn, ps, pi, table, main_cols, kname, k, a) catch |e| {
-            failed = std.fmt.allocPrint(a, "partition: ghi file {s} = {s} lỗi: {s}", .{ kname, k, errText(e) }) catch "partition: ghi file lỗi";
+            failed = std.fmt.allocPrint(a, "partition: write to file {s} = {s} failed: {s}", .{ kname, k, errText(e) }) catch "partition: file write failed";
             break;
         };
     }
@@ -349,7 +349,7 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
             continue;
         }
         if (!partsink.endPart(ps, true)) {
-            failed = std.fmt.allocPrint(a, "partition: commit file {s} = {s} lỗi; các file đã commit: [{s}]", .{ kname, k, done.items }) catch "partition: commit lỗi";
+            failed = std.fmt.allocPrint(a, "partition: commit of file {s} = {s} failed; files already committed: [{s}]", .{ kname, k, done.items }) catch "partition: commit failed";
             continue;
         }
         if (done.items.len > 0) done.appendSlice(a, ", ") catch {};
@@ -370,7 +370,7 @@ fn errText(e: anyerror) []const u8 {
 }
 
 fn setErr(a: std.mem.Allocator, msg: []const u8) error{PartWrite} {
-    t_err = a.dupe(u8, msg) catch "lỗi";
+    t_err = a.dupe(u8, msg) catch "error";
     return error.PartWrite;
 }
 
@@ -385,7 +385,7 @@ fn createSequences(ps: *PartSink, ddl: []const u8, a: std.mem.Allocator) error{P
         const s = at + pat.len;
         const e = std.mem.indexOfScalarPos(u8, ddl, s, '\'') orelse break;
         pos = e;
-        const q = std.fmt.allocPrint(a, "CREATE SEQUENCE IF NOT EXISTS {s}", .{ddl[s..e]}) catch return setErr(a, "hết bộ nhớ");
+        const q = std.fmt.allocPrint(a, "CREATE SEQUENCE IF NOT EXISTS {s}", .{ddl[s..e]}) catch return setErr(a, "out of memory");
         try runPart(ps, q, a);
     }
 }
@@ -396,24 +396,24 @@ fn mainDdl(conn: c.duckdb_connection, table: []const u8, a: std.mem.Allocator) ?
 }
 
 fn ensureTable(main_ddl: ?[]const u8, ps: *PartSink, table: []const u8, main_cols: []const MainCol, a: std.mem.Allocator) error{PartWrite}![]Col {
-    var fc = partread.columns(ps.sink.db, null, table, a) orelse return setErr(a, "không đọc được cột của file partition");
+    var fc = partread.columns(ps.sink.db, null, table, a) orelse return setErr(a, "cannot read the columns of the partition file");
     var changed = false;
     if (fc.len == 0) {
-        const ddl = main_ddl orelse return setErr(a, "không đọc được câu CREATE của bảng chính");
+        const ddl = main_ddl orelse return setErr(a, "cannot read the CREATE statement of the main table");
         try createSequences(ps, ddl, a);
         try runPart(ps, ddl, a);
         changed = true;
     } else {
         for (main_cols) |mc| {
             if (findCol(fc, mc.name) != null) continue;
-            const q = std.fmt.allocPrint(a, "ALTER TABLE {s} ADD COLUMN {s} {s}", .{ qi(a, table), qi(a, mc.name), mc.type_name }) catch return setErr(a, "hết bộ nhớ");
+            const q = std.fmt.allocPrint(a, "ALTER TABLE {s} ADD COLUMN {s} {s}", .{ qi(a, table), qi(a, mc.name), mc.type_name }) catch return setErr(a, "out of memory");
             try runPart(ps, q, a);
             changed = true;
         }
     }
     if (!changed) return fc;
     partmanager.releaseTables(ps);
-    fc = partread.columns(ps.sink.db, null, table, a) orelse return setErr(a, "không đọc được cột của file partition");
+    fc = partread.columns(ps.sink.db, null, table, a) orelse return setErr(a, "cannot read the columns of the partition file");
     return fc;
 }
 
@@ -438,7 +438,7 @@ fn writeKey(repl: *partmanager.Ctx, conn: c.duckdb_connection, ps: *PartSink, pi
     t_err = "";
     const fc = try ensureTable(mainDdl(conn, table, a), ps, table, main_cols, a);
     const writer = repl.parts[pi].writer;
-    const q = fetchSql(fc, main_cols, kname, key, writer == .insert, a) catch return setErr(a, "hết bộ nhớ");
+    const q = fetchSql(fc, main_cols, kname, key, writer == .insert, a) catch return setErr(a, "out of memory");
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
     if (c.duckdb_query(conn, q.ptr, &r) != c.DuckDBSuccess) return setErr(a, std.mem.span(c.duckdb_result_error(&r)));
@@ -449,10 +449,10 @@ fn writeKey(repl: *partmanager.Ctx, conn: c.duckdb_connection, ps: *PartSink, pi
 }
 
 fn appendRows(ps: *PartSink, table: []const u8, r: *c.duckdb_result, a: std.mem.Allocator) error{PartWrite}!u64 {
-    const zt = std.fmt.allocPrintSentinel(a, "{s}", .{table}, 0) catch return setErr(a, "hết bộ nhớ");
+    const zt = std.fmt.allocPrintSentinel(a, "{s}", .{table}, 0) catch return setErr(a, "out of memory");
     var app: c.duckdb_appender = null;
     if (c.duckdb_appender_create(ps.sink.db, null, zt.ptr, &app) != c.DuckDBSuccess) {
-        const msg = if (app != null) std.mem.span(c.duckdb_appender_error(app)) else "không mở được appender";
+        const msg = if (app != null) std.mem.span(c.duckdb_appender_error(app)) else "cannot open the appender";
         const e = setErr(a, msg);
         _ = c.duckdb_appender_destroy(&app);
         return e;
@@ -472,12 +472,12 @@ fn appendRows(ps: *PartSink, table: []const u8, r: *c.duckdb_result, a: std.mem.
 
 fn insertRows(ps: *PartSink, table: []const u8, fc: []const Col, r: *c.duckdb_result, a: std.mem.Allocator) error{PartWrite}!u64 {
     var head: std.ArrayList(u8) = .empty;
-    head.print(a, "INSERT INTO {s} (", .{qi(a, table)}) catch return setErr(a, "hết bộ nhớ");
+    head.print(a, "INSERT INTO {s} (", .{qi(a, table)}) catch return setErr(a, "out of memory");
     for (fc, 0..) |col, i| {
-        if (i > 0) head.appendSlice(a, ", ") catch return setErr(a, "hết bộ nhớ");
-        head.appendSlice(a, qi(a, col.name)) catch return setErr(a, "hết bộ nhớ");
+        if (i > 0) head.appendSlice(a, ", ") catch return setErr(a, "out of memory");
+        head.appendSlice(a, qi(a, col.name)) catch return setErr(a, "out of memory");
     }
-    head.appendSlice(a, ") VALUES ") catch return setErr(a, "hết bộ nhớ");
+    head.appendSlice(a, ") VALUES ") catch return setErr(a, "out of memory");
     const rows: usize = @intCast(c.duckdb_row_count(r));
     var stmt: std.ArrayList(u8) = .empty;
     var in_batch: usize = 0;
@@ -485,26 +485,26 @@ fn insertRows(ps: *PartSink, table: []const u8, fc: []const Col, r: *c.duckdb_re
     while (row < rows) : (row += 1) {
         if (in_batch == 0) {
             stmt.clearRetainingCapacity();
-            stmt.appendSlice(a, head.items) catch return setErr(a, "hết bộ nhớ");
-        } else stmt.appendSlice(a, ", ") catch return setErr(a, "hết bộ nhớ");
-        stmt.append(a, '(') catch return setErr(a, "hết bộ nhớ");
+            stmt.appendSlice(a, head.items) catch return setErr(a, "out of memory");
+        } else stmt.appendSlice(a, ", ") catch return setErr(a, "out of memory");
+        stmt.append(a, '(') catch return setErr(a, "out of memory");
         for (fc, 0..) |col, ci| {
-            if (ci > 0) stmt.appendSlice(a, ", ") catch return setErr(a, "hết bộ nhớ");
+            if (ci > 0) stmt.appendSlice(a, ", ") catch return setErr(a, "out of memory");
             if (c.duckdb_value_is_null(r, ci, row)) {
-                stmt.appendSlice(a, "NULL") catch return setErr(a, "hết bộ nhớ");
+                stmt.appendSlice(a, "NULL") catch return setErr(a, "out of memory");
                 continue;
             }
             const v = c.duckdb_value_varchar(r, ci, row);
-            if (v == null) return setErr(a, "không đọc được giá trị");
+            if (v == null) return setErr(a, "cannot read the value");
             defer c.duckdb_free(v);
-            stmt.append(a, '\'') catch return setErr(a, "hết bộ nhớ");
+            stmt.append(a, '\'') catch return setErr(a, "out of memory");
             for (std.mem.span(v)) |ch| {
-                if (ch == '\'') stmt.append(a, '\'') catch return setErr(a, "hết bộ nhớ");
-                stmt.append(a, ch) catch return setErr(a, "hết bộ nhớ");
+                if (ch == '\'') stmt.append(a, '\'') catch return setErr(a, "out of memory");
+                stmt.append(a, ch) catch return setErr(a, "out of memory");
             }
-            stmt.print(a, "'::{s}", .{col.type_name}) catch return setErr(a, "hết bộ nhớ");
+            stmt.print(a, "'::{s}", .{col.type_name}) catch return setErr(a, "out of memory");
         }
-        stmt.append(a, ')') catch return setErr(a, "hết bộ nhớ");
+        stmt.append(a, ')') catch return setErr(a, "out of memory");
         in_batch += 1;
         if (in_batch == insert_batch_rows or row + 1 == rows) {
             try runPart(ps, stmt.items, a);
@@ -539,8 +539,8 @@ fn csvSource(source: []const u8) bool {
 
 fn prepareError(p: c.duckdb_prepared_statement, a: std.mem.Allocator) []const u8 {
     const e = c.duckdb_prepare_error(p);
-    if (e == null) return "partition: lỗi DuckDB";
-    return a.dupe(u8, std.mem.span(e)) catch "partition: lỗi DuckDB";
+    if (e == null) return "partition: DuckDB error";
+    return a.dupe(u8, std.mem.span(e)) catch "partition: DuckDB error";
 }
 
 const bulk_total_threads: usize = 16;
@@ -664,14 +664,14 @@ fn streamCsv(s: Stream) bool {
     const kname = s.main_cols[s.key_idx].name;
     const ddl = mainDdl(s.conn, s.table, a);
 
-    const zsrc = std.fmt.allocPrintSentinel(a, "{s}", .{s.source}, 0) catch return reject(out, "partition: hết bộ nhớ");
+    const zsrc = std.fmt.allocPrintSentinel(a, "{s}", .{s.source}, 0) catch return reject(out, "partition: out of memory");
     var sp: c.duckdb_prepared_statement = null;
     defer c.duckdb_destroy_prepare(&sp);
     if (c.duckdb_prepare(s.conn, zsrc.ptr, &sp) != c.DuckDBSuccess) return reject(out, prepareError(sp, a));
     const nsrc: usize = @intCast(c.duckdb_prepared_statement_column_count(sp));
-    if (nsrc != s.ntarget) return rejectFmt(out, "INSERT có {d} cột giá trị nhưng {d} cột đích", .{ nsrc, s.ntarget });
+    if (nsrc != s.ntarget) return rejectFmt(out, "INSERT has {d} value columns but {d} target columns", .{ nsrc, s.ntarget });
 
-    const proj = projSql(s, nsrc) catch return reject(out, "partition: hết bộ nhớ");
+    const proj = projSql(s, nsrc) catch return reject(out, "partition: out of memory");
     var src: []const u8 = undefined;
     var keys: [][]const u8 = undefined;
     var path: [:0]const u8 = "";
@@ -681,28 +681,28 @@ fn streamCsv(s: Stream) bool {
     var single = false;
     if (singleKey(s, nsrc)) |one| {
         single = true;
-        src = std.fmt.allocPrint(a, "({s}) AS __p", .{proj}) catch return reject(out, "partition: hết bộ nhớ");
-        keys = a.alloc([]const u8, 1) catch return reject(out, "partition: hết bộ nhớ");
+        src = std.fmt.allocPrint(a, "({s}) AS __p", .{proj}) catch return reject(out, "partition: out of memory");
+        keys = a.alloc([]const u8, 1) catch return reject(out, "partition: out of memory");
         keys[0] = one;
     } else {
-        path = stagePath(a, s.repl.db_dir) catch return reject(out, "partition: hết bộ nhớ");
+        path = stagePath(a, s.repl.db_dir) catch return reject(out, "partition: out of memory");
         _ = std.c.unlink(path.ptr);
-        const stage_q = stageSql(s, nsrc, path) catch return reject(out, "partition: hết bộ nhớ");
+        const stage_q = stageSql(s, nsrc, path) catch return reject(out, "partition: out of memory");
         if (partread.execOn(s.conn, stage_q, a)) |e| return reject(out, e);
-        src = std.fmt.allocPrint(a, "read_parquet({s})", .{sqlString(a, path) catch return reject(out, "partition: hết bộ nhớ")}) catch return reject(out, "partition: hết bộ nhớ");
-        const nulls = scalarText(s.conn, std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ src, qi(a, stage_key) }) catch return reject(out, "partition: hết bộ nhớ"), a) orelse return reject(out, "partition: không kiểm tra được cột khóa");
-        if (!std.mem.eql(u8, nulls, "0")) return rejectFmt(out, "partition: có dòng {s} là NULL", .{kname});
-        keys = stageKeys(s.conn, src, a) orelse return reject(out, "partition: không đọc được danh sách khóa");
+        src = std.fmt.allocPrint(a, "read_parquet({s})", .{sqlString(a, path) catch return reject(out, "partition: out of memory")}) catch return reject(out, "partition: out of memory");
+        const nulls = scalarText(s.conn, std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ src, qi(a, stage_key) }) catch return reject(out, "partition: out of memory"), a) orelse return reject(out, "partition: cannot check the key column");
+        if (!std.mem.eql(u8, nulls, "0")) return rejectFmt(out, "partition: rows have NULL {s}", .{kname});
+        keys = stageKeys(s.conn, src, a) orelse return reject(out, "partition: cannot read the key list");
     }
-    if (keys.len > max_keys) return rejectFmt(out, "tối đa {d} giá trị {s} mỗi câu INSERT", .{ max_keys, kname });
-    for (keys) |k| if (!partmanager.validKey(k)) return rejectFmt(out, "partition: giá trị {s} = '{s}' không hợp lệ", .{ kname, k });
-    const total_text = scalarText(s.conn, std.fmt.allocPrint(a, "SELECT count(*) FROM {s}", .{src}) catch return reject(out, "partition: hết bộ nhớ"), a) orelse "0";
+    if (keys.len > max_keys) return rejectFmt(out, "at most {d} values of {s} per INSERT statement", .{ max_keys, kname });
+    for (keys) |k| if (!partmanager.validKey(k)) return rejectFmt(out, "partition: value {s} = '{s}' is not valid", .{ kname, k });
+    const total_text = scalarText(s.conn, std.fmt.allocPrint(a, "SELECT count(*) FROM {s}", .{src}) catch return reject(out, "partition: out of memory"), a) orelse "0";
     if (keys.len == 0) return out.frame('C', "INSERT 0 0");
 
     var cols: std.ArrayList(u8) = .empty;
     for (s.main_cols, 0..) |mc, i| {
-        if (i > 0) cols.appendSlice(a, ", ") catch return reject(out, "partition: hết bộ nhớ");
-        cols.appendSlice(a, qi(a, mc.name)) catch return reject(out, "partition: hết bộ nhớ");
+        if (i > 0) cols.appendSlice(a, ", ") catch return reject(out, "partition: out of memory");
+        cols.appendSlice(a, qi(a, mc.name)) catch return reject(out, "partition: out of memory");
     }
 
     const workers = @min(keys.len, bulk_workers);
@@ -713,26 +713,26 @@ fn streamCsv(s: Stream) bool {
     var failed: ?[]const u8 = null;
     for (keys) |k| {
         const ps = s.repl.openSql(s.pi, k) catch {
-            failed = std.fmt.allocPrint(a, "partition: không mở được file của {s} = {s}", .{ kname, k }) catch "partition: không mở được file";
+            failed = std.fmt.allocPrint(a, "partition: cannot open the file of {s} = {s}", .{ kname, k }) catch "partition: cannot open the file";
             break;
         };
         opened.append(a, ps) catch {
             _ = partsink.endPart(ps, false);
-            failed = "partition: hết bộ nhớ";
+            failed = "partition: out of memory";
             break;
         };
         t_err = "";
         _ = ensureTable(ddl, ps, s.table, s.main_cols, a) catch |e| {
-            failed = std.fmt.allocPrint(a, "partition: ghi file {s} = {s} lỗi: {s}", .{ kname, k, errText(e) }) catch "partition: ghi file lỗi";
+            failed = std.fmt.allocPrint(a, "partition: write to file {s} = {s} failed: {s}", .{ kname, k, errText(e) }) catch "partition: file write failed";
             break;
         };
         const where = if (single) "" else std.fmt.allocPrint(a, " WHERE {s} = {s}", .{ qi(a, stage_key), sqlString(a, k) catch "''" }) catch "";
         const ins = std.fmt.allocPrint(a, "SET threads = {d}; SET memory_limit = '{s}'; INSERT INTO {s} ({s}) SELECT {s} FROM {s}{s}", .{ bulk_threads, bulk_memory, qi(a, s.table), cols.items, cols.items, src, where }) catch {
-            failed = "partition: hết bộ nhớ";
+            failed = "partition: out of memory";
             break;
         };
         jobs.append(a, .{ .key = k, .ps = ps, .sql = ins }) catch {
-            failed = "partition: hết bộ nhớ";
+            failed = "partition: out of memory";
             break;
         };
     }
@@ -740,7 +740,7 @@ fn streamCsv(s: Stream) bool {
     if (failed == null) runInserts(jobs.items);
     if (failed == null) for (jobs.items) |j| {
         if (j.err) |e| {
-            failed = std.fmt.allocPrint(a, "partition: ghi file {s} = {s} lỗi: {s}", .{ kname, j.key, e }) catch "partition: ghi file lỗi";
+            failed = std.fmt.allocPrint(a, "partition: write to file {s} = {s} failed: {s}", .{ kname, j.key, e }) catch "partition: file write failed";
             break;
         }
     };
@@ -759,7 +759,7 @@ fn streamCsv(s: Stream) bool {
         const committed = partsink.endPart(ps, true);
         restoreLimits(ps);
         if (!committed) {
-            failed = std.fmt.allocPrint(a, "partition: commit file {s} = {s} lỗi; các file đã commit: [{s}]", .{ kname, k, done.items }) catch "partition: commit lỗi";
+            failed = std.fmt.allocPrint(a, "partition: commit of file {s} = {s} failed; files already committed: [{s}]", .{ kname, k, done.items }) catch "partition: commit failed";
             break;
         }
         if (done.items.len > 0) done.appendSlice(a, ", ") catch {};
@@ -775,7 +775,7 @@ fn streamCsv(s: Stream) bool {
 fn ddlTouches(repl: *partmanager.Ctx, sql: []const u8) bool {
     if (createTable(sql)) return false;
     for (repl.main.tables) |mt| {
-        if (mt.part != null and sqllex.ddlTargets(sql, mt.name)) return true;
+        if (mt.part != null and repl.writable(mt) and sqllex.ddlTargets(sql, mt.name)) return true;
     }
     return false;
 }
@@ -797,7 +797,7 @@ pub fn afterDdl(pending: *Pending, in_txn: bool, conn: c.duckdb_connection, sql:
     dblock.lock();
     defer dblock.unlock();
     const repl = partmanager.g_ctx orelse return;
-    if (!repl.sql_part_writes or !ddlTouches(repl, sql)) return;
+    if (!ddlTouches(repl, sql)) return;
     if (in_txn) {
         const copy = gpa.dupe(u8, sql) catch return;
         pending.append(gpa, copy) catch gpa.free(copy);
@@ -828,25 +828,25 @@ fn fanOut(conn: c.duckdb_connection, sql: []const u8) void {
     for (repl.parts, 0..) |pc, pi| {
         var hit = false;
         for (repl.main.tables) |mt| {
-            if (mt.part == pi and sqllex.ddlTargets(sql, mt.name)) hit = true;
+            if (mt.part == pi and repl.writable(mt) and sqllex.ddlTargets(sql, mt.name)) hit = true;
         }
         if (!hit) continue;
         const files = partsink.listPartFiles(conn, pc, repl.db_dir, repl.main_path, a) catch |e| {
             if (e != error.ReplFailed) return;
-            std.debug.print("partition: không liệt kê được file {s} để áp DDL\n", .{pc.name});
+            std.debug.print("partition: cannot list the file {s} to apply DDL\n", .{pc.name});
             continue;
         };
         for (files) |f| {
             const ps = repl.openSql(pi, f.key) catch {
-                std.debug.print("partition: không mở được {s} để áp DDL\n", .{f.path});
+                std.debug.print("partition: cannot open {s} to apply DDL\n", .{f.path});
                 continue;
             };
             partsink.applyDdlPart(ps, repl.main.tables, sql) catch {
-                std.debug.print("partition: áp DDL vào {s} lỗi: {s}\n", .{ f.path, sql });
+                std.debug.print("partition: applying DDL to {s} failed: {s}\n", .{ f.path, sql });
                 _ = partsink.endPart(ps, false);
                 continue;
             };
-            if (!partsink.endPart(ps, true)) std.debug.print("partition: commit DDL vào {s} lỗi\n", .{f.path});
+            if (!partsink.endPart(ps, true)) std.debug.print("partition: committing DDL to {s} failed\n", .{f.path});
             partmanager.releaseTables(ps);
         }
         partsink.capParts(repl.open_parts, repl.parts, pi);

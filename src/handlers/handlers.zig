@@ -36,7 +36,7 @@ fn route(req: sqlendpoint.Request) bool {
     if (std.ascii.eqlIgnoreCase(w, "INSERT")) return duckonly_writer.handle(req);
     if (sqlendpoint.anyOf(w, &.{ "UPDATE", "DELETE", "MERGE", "COPY", "TRUNCATE" })) {
         if (!partread.refsPartition(req.ctx, req.sql)) return false;
-        return partread.reject(req.out, "partition: bảng partition chỉ nhận INSERT ... VALUES hoặc INSERT ... SELECT, không hỗ trợ UPDATE/DELETE/MERGE/COPY/TRUNCATE");
+        return partread.reject(req.out, "partition: a partition table only accepts INSERT ... VALUES or INSERT ... SELECT; UPDATE/DELETE/MERGE/COPY/TRUNCATE are not supported");
     }
     return partread.read(req, w);
 }
