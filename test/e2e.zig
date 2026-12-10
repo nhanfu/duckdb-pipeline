@@ -46,4 +46,5 @@ test {
     _ = @import("e2e/duckonly_table.zig");
     _ = @import("e2e/duckonly_table_ddl.zig");
     _ = @import("e2e/duckonly_table_config.zig");
+    _ = @import("e2e/partition_three_tables.zig");
 }
