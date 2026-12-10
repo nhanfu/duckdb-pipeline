@@ -1,0 +1,138 @@
+const std = @import("std");
+
+pub const Tok = struct { text: []const u8, quoted: bool, word: bool };
+
+fn lexSql(sql: []const u8, out: []Tok) usize {
+    var lx: Lexer = .{ .sql = sql };
+    var n: usize = 0;
+    while (n < out.len) {
+        out[n] = lx.next() orelse break;
+        n += 1;
+    }
+    return n;
+}
+
+pub const Lexer = struct {
+    sql: []const u8,
+    i: usize = 0,
+
+    pub fn next(self: *Lexer) ?Tok {
+        const sql = self.sql;
+        var i = self.i;
+        defer self.i = i;
+        while (i < sql.len) {
+            const ch = sql[i];
+            if (std.ascii.isWhitespace(ch)) {
+                i += 1;
+            } else if (ch == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
+                while (i < sql.len and sql[i] != '\n') i += 1;
+            } else if (ch == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
+                const e = std.mem.indexOfPos(u8, sql, i + 2, "*/") orelse sql.len;
+                i = @min(sql.len, e + 2);
+            } else break;
+        }
+        if (i >= sql.len) return null;
+        const ch = sql[i];
+        if (ch == '"' or ch == '\'') {
+            var j = i + 1;
+            while (j < sql.len) : (j += 1) {
+                if (sql[j] == ch) {
+                    if (j + 1 < sql.len and sql[j + 1] == ch) {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            const t: Tok = if (ch == '"')
+                .{ .text = sql[i + 1 .. @min(j, sql.len)], .quoted = true, .word = true }
+            else
+                .{ .text = sql[i..@min(j + 1, sql.len)], .quoted = false, .word = false };
+            i = @min(j + 1, sql.len);
+            return t;
+        }
+        if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch >= 0x80) {
+            var j = i;
+            while (j < sql.len and (std.ascii.isAlphanumeric(sql[j]) or sql[j] == '_' or sql[j] == '$' or sql[j] >= 0x80)) j += 1;
+            const t: Tok = .{ .text = sql[i..j], .quoted = false, .word = true };
+            i = j;
+            return t;
+        }
+        i += 1;
+        return .{ .text = sql[i - 1 .. i], .quoted = false, .word = false };
+    }
+};
+
+pub fn kw(t: Tok, word: []const u8) bool {
+    return t.word and !t.quoted and std.ascii.eqlIgnoreCase(t.text, word);
+}
+
+pub fn identIs(t: Tok, name: []const u8) bool {
+    if (!t.word) return false;
+    if (t.quoted) return std.mem.eql(u8, t.text, name);
+    return std.ascii.eqlIgnoreCase(t.text, name);
+}
+
+pub fn qualifiedName(toks: []const Tok, pos: *usize) ?Tok {
+    if (pos.* >= toks.len or !toks[pos.*].word) return null;
+    var last = toks[pos.*];
+    pos.* += 1;
+    while (pos.* + 1 < toks.len and std.mem.eql(u8, toks[pos.*].text, ".") and !toks[pos.*].word and toks[pos.* + 1].word) {
+        last = toks[pos.* + 1];
+        pos.* += 2;
+    }
+    return last;
+}
+
+fn skipWords(toks: []const Tok, pos: *usize, words: []const []const u8) void {
+    while (pos.* < toks.len) {
+        var hit = false;
+        for (words) |w| if (kw(toks[pos.*], w)) {
+            hit = true;
+        };
+        if (!hit) return;
+        pos.* += 1;
+    }
+}
+
+pub fn ddlTargets(sql: []const u8, table: []const u8) bool {
+    var buf: [256]Tok = undefined;
+    const toks = buf[0..lexSql(sql, &buf)];
+    if (toks.len < 3) return false;
+    var pos: usize = 0;
+    if (kw(toks[0], "ALTER") and kw(toks[1], "TABLE")) {
+        pos = 2;
+        skipWords(toks, &pos, &.{ "IF", "EXISTS", "ONLY" });
+        const t = qualifiedName(toks, &pos) orelse return false;
+        return identIs(t, table);
+    }
+    if (kw(toks[0], "DROP") and kw(toks[1], "TABLE")) {
+        pos = 2;
+        skipWords(toks, &pos, &.{ "IF", "EXISTS" });
+        while (true) {
+            const t = qualifiedName(toks, &pos) orelse return false;
+            if (identIs(t, table)) return true;
+            if (pos >= toks.len or !std.mem.eql(u8, toks[pos].text, ",") or toks[pos].word) return false;
+            pos += 1;
+        }
+    }
+    if (!kw(toks[0], "CREATE")) return false;
+    pos = 1;
+    skipWords(toks, &pos, &.{ "OR", "REPLACE", "UNIQUE", "TEMP", "TEMPORARY", "UNLOGGED" });
+    if (pos >= toks.len) return false;
+    if (kw(toks[pos], "TABLE")) {
+        pos += 1;
+        skipWords(toks, &pos, &.{ "IF", "NOT", "EXISTS" });
+        const t = qualifiedName(toks, &pos) orelse return false;
+        return identIs(t, table);
+    }
+    if (kw(toks[pos], "INDEX")) {
+        while (pos < toks.len and !kw(toks[pos], "ON")) pos += 1;
+        if (pos >= toks.len) return false;
+        pos += 1;
+        skipWords(toks, &pos, &.{"ONLY"});
+        const t = qualifiedName(toks, &pos) orelse return false;
+        return identIs(t, table);
+    }
+    return false;
+}

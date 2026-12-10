@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const dblock = @import("dblock.zig");
 const replicator = @import("replicator.zig");
+const partsink = @import("partsink.zig");
 const sqlendpoint = @import("sqlendpoint.zig");
 const duckonly_writer = @import("duckonly_writer.zig");
 
@@ -211,7 +212,7 @@ fn checkNode(st: *Scan, node: Value) void {
             if (!keysOf(st, cj, b, single, key, &ks)) continue;
             found = true;
             for (ks.items) |k| {
-                if (!replicator.validKey(k)) {
+                if (!partsink.validKey(k)) {
                     st.err = std.fmt.allocPrint(st.a, "partition: giá trị {s} = '{s}' không hợp lệ", .{ key, k }) catch "partition: hết bộ nhớ";
                     return;
                 }
@@ -300,7 +301,7 @@ pub fn execOn(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) 
     return null;
 }
 
-fn fastPath(out: sqlendpoint.Out, repl: *Repl, ps: *replicator.PartSink, refs: []const usize, main_cols: []const []Col, sql: []const u8) bool {
+fn fastPath(out: sqlendpoint.Out, repl: *Repl, ps: *partsink.PartSink, refs: []const usize, main_cols: []const []Col, sql: []const u8) bool {
     var pc: c.duckdb_connection = null;
     if (c.duckdb_connect(ps.database, &pc) != c.DuckDBSuccess) return false;
     defer c.duckdb_disconnect(&pc);
@@ -314,12 +315,12 @@ fn fastPath(out: sqlendpoint.Out, repl: *Repl, ps: *replicator.PartSink, refs: [
 fn scratchPath(out: sqlendpoint.Out, repl: *Repl, pi: usize, keys: []const []const u8, refs: []const usize, main_cols: []const []Col, sql: []const u8) bool {
     const a = out.a;
     for (keys) |k| {
-        if (repl.openSink(pi, k)) |ps| {
-            if (!repl.releaseSink(ps)) return rejectFmt(out, "file {s} đang có giao dịch ghi", .{k});
+        if (partsink.findOpen(&repl.open_parts, pi, k)) |ps| {
+            if (!partsink.releaseIdle(&repl.open_parts, ps)) return rejectFmt(out, "file {s} đang có giao dịch ghi", .{k});
         }
     }
     var db: c.duckdb_database = null;
-    if (!replicator.openDuck(":memory:", read_memory_limit, read_threads, false, &db)) return reject(out, "partition: không mở được DuckDB tạm để đọc");
+    if (!partsink.openDuck(":memory:", read_memory_limit, read_threads, false, &db)) return reject(out, "partition: không mở được DuckDB tạm để đọc");
     defer c.duckdb_close(&db);
     var sc: c.duckdb_connection = null;
     if (c.duckdb_connect(db, &sc) != c.DuckDBSuccess) return reject(out, "partition: không kết nối được DuckDB tạm");
@@ -328,9 +329,9 @@ fn scratchPath(out: sqlendpoint.Out, repl: *Repl, pi: usize, keys: []const []con
     for (views) |*v| v.* = .empty;
     var n: usize = 0;
     for (keys) |k| {
-        const path = repl.partPath(pi, k) catch return reject(out, "partition: hết bộ nhớ");
+        const path = partsink.partPath(repl.parts[pi], repl.db_dir, k) catch return reject(out, "partition: hết bộ nhớ");
         defer std.heap.c_allocator.free(path);
-        if (!replicator.fileExists(path)) continue;
+        if (!partsink.fileExists(path)) continue;
         const alias = std.fmt.allocPrint(a, "p{d}", .{n}) catch return reject(out, "partition: hết bộ nhớ");
         const esc = std.mem.replaceOwned(u8, a, path, "'", "''") catch return reject(out, "partition: hết bộ nhớ");
         const att = std.fmt.allocPrint(a, "ATTACH '{s}' AS {s} (READ_ONLY)", .{ esc, alias }) catch return reject(out, "partition: hết bộ nhớ");
@@ -394,7 +395,7 @@ fn route(out: sqlendpoint.Out, conn: c.duckdb_connection, sql: []const u8, a: st
         if (mc.len == 0) return rejectFmt(out, "bảng {s} chưa có trong DuckDB", .{repl.main.tables[ti].name});
     }
     if (st.keys.items.len == 1) {
-        if (repl.openSink(pi, st.keys.items[0])) |ps| {
+        if (partsink.findOpen(&repl.open_parts, pi, st.keys.items[0])) |ps| {
             if (!ps.in_group and fastPath(out, repl, ps, st.refs.items, main_cols, sql)) return true;
         }
     }

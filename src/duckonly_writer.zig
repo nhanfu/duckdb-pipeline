@@ -2,13 +2,15 @@ const std = @import("std");
 const c = @import("c");
 const dblock = @import("dblock.zig");
 const replicator = @import("replicator.zig");
+const sqllex = @import("sqllex.zig");
+const partsink = @import("partsink.zig");
 const partread = @import("partread.zig");
 const sqlendpoint = @import("sqlendpoint.zig");
 
 const gpa = std.heap.c_allocator;
 const Repl = replicator.Repl;
-const PartSink = replicator.PartSink;
-const Tok = replicator.Tok;
+const PartSink = partsink.PartSink;
+const Tok = sqllex.Tok;
 const Out = sqlendpoint.Out;
 const Col = partread.Col;
 
@@ -22,7 +24,7 @@ const MainCol = struct { name: []const u8, type_name: []const u8, default: ?[]co
 const Parsed = struct { table: []const u8, cols: ?[]const []const u8, source: []const u8 };
 
 const Toks = struct {
-    lx: replicator.Lexer,
+    lx: sqllex.Lexer,
     list: std.ArrayList(Tok) = .empty,
     a: std.mem.Allocator,
 
@@ -36,7 +38,7 @@ const Toks = struct {
 
     fn isKw(self: *Toks, i: usize, word: []const u8) bool {
         const t = self.at(i) orelse return false;
-        return replicator.kw(t, word);
+        return sqllex.kw(t, word);
     }
 
     fn isSym(self: *Toks, i: usize, sym: []const u8) bool {
@@ -56,11 +58,11 @@ fn rejectFmt(out: Out, comptime f: []const u8, args: anytype) bool {
 }
 
 fn wordRefsPartition(repl: *Repl, text: []const u8) bool {
-    var lx: replicator.Lexer = .{ .sql = text };
+    var lx: sqllex.Lexer = .{ .sql = text };
     while (lx.next()) |t| {
         if (!t.word) continue;
         for (repl.main.tables) |mt| {
-            if (mt.read_part != null and replicator.identIs(t, mt.name)) return true;
+            if (mt.read_part != null and sqllex.identIs(t, mt.name)) return true;
         }
     }
     return false;
@@ -132,7 +134,7 @@ fn parseInsert(sql: []const u8, a: std.mem.Allocator, why: *[]const u8) ?Parsed 
         why.* = "partition: thiếu VALUES hoặc SELECT";
         return null;
     };
-    const is_src = replicator.kw(first, "VALUES") or replicator.kw(first, "SELECT") or replicator.kw(first, "WITH") or (!first.word and std.mem.eql(u8, first.text, "("));
+    const is_src = sqllex.kw(first, "VALUES") or sqllex.kw(first, "SELECT") or sqllex.kw(first, "WITH") or (!first.word and std.mem.eql(u8, first.text, "("));
     if (!is_src) {
         why.* = "partition: chỉ hỗ trợ INSERT INTO <bảng> [(cột, ...)] VALUES ... hoặc INSERT INTO <bảng> [(cột, ...)] SELECT ...";
         return null;
@@ -158,11 +160,11 @@ fn parseInsert(sql: []const u8, a: std.mem.Allocator, why: *[]const u8) ?Parsed 
             return null;
         };
         if (depth != 0) continue;
-        if (replicator.kw(t, "RETURNING")) {
+        if (sqllex.kw(t, "RETURNING")) {
             why.* = "partition: RETURNING không được hỗ trợ trên bảng partition";
             return null;
         }
-        if (replicator.kw(t, "CONFLICT")) if (prev) |pv| if (replicator.kw(pv, "ON")) {
+        if (sqllex.kw(t, "CONFLICT")) if (prev) |pv| if (sqllex.kw(pv, "ON")) {
             why.* = "partition: ON CONFLICT không được hỗ trợ trên bảng partition";
             return null;
         };
@@ -305,7 +307,7 @@ pub fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.A
     for (keys, 0..) |*k, i| k.* = valueText(&kr, 0, i, a) orelse "";
     c.duckdb_destroy_result(&kr);
     if (nk > max_keys) return rejectFmt(out, "tối đa {d} giá trị {s} mỗi câu INSERT", .{ max_keys, kname });
-    for (keys) |k| if (!replicator.validKey(k)) return rejectFmt(out, "giá trị {s} = '{s}' không hợp lệ", .{ kname, k });
+    for (keys) |k| if (!partsink.validKey(k)) return rejectFmt(out, "giá trị {s} = '{s}' không hợp lệ", .{ kname, k });
     if (nk == 0) return out.frame('C', "INSERT 0 0");
 
     var opened: std.ArrayList(*PartSink) = .empty;
@@ -318,7 +320,7 @@ pub fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.A
         };
         opened.append(a, ps) catch {
             failed = "partition: hết bộ nhớ";
-            _ = repl.sqlEndPart(ps, false);
+            _ = partsink.endPart(ps, false);
             break;
         };
         total += writeKey(repl, conn, ps, pi, table, main_cols, kname, k, a) catch |e| {
@@ -328,26 +330,26 @@ pub fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.A
     }
     if (failed) |msg| {
         for (opened.items) |ps| {
-            _ = repl.sqlEndPart(ps, false);
-            replicator.releaseTables(ps);
+            _ = partsink.endPart(ps, false);
+            partsink.releaseTables(ps);
         }
-        repl.capParts(pi);
+        partsink.capParts(&repl.open_parts, repl.parts, pi);
         return reject(out, msg);
     }
     var done: std.ArrayList(u8) = .empty;
     for (opened.items, keys) |ps, k| {
         if (failed != null) {
-            _ = repl.sqlEndPart(ps, false);
+            _ = partsink.endPart(ps, false);
             continue;
         }
-        if (!repl.sqlEndPart(ps, true)) {
+        if (!partsink.endPart(ps, true)) {
             failed = std.fmt.allocPrint(a, "partition: commit file {s} = {s} lỗi; các file đã commit: [{s}]", .{ kname, k, done.items }) catch "partition: commit lỗi";
             continue;
         }
         if (done.items.len > 0) done.appendSlice(a, ", ") catch {};
         done.appendSlice(a, k) catch {};
     }
-    repl.capParts(pi);
+    partsink.capParts(&repl.open_parts, repl.parts, pi);
     if (failed) |msg| return reject(out, msg);
     var tag_buf: [64]u8 = undefined;
     const tag = std.fmt.bufPrint(&tag_buf, "INSERT 0 {d}", .{total}) catch "INSERT";
@@ -400,7 +402,7 @@ fn ensureTable(conn: c.duckdb_connection, ps: *PartSink, table: []const u8, main
         }
     }
     if (!changed) return fc;
-    replicator.releaseTables(ps);
+    partsink.releaseTables(ps);
     fc = partread.columns(ps.sink.db, null, table, a) orelse return setErr(a, "không đọc được cột của file partition");
     return fc;
 }
@@ -505,18 +507,18 @@ fn insertRows(ps: *PartSink, table: []const u8, fc: []const Col, r: *c.duckdb_re
 fn ddlTouches(repl: *Repl, sql: []const u8) bool {
     if (createTable(sql)) return false;
     for (repl.main.tables) |mt| {
-        if (mt.part != null and replicator.ddlTargets(sql, mt.name)) return true;
+        if (mt.part != null and sqllex.ddlTargets(sql, mt.name)) return true;
     }
     return false;
 }
 
 fn createTable(sql: []const u8) bool {
-    var lx: replicator.Lexer = .{ .sql = sql };
+    var lx: sqllex.Lexer = .{ .sql = sql };
     const t0 = lx.next() orelse return false;
-    if (!replicator.kw(t0, "CREATE")) return false;
+    if (!sqllex.kw(t0, "CREATE")) return false;
     while (lx.next()) |t| {
-        if (replicator.kw(t, "TABLE")) return true;
-        if (!(replicator.kw(t, "OR") or replicator.kw(t, "REPLACE") or replicator.kw(t, "TEMP") or replicator.kw(t, "TEMPORARY") or replicator.kw(t, "UNLOGGED"))) return false;
+        if (sqllex.kw(t, "TABLE")) return true;
+        if (!(sqllex.kw(t, "OR") or sqllex.kw(t, "REPLACE") or sqllex.kw(t, "TEMP") or sqllex.kw(t, "TEMPORARY") or sqllex.kw(t, "UNLOGGED"))) return false;
     }
     return false;
 }
@@ -558,36 +560,27 @@ fn fanOut(conn: c.duckdb_connection, sql: []const u8) void {
     for (repl.parts, 0..) |pc, pi| {
         var hit = false;
         for (repl.main.tables) |mt| {
-            if (mt.part == pi and replicator.ddlTargets(sql, mt.name)) hit = true;
+            if (mt.part == pi and sqllex.ddlTargets(sql, mt.name)) hit = true;
         }
         if (!hit) continue;
-        const pattern = std.mem.replaceOwned(u8, a, pc.file, "{key}", "*") catch return;
-        const full = std.fs.path.join(a, &.{ repl.db_dir, pattern }) catch return;
-        const q = std.fmt.allocPrintSentinel(a, "SELECT file FROM glob('{s}') ORDER BY file", .{full}, 0) catch return;
-        var res: c.duckdb_result = undefined;
-        defer c.duckdb_destroy_result(&res);
-        if (c.duckdb_query(conn, q.ptr, &res) != c.DuckDBSuccess) {
+        const files = partsink.listPartFiles(conn, pc, repl.db_dir, repl.main_path, a) catch |e| {
+            if (e != error.ReplFailed) return;
             std.debug.print("partition: không liệt kê được file {s} để áp DDL\n", .{pc.name});
             continue;
-        }
-        const prefix_len = repl.db_dir.len + 1;
-        var i: u64 = 0;
-        while (i < c.duckdb_row_count(&res)) : (i += 1) {
-            const path = valueText(&res, 0, i, a) orelse continue;
-            if (path.len <= prefix_len or std.mem.eql(u8, path, repl.main_path)) continue;
-            const key = replicator.keyFromPath(pc.file, path[prefix_len..]) orelse continue;
-            const ps = repl.sqlOpenPart(pi, key) catch {
-                std.debug.print("partition: không mở được {s} để áp DDL\n", .{path});
+        };
+        for (files) |f| {
+            const ps = repl.sqlOpenPart(pi, f.key) catch {
+                std.debug.print("partition: không mở được {s} để áp DDL\n", .{f.path});
                 continue;
             };
-            repl.applyDdlPart(ps, sql) catch {
-                std.debug.print("partition: áp DDL vào {s} lỗi: {s}\n", .{ path, sql });
-                _ = repl.sqlEndPart(ps, false);
+            partsink.applyDdlPart(ps, repl.main.tables, sql) catch {
+                std.debug.print("partition: áp DDL vào {s} lỗi: {s}\n", .{ f.path, sql });
+                _ = partsink.endPart(ps, false);
                 continue;
             };
-            if (!repl.sqlEndPart(ps, true)) std.debug.print("partition: commit DDL vào {s} lỗi\n", .{path});
-            replicator.releaseTables(ps);
+            if (!partsink.endPart(ps, true)) std.debug.print("partition: commit DDL vào {s} lỗi\n", .{f.path});
+            partsink.releaseTables(ps);
         }
-        repl.capParts(pi);
+        partsink.capParts(&repl.open_parts, repl.parts, pi);
     }
 }
