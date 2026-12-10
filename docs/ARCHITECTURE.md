@@ -89,7 +89,7 @@ Worker chỉ được đăng ký khi đã preload extension và có đủ `duck.
 
 ## Kiểm thử
 
-Mỗi test dựng một cluster Postgres riêng trong thư mục tạm, nạp `libduck.so` qua symlink, rồi kiểm tra kết quả bằng checksum giữa Postgres và endpoint. Helper dùng chung ở `test/lib/cluster.sh`.
+Mỗi test dựng một cluster Postgres riêng trong thư mục tạm, nạp `libduck.so` qua symlink, rồi kiểm tra kết quả bằng checksum giữa Postgres và endpoint. Helper dùng chung ở `test/framework/cluster.zig`; test e2e nằm ở `test/e2e/*.zig` (chạy bằng `zig build e2e`), benchmark ở `test/perf/*.zig` (chạy bằng `zig build perf`, kích thước đặt qua biến môi trường).
 
 | Test | Kiểm tra |
 |---|---|

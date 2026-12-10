@@ -57,4 +57,17 @@ pub fn build(b: *std.Build) void {
     if (ext_install) |step| run_e2e.step.dependOn(step);
     const e2e_step = b.step("e2e", "Run the e2e tests (needs -Dpg_include=... so libduck.so is built)");
     e2e_step.dependOn(&run_e2e.step);
+
+    const perf_mod = b.createModule(.{
+        .root_source_file = b.path("test/perf.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const perf = b.addTest(.{ .root_module = perf_mod });
+    const run_perf = b.addRunArtifact(perf);
+    run_perf.setCwd(b.path("."));
+    if (ext_install) |step| run_perf.step.dependOn(step);
+    const perf_step = b.step("perf", "Run the perf benchmarks (env vars set the sizes; needs -Dpg_include=...)");
+    perf_step.dependOn(&run_perf.step);
 }
