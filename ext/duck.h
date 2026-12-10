@@ -27,6 +27,7 @@ typedef struct DuckPartitionCfg
 	char key[NAMEDATALEN];
 	char file[MAXPGPATH];
 	int max_open_files;
+	char writer[16];
 } DuckPartitionCfg;
 
 typedef struct DuckBindingCfg
@@ -48,5 +49,6 @@ char *duck_read_token(const char *path);
 void duck_route_init(void);
 bool duck_multi_db(void);
 const DuckDbCfg *duck_db_config(const char *dbname);
+bool duck_partition_table(const char *db, const char *table);
 
 #endif

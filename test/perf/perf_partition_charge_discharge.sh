@@ -14,12 +14,18 @@ CHART_MAX=${CHART_MAX:-2500}
 CHART_LAST=${CHART_LAST:-10}
 CHART_BUDGET_MS=${CHART_BUDGET_MS:-1000}
 
-printf '%s\n' \
-  "db=$DBNAME tables=testlist_table:appender listen=127.0.0.1:$PORT" \
-  "partition db=$DBNAME name=tests key=test_id file=tests/test_{key}.duckdb max-open-files=$MAXOPEN" \
-  "table db=$DBNAME name=iv_basic_table write=partition:tests>appender read=partition:tests" \
-  > "$WORK/databases.conf"
-sed -i "s/tables=testlist_table:appender/tables=testlist_table:appender,iv_basic_table:appender/" "$WORK/databases.conf"
+PARTITIONED=${PARTITIONED:-1}
+if [ "$PARTITIONED" = "1" ]; then
+  printf '%s\n' \
+    "db=$DBNAME tables=testlist_table:appender,iv_basic_table:appender listen=127.0.0.1:$PORT" \
+    "partition db=$DBNAME name=tests key=test_id file=tests/test_{key}.duckdb max-open-files=$MAXOPEN" \
+    "table db=$DBNAME name=iv_basic_table write=partition:tests>appender read=partition:tests" \
+    > "$WORK/databases.conf"
+else
+  printf '%s\n' \
+    "db=$DBNAME tables=testlist_table:appender,iv_basic_table:appender listen=127.0.0.1:$PORT" \
+    > "$WORK/databases.conf"
+fi
 
 cluster_init "duck.databases_file = '$WORK/databases.conf'
 duck.data_dir = '$WORK'"
@@ -117,4 +123,4 @@ done
 echo "query-charts đạt ngân sách ${CHART_BUDGET_MS}ms cho mọi test"
 
 cluster_stop
-echo "PASS: schedule charge-discharge $TESTS test × $POINTS điểm đã ghi, replicate và đọc khớp"
+echo "PASS: schedule charge-discharge $TESTS test × $POINTS điểm (partitioned=$PARTITIONED) đã ghi, replicate và đọc khớp"

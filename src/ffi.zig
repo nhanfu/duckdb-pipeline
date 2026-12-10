@@ -22,6 +22,7 @@ pub export fn duck_replicator_run(
     sql_listen: ?[*:0]const u8,
     token: ?[*:0]const u8,
     group_rows: c_int,
+    duckdb_only: c_int,
 ) c_int {
     replicator.run(.{
         .conn = span(conn),
@@ -36,6 +37,7 @@ pub export fn duck_replicator_run(
         .sql_listen = if (sql_listen) |p| span(p) else null,
         .token = if (token) |p| span(p) else null,
         .should_stop = stopRequested,
+        .duckdb_only = duckdb_only != 0,
     }) catch return 1;
     return 0;
 }

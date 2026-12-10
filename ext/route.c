@@ -14,6 +14,7 @@
 #include "nodes/miscnodes.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
+#include "parser/parsetree.h"
 #include "tcop/cmdtag.h"
 #include "tcop/dest.h"
 #include "tcop/utility.h"
@@ -517,6 +518,30 @@ static bool route_read(QueryDesc *qd)
 	return true;
 }
 
+static bool insert_into_partition(QueryDesc *qd)
+{
+	PlannedStmt *ps = qd->plannedstmt;
+	const DuckDbCfg *d;
+	RangeTblEntry *rte;
+	char *name;
+	bool hit;
+
+	if (ps->commandType != CMD_INSERT || list_length(ps->resultRelations) != 1)
+		return false;
+	d = current_cfg();
+	if (d == NULL)
+		return false;
+	rte = rt_fetch(linitial_int(ps->resultRelations), ps->rtable);
+	if (rte->rtekind != RTE_RELATION)
+		return false;
+	name = get_rel_name(rte->relid);
+	if (name == NULL)
+		return false;
+	hit = duck_partition_table(d->name, name);
+	pfree(name);
+	return hit;
+}
+
 static void route_write(QueryDesc *qd)
 {
 	DuckResult res;
@@ -528,9 +553,14 @@ static void route_write(QueryDesc *qd)
 	if (qd->params != NULL && qd->params->numParams > 0)
 		ereport(ERROR, (errmsg("duck: câu lệnh có tham số bind chưa được hỗ trợ khi duck.duckdb_only = on")));
 
-	txn_begin_if_needed();
-	txn_wrote = true;
-	duck_exec_or_error(statement_text(qd), &res, "ghi vào DuckDB");
+	if (!txn_open && !IsTransactionBlock() && insert_into_partition(qd))
+		duck_exec_or_error(statement_text(qd), &res, "ghi vào bảng partition");
+	else
+	{
+		txn_begin_if_needed();
+		txn_wrote = true;
+		duck_exec_or_error(statement_text(qd), &res, "ghi vào DuckDB");
+	}
 
 	p = strrchr(res.tag, ' ');
 	n = p != NULL ? strtoull(p + 1, NULL, 10) : 0;

@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const dblock = @import("dblock.zig");
 const partread = @import("partread.zig");
+const partwrite = @import("partwrite.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -11,6 +12,7 @@ var g_token: []const u8 = "";
 const Session = struct {
     conn: c.duckdb_connection,
     in_txn: bool = false,
+    pending_ddl: partwrite.Pending = .empty,
 };
 
 pub const Config = struct {
@@ -131,6 +133,8 @@ fn clientMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         }
         c.duckdb_disconnect(&sess.conn);
         dblock.unlock();
+        partwrite.dropPending(&sess.pending_ddl);
+        sess.pending_ddl.deinit(gpa);
     }
     serve(fd, &arena, &sess) catch {};
     return null;
@@ -203,9 +207,11 @@ fn control(fd: c_int, sess: *Session, duck_sql: [:0]const u8, tag: []const u8, b
     defer c.duckdb_destroy_result(&r);
     if (runSql(sess.conn, duck_sql, &r) != c.DuckDBSuccess) {
         sess.in_txn = false;
+        partwrite.dropPending(&sess.pending_ddl);
         return sendFrame(fd, 'E', std.mem.span(c.duckdb_result_error(&r)));
     }
     sess.in_txn = begin;
+    if (std.mem.eql(u8, tag, "COMMIT")) partwrite.flushPending(&sess.pending_ddl, sess.conn) else partwrite.dropPending(&sess.pending_ddl);
     return sendFrame(fd, 'C', tag);
 }
 
@@ -225,13 +231,14 @@ fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool 
         return control(fd, sess, "ROLLBACK", "ROLLBACK", false);
     }
     if (anyOf(w, &.{ "SAVEPOINT", "RELEASE" })) return sendFrame(fd, 'E', "SAVEPOINT chưa được hỗ trợ qua endpoint SQL");
-    if (partread.serve(fd, sess.conn, sql, a)) |keep| return keep;
+    if (partread.serve(fd, sess.conn, sql, a, sess.in_txn)) |keep| return keep;
 
     const zsql = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return false;
     var r: c.duckdb_result = undefined;
     const st = runSql(sess.conn, zsql, &r);
     defer c.duckdb_destroy_result(&r);
     if (st != c.DuckDBSuccess) return sendFrame(fd, 'E', std.mem.span(c.duckdb_result_error(&r)));
+    if (anyOf(w, &.{ "CREATE", "ALTER", "DROP" })) partwrite.afterDdl(&sess.pending_ddl, sess.in_txn, sess.conn, sql);
 
     const dml = std.ascii.eqlIgnoreCase(w, "INSERT") or std.ascii.eqlIgnoreCase(w, "UPDATE") or std.ascii.eqlIgnoreCase(w, "DELETE");
     const ncols = c.duckdb_column_count(&r);

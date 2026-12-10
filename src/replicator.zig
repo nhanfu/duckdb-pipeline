@@ -232,7 +232,9 @@ const Sink = struct {
     app_table: ?usize = null,
 };
 
-pub const PartCfg = struct { name: []const u8, key: []const u8, file: []const u8, max_open: usize };
+pub const PartWriter = enum { appender, insert };
+
+pub const PartCfg = struct { name: []const u8, key: []const u8, file: []const u8, max_open: usize, writer: PartWriter = .appender };
 
 pub const PartSink = struct {
     id: []const u8,
@@ -376,6 +378,37 @@ fn releaseTable(t: *Table) void {
     t.* = .{ .name = t.name, .writer = t.writer, .part = t.part, .read_part = t.read_part };
 }
 
+pub fn execDb(conn: c.duckdb_connection, sql: []const u8) !void {
+    const z = zstr(sql);
+    defer gpa.free(z);
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_query(conn, z.ptr, &r) != c.DuckDBSuccess) {
+        std.debug.print("lỗi SQL [{s}]: {s}\n", .{ sql, std.mem.span(c.duckdb_result_error(&r)) });
+        return error.ReplFailed;
+    }
+}
+
+fn readMetaOn(conn: c.duckdb_connection) !u64 {
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_query(conn, "SELECT lsn FROM _meta", &r) != c.DuckDBSuccess) return fail("không đọc được _meta");
+    return @intCast(c.duckdb_value_int64(&r, 0, 0));
+}
+
+fn hasTableOn(conn: c.duckdb_connection, name: []const u8) !bool {
+    const q = try std.fmt.allocPrintSentinel(gpa, "SELECT count(*) FROM information_schema.tables WHERE table_name = '{s}'", .{name}, 0);
+    defer gpa.free(q);
+    var res: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&res);
+    if (c.duckdb_query(conn, q.ptr, &res) != c.DuckDBSuccess) return fail("không kiểm tra được bảng partition");
+    return c.duckdb_value_int64(&res, 0, 0) > 0;
+}
+
+pub fn releaseTables(ps: *PartSink) void {
+    for (ps.sink.tables) |*t| releaseTable(t);
+}
+
 fn closePartDb(ps: *PartSink) void {
     for (ps.sink.tables) |*t| releaseTable(t);
     if (ps.sink.app_table != null) _ = c.duckdb_appender_destroy(&ps.sink.app);
@@ -403,6 +436,7 @@ pub const Repl = struct {
     parts: []PartCfg = &.{},
     open_parts: std.StringHashMapUnmanaged(*PartSink) = .empty,
     ddl_enabled: bool = false,
+    sql_part_writes: bool = false,
     db_dir: []const u8 = ".",
     main_path: []const u8 = "",
     txn_lsn: u64 = 0,
@@ -441,15 +475,6 @@ pub const Repl = struct {
         self.sink = s;
         defer self.sink = saved;
         try self.exec(sql);
-    }
-
-    fn partHasTable(self: *Repl, name: []const u8) !bool {
-        var buf: [256]u8 = undefined;
-        const q = try std.fmt.bufPrint(&buf, "SELECT count(*) FROM information_schema.tables WHERE table_name = '{s}'", .{name});
-        var res: c.duckdb_result = undefined;
-        if (c.duckdb_query(self.sink.db, zstr(q).ptr, &res) != c.DuckDBSuccess) return fail("không kiểm tra được bảng partition");
-        defer c.duckdb_destroy_result(&res);
-        return c.duckdb_value_int64(&res, 0, 0) > 0;
     }
 
     fn partFor(self: *Repl, ti: usize, vals: []const pgo.Value) !?*PartSink {
@@ -561,15 +586,15 @@ pub const Repl = struct {
                 try self.openPartDb(ps);
             }
         }
-        const saved = self.sink;
-        self.sink = &ps.sink;
-        defer self.sink = saved;
-        try self.exec("CREATE TABLE IF NOT EXISTS _meta(lsn BIGINT)");
-        try self.exec("INSERT INTO _meta SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM _meta)");
-        try self.exec("CREATE TABLE IF NOT EXISTS _partition(name VARCHAR, key VARCHAR)");
-        try self.exec(try std.fmt.allocPrint(self.arena.allocator(), "INSERT INTO _partition SELECT '{s}', '{s}' WHERE NOT EXISTS (SELECT 1 FROM _partition)", .{ self.parts[pi].name, key }));
-        ps.lsn = try self.readMeta();
-        try self.exec("BEGIN");
+        const db = ps.sink.db;
+        try execDb(db, "CREATE TABLE IF NOT EXISTS _meta(lsn BIGINT)");
+        try execDb(db, "INSERT INTO _meta SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM _meta)");
+        try execDb(db, "CREATE TABLE IF NOT EXISTS _partition(name VARCHAR, key VARCHAR)");
+        const mark = try std.fmt.allocPrint(gpa, "INSERT INTO _partition SELECT '{s}', '{s}' WHERE NOT EXISTS (SELECT 1 FROM _partition)", .{ self.parts[pi].name, key });
+        defer gpa.free(mark);
+        try execDb(db, mark);
+        ps.lsn = try readMetaOn(db);
+        try execDb(db, "BEGIN");
         ps.in_group = true;
         if (self.ddl_enabled) try self.replayDdl(ps);
         try self.open_parts.put(gpa, ps.id, ps);
@@ -591,18 +616,58 @@ pub const Repl = struct {
         }
     }
 
-    fn applyDdlPart(self: *Repl, ps: *PartSink, sql: []const u8) !void {
-        const saved = self.sink;
-        self.sink = &ps.sink;
-        defer self.sink = saved;
+    pub fn applyDdlPart(self: *Repl, ps: *PartSink, sql: []const u8) !void {
         var hit = false;
         for (self.main.tables) |mt| {
             if (mt.part == null) continue;
             if (!ddlTargets(sql, mt.name)) continue;
-            if (try self.partHasTable(mt.name)) hit = true;
+            if (try hasTableOn(ps.sink.db, mt.name)) hit = true;
         }
-        if (hit) try self.exec(sql);
-        for (ps.sink.tables) |*t| releaseTable(t);
+        if (hit) try execDb(ps.sink.db, sql);
+        releaseTables(ps);
+    }
+
+    pub fn sqlOpenPart(self: *Repl, pi: usize, key: []const u8) !*PartSink {
+        if (!validKey(key)) return fail("giá trị khóa partition không hợp lệ");
+        var buf: [96]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buf, "{d}:{s}", .{ pi, key });
+        self.tick += 1;
+        const ps = self.open_parts.get(id) orelse try self.openPart(pi, key, id);
+        ps.last_used = self.tick;
+        if (!ps.in_group) {
+            try execDb(ps.sink.db, "BEGIN");
+            ps.in_group = true;
+        }
+        return ps;
+    }
+
+    pub fn sqlEndPart(self: *Repl, ps: *PartSink, commit: bool) bool {
+        _ = self;
+        if (!ps.in_group) return true;
+        ps.in_group = false;
+        execDb(ps.sink.db, if (commit) "COMMIT" else "ROLLBACK") catch {
+            if (commit) execDb(ps.sink.db, "ROLLBACK") catch {};
+            return false;
+        };
+        return true;
+    }
+
+    pub fn capParts(self: *Repl, pi: usize) void {
+        while (true) {
+            var count: usize = 0;
+            var lru: ?*PartSink = null;
+            var it = self.open_parts.valueIterator();
+            while (it.next()) |pp| {
+                if (pp.*.cfg != pi) continue;
+                count += 1;
+                if (pp.*.in_group) continue;
+                if (lru == null or pp.*.last_used < lru.?.last_used) lru = pp.*;
+            }
+            if (count <= self.parts[pi].max_open) return;
+            const ps = lru orelse return;
+            _ = self.open_parts.remove(ps.id);
+            closePartHandles(ps);
+        }
     }
 
     fn recordDdl(self: *Repl, sql: []const u8) !void {
@@ -1490,64 +1555,70 @@ fn parseTables(spec: []const u8) ![]Table {
     return list.items;
 }
 
-const Tok = struct { text: []const u8, quoted: bool, word: bool };
+pub const Tok = struct { text: []const u8, quoted: bool, word: bool };
 
 fn lexSql(sql: []const u8, out: []Tok) usize {
+    var lx: Lexer = .{ .sql = sql };
     var n: usize = 0;
-    var i: usize = 0;
-    while (i < sql.len and n < out.len) {
-        const ch = sql[i];
-        if (std.ascii.isWhitespace(ch)) {
-            i += 1;
-        } else if (ch == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
-            while (i < sql.len and sql[i] != '\n') i += 1;
-        } else if (ch == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
-            const e = std.mem.indexOfPos(u8, sql, i + 2, "*/") orelse sql.len;
-            i = @min(sql.len, e + 2);
-        } else if (ch == '"') {
-            var j = i + 1;
-            while (j < sql.len) : (j += 1) {
-                if (sql[j] == '"') {
-                    if (j + 1 < sql.len and sql[j + 1] == '"') {
-                        j += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            out[n] = .{ .text = sql[i + 1 .. @min(j, sql.len)], .quoted = true, .word = true };
-            n += 1;
-            i = j + 1;
-        } else if (ch == '\'') {
-            var j = i + 1;
-            while (j < sql.len) : (j += 1) {
-                if (sql[j] == '\'') {
-                    if (j + 1 < sql.len and sql[j + 1] == '\'') {
-                        j += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            out[n] = .{ .text = sql[i..@min(j + 1, sql.len)], .quoted = false, .word = false };
-            n += 1;
-            i = j + 1;
-        } else if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch >= 0x80) {
-            var j = i;
-            while (j < sql.len and (std.ascii.isAlphanumeric(sql[j]) or sql[j] == '_' or sql[j] == '$' or sql[j] >= 0x80)) j += 1;
-            out[n] = .{ .text = sql[i..j], .quoted = false, .word = true };
-            n += 1;
-            i = j;
-        } else {
-            out[n] = .{ .text = sql[i .. i + 1], .quoted = false, .word = false };
-            n += 1;
-            i += 1;
-        }
+    while (n < out.len) {
+        out[n] = lx.next() orelse break;
+        n += 1;
     }
     return n;
 }
 
-fn kw(t: Tok, word: []const u8) bool {
+pub const Lexer = struct {
+    sql: []const u8,
+    i: usize = 0,
+
+    pub fn next(self: *Lexer) ?Tok {
+        const sql = self.sql;
+        var i = self.i;
+        defer self.i = i;
+        while (i < sql.len) {
+            const ch = sql[i];
+            if (std.ascii.isWhitespace(ch)) {
+                i += 1;
+            } else if (ch == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
+                while (i < sql.len and sql[i] != '\n') i += 1;
+            } else if (ch == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
+                const e = std.mem.indexOfPos(u8, sql, i + 2, "*/") orelse sql.len;
+                i = @min(sql.len, e + 2);
+            } else break;
+        }
+        if (i >= sql.len) return null;
+        const ch = sql[i];
+        if (ch == '"' or ch == '\'') {
+            var j = i + 1;
+            while (j < sql.len) : (j += 1) {
+                if (sql[j] == ch) {
+                    if (j + 1 < sql.len and sql[j + 1] == ch) {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            const t: Tok = if (ch == '"')
+                .{ .text = sql[i + 1 .. @min(j, sql.len)], .quoted = true, .word = true }
+            else
+                .{ .text = sql[i..@min(j + 1, sql.len)], .quoted = false, .word = false };
+            i = @min(j + 1, sql.len);
+            return t;
+        }
+        if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch >= 0x80) {
+            var j = i;
+            while (j < sql.len and (std.ascii.isAlphanumeric(sql[j]) or sql[j] == '_' or sql[j] == '$' or sql[j] >= 0x80)) j += 1;
+            const t: Tok = .{ .text = sql[i..j], .quoted = false, .word = true };
+            i = j;
+            return t;
+        }
+        i += 1;
+        return .{ .text = sql[i - 1 .. i], .quoted = false, .word = false };
+    }
+};
+
+pub fn kw(t: Tok, word: []const u8) bool {
     return t.word and !t.quoted and std.ascii.eqlIgnoreCase(t.text, word);
 }
 
@@ -1557,7 +1628,7 @@ pub fn identIs(t: Tok, name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(t.text, name);
 }
 
-fn qualifiedName(toks: []const Tok, pos: *usize) ?Tok {
+pub fn qualifiedName(toks: []const Tok, pos: *usize) ?Tok {
     if (pos.* >= toks.len or !toks[pos.*].word) return null;
     var last = toks[pos.*];
     pos.* += 1;
@@ -1579,7 +1650,7 @@ fn skipWords(toks: []const Tok, pos: *usize, words: []const []const u8) void {
     }
 }
 
-fn ddlTargets(sql: []const u8, table: []const u8) bool {
+pub fn ddlTargets(sql: []const u8, table: []const u8) bool {
     var buf: [256]Tok = undefined;
     const toks = buf[0..lexSql(sql, &buf)];
     if (toks.len < 3) return false;
@@ -1644,10 +1715,12 @@ fn parsePartitions(spec: []const u8) ![]PartCfg {
         const key = f.next() orelse return fail("partition sai");
         const file = f.next() orelse return fail("partition sai");
         const max = f.next() orelse return fail("partition sai");
+        const w = f.next() orelse "appender";
         if (f.next() != null) return fail("partition sai");
         const n = std.fmt.parseInt(usize, max, 10) catch return fail("max-open-files sai");
         if (n < 1) return fail("max-open-files sai");
-        try list.append(gpa, .{ .name = name, .key = key, .file = file, .max_open = n });
+        const writer: PartWriter = if (std.mem.eql(u8, w, "appender")) .appender else if (std.mem.eql(u8, w, "insert")) .insert else return fail("writer của partition phải là insert hoặc appender");
+        try list.append(gpa, .{ .name = name, .key = key, .file = file, .max_open = n, .writer = writer });
     }
     return list.items;
 }
@@ -1682,6 +1755,7 @@ pub const Config = struct {
     sql_listen: ?[]const u8,
     token: ?[]const u8,
     should_stop: ?*const fn () bool = null,
+    duckdb_only: bool = false,
 };
 
 fn sleepUnlessStopped(cfg: Config, seconds: u32) void {
@@ -1713,6 +1787,7 @@ pub fn run(cfg: Config) !void {
     repl.sink = &repl.main;
     try parseBindings(&repl, cfg.bindings_spec);
     repl.ddl_enabled = repl.parts.len > 0;
+    repl.sql_part_writes = cfg.duckdb_only;
     try repl.exec("CREATE TABLE IF NOT EXISTS _meta(lsn BIGINT)");
     try repl.exec("INSERT INTO _meta SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM _meta)");
     if (repl.ddl_enabled) try repl.exec("CREATE TABLE IF NOT EXISTS _ddl(seq BIGINT, lsn BIGINT, stmt VARCHAR)");

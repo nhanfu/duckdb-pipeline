@@ -3,6 +3,7 @@ const c = @import("c");
 const dblock = @import("dblock.zig");
 const replicator = @import("replicator.zig");
 const sqlendpoint = @import("sqlendpoint.zig");
+const partwrite = @import("partwrite.zig");
 
 const Value = std.json.Value;
 const Repl = replicator.Repl;
@@ -35,15 +36,15 @@ const Scan = struct {
     }
 };
 
-const Col = struct { name: []const u8, type_name: []const u8 };
+pub const Col = struct { name: []const u8, type_name: []const u8 };
 
-pub fn serve(fd: c_int, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) ?bool {
+pub fn serve(fd: c_int, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator, in_txn: bool) ?bool {
     const repl = replicator.g_repl orelse return null;
     if (!mentions(repl, sql)) return null;
     var buf: std.ArrayList(u8) = .empty;
     const out: sqlendpoint.Out = .{ .fd = fd, .buf = &buf, .a = a };
     dblock.lock();
-    const handled = route(out, conn, sql, a);
+    const handled = route(out, conn, sql, a, in_txn);
     dblock.unlock();
     if (!handled) return null;
     return sqlendpoint.writeAll(fd, buf.items);
@@ -74,7 +75,7 @@ fn mentionsWord(sql: []const u8, word: []const u8) bool {
     return false;
 }
 
-fn partTable(repl: *Repl, name: []const u8) ?usize {
+pub fn partTable(repl: *Repl, name: []const u8) ?usize {
     for (repl.main.tables, 0..) |t, ti| {
         if (t.read_part == null) continue;
         if (std.ascii.eqlIgnoreCase(t.name, name)) return ti;
@@ -251,7 +252,7 @@ fn serialize(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) ?
     return a.dupe(u8, std.mem.span(v)) catch null;
 }
 
-fn columns(conn: c.duckdb_connection, catalog: ?[]const u8, table: []const u8, a: std.mem.Allocator) ?[]Col {
+pub fn columns(conn: c.duckdb_connection, catalog: ?[]const u8, table: []const u8, a: std.mem.Allocator) ?[]Col {
     const q = if (catalog) |cat|
         std.fmt.allocPrintSentinel(a, "SELECT column_name, data_type FROM information_schema.columns WHERE table_catalog = '{s}' AND table_schema = 'main' AND table_name = '{s}' ORDER BY ordinal_position", .{ cat, table }, 0) catch return null
     else
@@ -291,7 +292,7 @@ fn runOn(out: sqlendpoint.Out, conn: c.duckdb_connection, sql: []const u8) bool 
     return true;
 }
 
-fn execOn(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) ?[]const u8 {
+pub fn execOn(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) ?[]const u8 {
     const z = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return "hết bộ nhớ";
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
@@ -366,12 +367,13 @@ fn scratchPath(out: sqlendpoint.Out, repl: *Repl, pi: usize, keys: []const []con
     return runOn(out, sc, sql);
 }
 
-fn route(out: sqlendpoint.Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) bool {
+fn route(out: sqlendpoint.Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator, in_txn: bool) bool {
     const repl = replicator.g_repl orelse return false;
     if (!mentions(repl, sql)) return false;
     const w = sqlendpoint.firstWord(sql);
-    if (sqlendpoint.anyOf(w, &.{ "INSERT", "UPDATE", "DELETE", "MERGE", "COPY", "TRUNCATE" }))
-        return reject(out, "partition: ghi trực tiếp vào bảng partition qua endpoint chưa được hỗ trợ");
+    if (std.ascii.eqlIgnoreCase(w, "INSERT")) return partwrite.insert(out, conn, sql, a, in_txn, repl);
+    if (sqlendpoint.anyOf(w, &.{ "UPDATE", "DELETE", "MERGE", "COPY", "TRUNCATE" }))
+        return reject(out, "partition: bảng partition chỉ nhận INSERT ... VALUES hoặc INSERT ... SELECT, không hỗ trợ UPDATE/DELETE/MERGE/COPY/TRUNCATE");
     const json = serialize(conn, sql, a) orelse return reject(out, "partition: không phân tích được câu lệnh");
     const root = std.json.parseFromSliceLeaky(Value, a, json, .{}) catch return reject(out, "partition: không đọc được cây cú pháp");
     if (field(root, "error")) |e| if (e == .bool and e.bool) {

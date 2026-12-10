@@ -38,7 +38,7 @@ static int duck_nbindings = 0;
 
 static volatile sig_atomic_t duck_stop = 0;
 
-extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *partitions, const char *bindings, const char *db_path, const char *sql_listen, const char *token, int group_rows);
+extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *partitions, const char *bindings, const char *db_path, const char *sql_listen, const char *token, int group_rows, int duckdb_only);
 
 static char *duck_partition_spec(const char *db)
 {
@@ -50,7 +50,7 @@ static char *duck_partition_spec(const char *db)
 	{
 		if (strcmp(duck_partitions[i].db, db) != 0)
 			continue;
-		appendStringInfo(&s, "%s%s|%s|%s|%d", s.len > 0 ? ";" : "", duck_partitions[i].name, duck_partitions[i].key, duck_partitions[i].file, duck_partitions[i].max_open_files);
+		appendStringInfo(&s, "%s%s|%s|%s|%d|%s", s.len > 0 ? ";" : "", duck_partitions[i].name, duck_partitions[i].key, duck_partitions[i].file, duck_partitions[i].max_open_files, duck_partitions[i].writer);
 	}
 	return s.data;
 }
@@ -203,6 +203,7 @@ static bool parse_partition_line(char *line)
 	char *key = NULL;
 	char *file = NULL;
 	char *max_open_files = NULL;
+	char *writer = NULL;
 	long n = 32;
 	char *end = NULL;
 	DuckPartitionCfg *p;
@@ -221,10 +222,14 @@ static bool parse_partition_line(char *line)
 			file = tok + 5;
 		else if (strncmp(tok, "max-open-files=", 15) == 0)
 			max_open_files = tok + 15;
+		else if (strncmp(tok, "writer=", 7) == 0)
+			writer = tok + 7;
 		else
 			return false;
 	}
 	if (db == NULL || name == NULL || key == NULL || file == NULL)
+		return false;
+	if (writer != NULL && strcmp(writer, "insert") != 0 && strcmp(writer, "appender") != 0)
 		return false;
 	if (max_open_files != NULL)
 	{
@@ -250,7 +255,18 @@ static bool parse_partition_line(char *line)
 	strlcpy(p->key, key, sizeof p->key);
 	strlcpy(p->file, file, sizeof p->file);
 	p->max_open_files = (int) n;
+	strlcpy(p->writer, writer != NULL ? writer : "appender", sizeof p->writer);
 	return true;
+}
+
+bool duck_partition_table(const char *db, const char *table)
+{
+	int i;
+
+	for (i = 0; i < duck_nbindings; i++)
+		if (duck_bindings[i].write_partition[0] != '\0' && strcmp(duck_bindings[i].db, db) == 0 && strcmp(duck_bindings[i].table, table) == 0)
+			return true;
+	return false;
 }
 
 static bool parse_write_pipeline(const char *write, DuckBindingCfg *b)
@@ -475,7 +491,7 @@ void duck_worker_main(Datum arg)
 	}
 
 	elog(LOG, "duck: replicator khởi động");
-	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, listen, token, duck_group_rows);
+	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, listen, token, duck_group_rows, d != NULL && d->only ? 1 : 0);
 	elog(LOG, "duck: replicator dừng, mã %d", rc);
 	proc_exit(rc == 0 ? 0 : 1);
 }
