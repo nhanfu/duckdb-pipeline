@@ -13,6 +13,7 @@ pub const Table = struct {
     bag: bool = false,
     part: ?usize = null,
     read_part: ?usize = null,
+    only: bool = false,
     cols: []pgo.Column = &.{},
     cat: []pgo.Column = &.{},
     ready: bool = false,
@@ -163,6 +164,10 @@ pub const Ctx = struct {
 
     pub fn openSql(self: *Ctx, pi: usize, key: []const u8) !*PartSink {
         return self.open_sql(pi, key);
+    }
+
+    pub fn writable(self: *const Ctx, t: Table) bool {
+        return self.sql_part_writes or t.only;
     }
 };
 

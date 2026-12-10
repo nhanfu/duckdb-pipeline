@@ -43,4 +43,7 @@ test {
     _ = @import("e2e/das_flow.zig");
     _ = @import("e2e/kill_resume.zig");
     _ = @import("e2e/partition_crash.zig");
+    _ = @import("e2e/duckonly_table.zig");
+    _ = @import("e2e/duckonly_table_ddl.zig");
+    _ = @import("e2e/duckonly_table_config.zig");
 }

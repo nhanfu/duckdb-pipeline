@@ -36,6 +36,7 @@ typedef struct DuckBindingCfg
 	char table[NAMEDATALEN];
 	char write_partition[NAMEDATALEN];
 	char read_partition[NAMEDATALEN];
+	bool only;
 } DuckBindingCfg;
 
 extern char *duck_sql_listen;
@@ -50,5 +51,6 @@ void duck_route_init(void);
 bool duck_multi_db(void);
 const DuckDbCfg *duck_db_config(const char *dbname);
 bool duck_partition_table(const char *db, const char *table);
+bool duck_table_only(const char *db, const char *table);
 
 #endif

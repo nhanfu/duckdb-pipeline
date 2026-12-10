@@ -697,8 +697,14 @@ fn parseBindings(self: *Repl, spec: []const u8) !void {
         const table = f.next() orelse return fail("binding sai");
         const part = f.next() orelse return fail("binding sai");
         const read = f.next() orelse return fail("binding sai");
+        const only = f.next() orelse return fail("binding sai");
         if (f.next() != null) return fail("binding sai");
         const ti = self.tableIndex(table) orelse return fail("binding references a table not in tables");
+        self.main.tables[ti].only = std.mem.eql(u8, only, "1");
+        if (part.len == 0) {
+            if (read.len != 0) return fail("read partition must match write partition");
+            continue;
+        }
         self.main.tables[ti].part = partIndex(self.parts, part) orelse return fail("binding references a partition that does not exist");
         if (!std.mem.eql(u8, read, part)) return fail("read partition must match write partition");
         self.main.tables[ti].read_part = self.main.tables[ti].part;

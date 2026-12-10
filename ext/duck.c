@@ -64,9 +64,9 @@ static char *duck_binding_spec(const char *db)
 	initStringInfo(&s);
 	for (i = 0; i < duck_nbindings; i++)
 	{
-		if (strcmp(duck_bindings[i].db, db) != 0 || duck_bindings[i].write_partition[0] == '\0')
+		if (strcmp(duck_bindings[i].db, db) != 0 || (duck_bindings[i].write_partition[0] == '\0' && !duck_bindings[i].only))
 			continue;
-		appendStringInfo(&s, "%s%s|%s|%s", s.len > 0 ? ";" : "", duck_bindings[i].table, duck_bindings[i].write_partition, duck_bindings[i].read_partition);
+		appendStringInfo(&s, "%s%s|%s|%s|%d", s.len > 0 ? ";" : "", duck_bindings[i].table, duck_bindings[i].write_partition, duck_bindings[i].read_partition, duck_bindings[i].only ? 1 : 0);
 	}
 	return s.data;
 }
@@ -270,6 +270,16 @@ bool duck_partition_table(const char *db, const char *table)
 	return false;
 }
 
+bool duck_table_only(const char *db, const char *table)
+{
+	int i;
+
+	for (i = 0; i < duck_nbindings; i++)
+		if (duck_bindings[i].only && strcmp(duck_bindings[i].db, db) == 0 && strcmp(duck_bindings[i].table, table) == 0)
+			return true;
+	return false;
+}
+
 static bool parse_write_pipeline(const char *write, DuckBindingCfg *b)
 {
 	const char *part;
@@ -292,7 +302,7 @@ static bool parse_write_pipeline(const char *write, DuckBindingCfg *b)
 	return valid_ident(b->write_partition);
 }
 
-static bool parse_binding_line(char *line)
+static const char *parse_binding_line(char *line)
 {
 	char *tok;
 	char *save = NULL;
@@ -300,6 +310,7 @@ static bool parse_binding_line(char *line)
 	char *name = NULL;
 	char *write = NULL;
 	char *read = NULL;
+	char *only = NULL;
 	DuckBindingCfg *b;
 
 	strtok_r(line, " \t\r\n", &save);
@@ -313,27 +324,36 @@ static bool parse_binding_line(char *line)
 			write = tok + 6;
 		else if (strncmp(tok, "read=", 5) == 0)
 			read = tok + 5;
+		else if (strncmp(tok, "only=", 5) == 0)
+			only = tok + 5;
 		else
-			return false;
+			return "unknown option";
 	}
-	if (db == NULL || name == NULL || write == NULL)
-		return false;
-	if (!valid_ident(db) || !valid_ident(name) || duck_nbindings >= DUCK_MAX_BINDINGS)
-		return false;
+	if (db == NULL || name == NULL)
+		return "db= and name= are required";
+	if (write == NULL && only == NULL)
+		return "write= or only= is required";
+	if (only != NULL && strcmp(only, "on") != 0 && strcmp(only, "off") != 0)
+		return "only= must be on or off";
+	if (!valid_ident(db) || !valid_ident(name))
+		return "db= and name= must be plain identifiers";
+	if (duck_nbindings >= DUCK_MAX_BINDINGS)
+		return "too many table lines";
 	b = &duck_bindings[duck_nbindings];
 	memset(b, 0, sizeof *b);
 	strlcpy(b->db, db, sizeof b->db);
 	strlcpy(b->table, name, sizeof b->table);
-	if (!parse_write_pipeline(write, b))
-		return false;
+	b->only = only != NULL && strcmp(only, "on") == 0;
+	if (write != NULL && !parse_write_pipeline(write, b))
+		return "write= must be appender or partition:<name>>appender";
 	if (read != NULL && strcmp(read, "default") != 0)
 	{
 		if (strncmp(read, "partition:", 10) != 0 || !valid_ident(read + 10))
-			return false;
+			return "read= must be default or partition:<name>";
 		strlcpy(b->read_partition, read + 10, sizeof b->read_partition);
 	}
 	duck_nbindings++;
-	return true;
+	return NULL;
 }
 
 static bool table_listed(const char *tables, const char *name)
@@ -365,23 +385,29 @@ static const DuckPartitionCfg *find_partition(const char *db, const char *name)
 	return NULL;
 }
 
-static bool binding_valid(const DuckBindingCfg *b, int kept)
+static const char *binding_invalid(const DuckBindingCfg *b, int kept)
 {
 	const DuckDbCfg *d = duck_db_config(b->db);
 	int j;
 
-	if (d == NULL || !table_listed(d->tables, b->table))
-		return false;
+	if (d == NULL)
+		return "the db is not in duck.databases_file";
+	if (!table_listed(d->tables, b->table))
+		return "the table is not in tables= of its db";
 	for (j = 0; j < kept; j++)
 		if (strcmp(duck_bindings[j].db, b->db) == 0 && strcmp(duck_bindings[j].table, b->table) == 0)
-			return false;
+			return "the table already has a table line";
 	if (b->write_partition[0] != '\0')
 	{
 		if (find_partition(b->db, b->write_partition) == NULL)
-			return false;
-		return strcmp(b->read_partition, b->write_partition) == 0;
+			return "the write partition does not exist";
+		if (strcmp(b->read_partition, b->write_partition) != 0)
+			return "the read partition must match the write partition";
+		return NULL;
 	}
-	return b->read_partition[0] == '\0';
+	if (b->read_partition[0] != '\0')
+		return "read=partition requires write=partition";
+	return NULL;
 }
 
 static void validate_partitioning(void)
@@ -399,14 +425,19 @@ static void validate_partitioning(void)
 	duck_npartitions = n;
 	for (i = 0, n = 0; i < duck_nbindings; i++)
 	{
-		if (binding_valid(&duck_bindings[i], n))
+		const char *why = binding_invalid(&duck_bindings[i], n);
+
+		if (why == NULL)
 			duck_bindings[n++] = duck_bindings[i];
 		else
-			ereport(WARNING, (errmsg("duck: table %s of db %s has an invalid partition configuration; skipping", duck_bindings[i].table, duck_bindings[i].db)));
+			ereport(WARNING, (errmsg("duck: table %s of db %s has an invalid configuration (%s); skipping", duck_bindings[i].table, duck_bindings[i].db, why)));
 	}
 	duck_nbindings = n;
 	if (duck_npartitions > 0 || duck_nbindings > 0)
 		ereport(LOG, (errmsg("duck: %d partitions, %d table bindings", duck_npartitions, duck_nbindings)));
+	for (i = 0; i < duck_nbindings; i++)
+		if (duck_bindings[i].only)
+			ereport(LOG, (errmsg("duck: table %s of db %s is DuckDB-only (only=on)", duck_bindings[i].table, duck_bindings[i].db)));
 }
 
 static void load_db_configs(void)
@@ -445,8 +476,10 @@ static void load_db_configs(void)
 		}
 		if (keyword_is(p, "table"))
 		{
-			if (!parse_binding_line(p))
-				ereport(WARNING, (errmsg("duck: line %d of duck.databases_file (table) is invalid; skipping", lineno)));
+			const char *why = parse_binding_line(p);
+
+			if (why != NULL)
+				ereport(WARNING, (errmsg("duck: line %d of duck.databases_file (table) is invalid: %s; skipping", lineno, why)));
 			continue;
 		}
 		if (duck_ndbs >= DUCK_MAX_DBS)
@@ -543,7 +576,7 @@ void _PG_init(void)
 	DefineCustomStringVariable("duck.sql_listen", "host:port of the SQL endpoint; empty disables it", NULL, &duck_sql_listen, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.token_file", "File containing the SQL endpoint token", NULL, &duck_token_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.group_rows", "Maximum changes per DuckDB transaction while streaming", NULL, &duck_group_rows, 1000000, 1, INT_MAX, PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.databases_file", "Configuration file for several databases, one per line: db=<name> tables=<table:writer,...> only=on|off listen=host:port", NULL, &duck_databases_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.databases_file", "Configuration file for several databases, one per line: db=<name> tables=<table:writer,...> only=on|off listen=host:port; table db=<name> name=<table> only=on makes one table DuckDB-only", NULL, &duck_databases_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.data_dir", "Directory holding the DuckDB file of each database (duck.databases_file)", NULL, &duck_data_dir, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("duck.route_reads", "Read through DuckDB; fall back to Postgres only when DuckDB cannot handle the query", NULL, &duck_route_reads, true, PGC_USERSET, 0, NULL, NULL, NULL);

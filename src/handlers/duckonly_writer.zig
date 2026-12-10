@@ -234,7 +234,7 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
         return reject(out, "partition: writing to another table from data read from a partition table is not supported yet");
     };
     const pi = repl.main.tables[ti].part orelse return reject(out, "partition: table has no partition writer");
-    if (!repl.sql_part_writes) return reject(out, "partition: writing directly to a partition table through the endpoint requires only=on for the database");
+    if (!repl.writable(repl.main.tables[ti])) return reject(out, "partition: writing directly to a partition table through the endpoint requires only=on for the database or the table");
     const table = repl.main.tables[ti].name;
     if (in_txn) return rejectFmt(out, "INSERT into table {s} cannot run inside an open transaction (BEGIN); write in autocommit mode", .{table});
     if (partread.refsPartition(repl, p.source)) return rejectFmt(out, "INSERT into table {s} cannot read from a partition table", .{table});
@@ -775,7 +775,7 @@ fn streamCsv(s: Stream) bool {
 fn ddlTouches(repl: *partmanager.Ctx, sql: []const u8) bool {
     if (createTable(sql)) return false;
     for (repl.main.tables) |mt| {
-        if (mt.part != null and sqllex.ddlTargets(sql, mt.name)) return true;
+        if (mt.part != null and repl.writable(mt) and sqllex.ddlTargets(sql, mt.name)) return true;
     }
     return false;
 }
@@ -797,7 +797,7 @@ pub fn afterDdl(pending: *Pending, in_txn: bool, conn: c.duckdb_connection, sql:
     dblock.lock();
     defer dblock.unlock();
     const repl = partmanager.g_ctx orelse return;
-    if (!repl.sql_part_writes or !ddlTouches(repl, sql)) return;
+    if (!ddlTouches(repl, sql)) return;
     if (in_txn) {
         const copy = gpa.dupe(u8, sql) catch return;
         pending.append(gpa, copy) catch gpa.free(copy);
@@ -828,7 +828,7 @@ fn fanOut(conn: c.duckdb_connection, sql: []const u8) void {
     for (repl.parts, 0..) |pc, pi| {
         var hit = false;
         for (repl.main.tables) |mt| {
-            if (mt.part == pi and sqllex.ddlTargets(sql, mt.name)) hit = true;
+            if (mt.part == pi and repl.writable(mt) and sqllex.ddlTargets(sql, mt.name)) hit = true;
         }
         if (!hit) continue;
         const files = partsink.listPartFiles(conn, pc, repl.db_dir, repl.main_path, a) catch |e| {

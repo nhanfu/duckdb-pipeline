@@ -18,6 +18,7 @@
 #include "tcop/cmdtag.h"
 #include "tcop/dest.h"
 #include "tcop/utility.h"
+#include "catalog/index.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_type_d.h"
 #include "libpq/libpq.h"
@@ -379,6 +380,68 @@ static bool duckdb_only_active(void)
 	return duck_duckdb_only && db_in_scope();
 }
 
+static bool relation_duckonly(Oid relid)
+{
+	const DuckDbCfg *d;
+	char *name;
+	bool hit;
+
+	if (replicator_session())
+		return false;
+	d = current_cfg();
+	if (d == NULL || d->only || !relation_routable(relid))
+		return false;
+	name = get_rel_name(relid);
+	if (name == NULL)
+		return false;
+	hit = duck_table_only(d->name, name);
+	pfree(name);
+	return hit;
+}
+
+static bool name_duckonly(const char *name)
+{
+	const DuckDbCfg *d;
+
+	if (replicator_session())
+		return false;
+	d = current_cfg();
+	return d != NULL && !d->only && duck_table_only(d->name, name);
+}
+
+static bool writes_duckonly(PlannedStmt *ps)
+{
+	ListCell *lc;
+	const char *only = NULL;
+	const char *other = NULL;
+
+	if (!duck_multi_db() || replicator_session())
+		return false;
+	foreach (lc, ps->resultRelations)
+	{
+		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), ps->rtable);
+
+		if (rte->rtekind != RTE_RELATION)
+			continue;
+		if (relation_duckonly(rte->relid))
+			only = get_rel_name(rte->relid);
+		else
+			other = get_rel_name(rte->relid);
+	}
+	if (only != NULL && other != NULL)
+		ereport(ERROR, (errmsg("duck: one statement cannot write to DuckDB-only table \"%s\" and Postgres table \"%s\"; write them in separate statements", only, other)));
+	if (only != NULL)
+		return true;
+	foreach (lc, ps->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_RELATION && relation_duckonly(rte->relid))
+			ereport(ERROR, (errmsg("duck: a write to a Postgres table cannot read DuckDB-only table \"%s\" because its rows are only in DuckDB", get_rel_name(rte->relid))));
+	}
+	return false;
+}
+
 static bool read_scope(void)
 {
 	const DuckDbCfg *d;
@@ -396,8 +459,9 @@ static bool read_eligible(QueryDesc *qd)
 	PlannedStmt *ps = qd->plannedstmt;
 	ListCell *lc;
 	int nrel = 0;
+	bool only = false;
 
-	if (!duck_route_reads || !read_scope() || replicator_session() || qd->operation != CMD_SELECT || qd->dest == NULL || (qd->dest->mydest != DestRemote && qd->dest->mydest != DestRemoteExecute))
+	if (!duck_route_reads || replicator_session() || qd->operation != CMD_SELECT || qd->dest == NULL || (qd->dest->mydest != DestRemote && qd->dest->mydest != DestRemoteExecute))
 		return false;
 	if (ps->rowMarks != NIL || ps->hasModifyingCTE)
 		return false;
@@ -409,12 +473,14 @@ static bool read_eligible(QueryDesc *qd)
 		{
 			if (!relation_routable(rte->relid))
 				return false;
+			if (relation_duckonly(rte->relid))
+				only = true;
 			nrel++;
 		}
 		else if (rte->rtekind == RTE_FUNCTION || rte->rtekind == RTE_TABLEFUNC)
 			return false;
 	}
-	return nrel > 0;
+	return nrel > 0 && (only || read_scope());
 }
 
 static bool deliver_rows(QueryDesc *qd, DuckResult *res)
@@ -562,17 +628,18 @@ static void exec_write(const char *sql, DuckResult *res, const char *what, bool 
 	duck_exec_or_error(sql, res, what);
 }
 
-static void route_write(QueryDesc *qd)
+static void route_write(QueryDesc *qd, bool db_only)
 {
 	DuckResult res;
 	uint64 n;
 	const char *p;
 	bool partition;
+	const char *scope = db_only ? "when duck.duckdb_only = on" : "on DuckDB-only tables";
 
 	if (qd->plannedstmt->hasReturning)
-		ereport(ERROR, (errmsg("duck: RETURNING is not supported when duck.duckdb_only = on")));
+		ereport(ERROR, (errmsg("duck: RETURNING is not supported %s", scope)));
 	if (qd->params != NULL && qd->params->numParams > 0)
-		ereport(ERROR, (errmsg("duck: statements with bind parameters are not supported when duck.duckdb_only = on")));
+		ereport(ERROR, (errmsg("duck: statements with bind parameters are not supported %s", scope)));
 
 	partition = !txn_open && !IsTransactionBlock() && insert_into_partition(qd);
 	exec_write(statement_text(qd), &res, partition ? "write to a partition table" : "write to DuckDB", partition);
@@ -596,10 +663,15 @@ static void duck_ExecutorRun(DUCK_RUN_PARAMS)
 	{
 		CmdType cmd = qd->plannedstmt->commandType;
 
-		if (duckdb_only_active() && (cmd == CMD_INSERT || cmd == CMD_UPDATE || cmd == CMD_DELETE || cmd == CMD_MERGE))
+		if (cmd == CMD_INSERT || cmd == CMD_UPDATE || cmd == CMD_DELETE || cmd == CMD_MERGE)
 		{
-			route_write(qd);
-			return;
+			bool db_only = duckdb_only_active();
+
+			if (db_only || writes_duckonly(qd->plannedstmt))
+			{
+				route_write(qd, db_only);
+				return;
+			}
 		}
 		if (read_eligible(qd) && route_read(qd))
 			return;
@@ -658,6 +730,23 @@ static bool replicated_name(const char *name)
 	return false;
 }
 
+static List *drop_object_names(Node *obj)
+{
+	List *names;
+
+	if (obj == NULL)
+		return NIL;
+	if (IsA(obj, TypeName))
+		names = ((TypeName *) obj)->names;
+	else if (IsA(obj, List))
+		names = (List *) obj;
+	else
+		return NIL;
+	if (names == NIL || !IsA(llast(names), String))
+		return NIL;
+	return names;
+}
+
 static bool rangevar_replicated(RangeVar *rv)
 {
 	return rv == NULL ? true : replicated_name(rv->relname);
@@ -682,8 +771,7 @@ static bool ddl_targets_replicated(Node *stmt)
 		case T_DropStmt:
 			foreach (lc, ((DropStmt *) stmt)->objects)
 			{
-				Node *obj = lfirst(lc);
-				List *names = IsA(obj, TypeName) ? ((TypeName *) obj)->names : (List *) obj;
+				List *names = drop_object_names(lfirst(lc));
 
 				if (names == NIL)
 					continue;
@@ -696,6 +784,89 @@ static bool ddl_targets_replicated(Node *stmt)
 		default:
 			return false;
 	}
+}
+
+static void note_ddl_target(const char *name, const char **only, const char **other)
+{
+	if (name == NULL)
+		return;
+	if (name_duckonly(name))
+		*only = name;
+	else
+		*other = name;
+}
+
+static const char *dropped_index_table(List *names)
+{
+	Oid idx = RangeVarGetRelid(makeRangeVarFromNameList(names), NoLock, true);
+	Oid rel;
+
+	if (!OidIsValid(idx))
+		return NULL;
+	rel = IndexGetRelation(idx, true);
+	return OidIsValid(rel) ? get_rel_name(rel) : NULL;
+}
+
+static void ddl_split_targets(Node *stmt, const char **only, const char **other)
+{
+	ListCell *lc;
+	DropStmt *ds;
+
+	*only = NULL;
+	*other = NULL;
+	switch (nodeTag(stmt))
+	{
+		case T_CreateStmt:
+			note_ddl_target(((CreateStmt *) stmt)->relation->relname, only, other);
+			break;
+		case T_AlterTableStmt:
+			note_ddl_target(((AlterTableStmt *) stmt)->relation->relname, only, other);
+			break;
+		case T_IndexStmt:
+			note_ddl_target(((IndexStmt *) stmt)->relation->relname, only, other);
+			break;
+		case T_RenameStmt:
+			if (((RenameStmt *) stmt)->relation != NULL)
+				note_ddl_target(((RenameStmt *) stmt)->relation->relname, only, other);
+			break;
+		case T_ViewStmt:
+			note_ddl_target(((ViewStmt *) stmt)->view->relname, only, other);
+			break;
+		case T_DropStmt:
+			ds = (DropStmt *) stmt;
+			foreach (lc, ds->objects)
+			{
+				Node *obj = lfirst(lc);
+				List *names = drop_object_names(obj);
+
+				if (names == NIL)
+					continue;
+				if (ds->removeType == OBJECT_INDEX)
+				{
+					const char *table = dropped_index_table(names);
+
+					if (table != NULL && name_duckonly(table))
+						*only = table;
+					else
+						*other = strVal(llast(names));
+				}
+				else
+					note_ddl_target(strVal(llast(names)), only, other);
+			}
+			break;
+		default:
+			break;
+	}
+}
+
+static bool rangevar_duckonly(RangeVar *rv)
+{
+	Oid relid;
+
+	if (rv == NULL)
+		return false;
+	relid = RangeVarGetRelid(rv, NoLock, true);
+	return OidIsValid(relid) && relation_duckonly(relid);
 }
 
 static bool replica_identity_stmt(Node *stmt)
@@ -1302,6 +1473,36 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 		SetQueryCompletion(qc, CMDTAG_COPY, (uint64) total);
 }
 
+static bool duckonly_table_utility(Node *stmt, QueryCompletion *qc)
+{
+	ListCell *lc;
+
+	if (IsA(stmt, CopyStmt))
+	{
+		CopyStmt *cs = (CopyStmt *) stmt;
+
+		if (!rangevar_duckonly(cs->relation))
+			return false;
+		if (!cs->is_from)
+			ereport(ERROR, (errmsg("duck: COPY TO is not supported for DuckDB-only table \"%s\"; read it with SELECT", cs->relation->relname)));
+		if (!copy_stmt_routable(cs))
+			ereport(ERROR, (errmsg("duck: COPY into DuckDB-only table \"%s\" only supports FROM STDIN with FORMAT binary or csv", cs->relation->relname)));
+		copy_from_duckdb(cs, qc);
+		return true;
+	}
+	if (IsA(stmt, TruncateStmt))
+	{
+		foreach (lc, ((TruncateStmt *) stmt)->relations)
+		{
+			RangeVar *rv = lfirst_node(RangeVar, lc);
+
+			if (rangevar_duckonly(rv))
+				ereport(ERROR, (errmsg("duck: TRUNCATE is not supported for DuckDB-only table \"%s\"; use DELETE", rv->relname)));
+		}
+	}
+	return false;
+}
+
 static const char *serial_duck_type(const char *name)
 {
 	if (pg_strcasecmp(name, "serial") == 0 || pg_strcasecmp(name, "serial4") == 0)
@@ -1376,17 +1577,38 @@ static void run_utility(PlannedStmt *pstmt, const char *queryString, bool readOn
 
 static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
 {
-	bool ddl = duckdb_only_active() && ddl_statement(pstmt->utilityStmt) && !replica_identity_stmt(pstmt->utilityStmt);
-
-	if (duckdb_only_active() && nodeTag(pstmt->utilityStmt) == T_CopyStmt && copy_stmt_routable((CopyStmt *) pstmt->utilityStmt))
-	{
-		copy_from_duckdb((CopyStmt *) pstmt->utilityStmt, qc);
-		return;
-	}
-	if (duckdb_only_active() && !ddl && !utility_allowed(pstmt->utilityStmt) && !replica_identity_stmt(pstmt->utilityStmt))
-		ereport(ERROR, (errmsg("duck: this statement writes data but duck.duckdb_only = on only allows INSERT/UPDATE/DELETE and DDL")));
+	Node *stmt = pstmt->utilityStmt;
+	bool db_only = duckdb_only_active();
+	bool schema_ddl = ddl_statement(stmt) && !replica_identity_stmt(stmt);
+	bool table_ddl = false;
+	bool ddl;
 	char *repl_sql = NULL;
 	List *repl_seqs = NIL;
+
+	if (!db_only && duck_multi_db() && !replicator_session())
+	{
+		if (schema_ddl)
+		{
+			const char *only_t;
+			const char *other_t;
+
+			ddl_split_targets(stmt, &only_t, &other_t);
+			if (only_t != NULL && other_t != NULL)
+				ereport(ERROR, (errmsg("duck: DDL cannot change DuckDB-only table \"%s\" together with table \"%s\"; run separate statements", only_t, other_t)));
+			table_ddl = only_t != NULL;
+		}
+		if (duckonly_table_utility(stmt, qc))
+			return;
+	}
+	ddl = (db_only || table_ddl) && schema_ddl;
+
+	if (db_only && nodeTag(stmt) == T_CopyStmt && copy_stmt_routable((CopyStmt *) stmt))
+	{
+		copy_from_duckdb((CopyStmt *) stmt, qc);
+		return;
+	}
+	if (db_only && !ddl && !utility_allowed(stmt) && !replica_identity_stmt(stmt))
+		ereport(ERROR, (errmsg("duck: this statement writes data but duck.duckdb_only = on only allows INSERT/UPDATE/DELETE and DDL")));
 
 	if (ddl)
 	{
@@ -1401,7 +1623,7 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 			duck_exec_or_error((char *) lfirst(sc), &res, "create a sequence in DuckDB");
 		duck_exec_or_error(sql, &res, "apply DDL to DuckDB");
 	}
-	if (!duckdb_only_active() && ddl_statement(pstmt->utilityStmt) && !replica_identity_stmt(pstmt->utilityStmt) && ddl_targets_replicated(pstmt->utilityStmt))
+	if (!db_only && !table_ddl && schema_ddl && ddl_targets_replicated(stmt))
 		repl_sql = duck_ddl_text(stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len), pstmt->utilityStmt, pstmt->stmt_location, &repl_seqs);
 	run_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 	if (repl_sql != NULL)
