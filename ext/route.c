@@ -9,6 +9,7 @@
 #include "executor/tuptable.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
+#include "nodes/params.h"
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "nodes/miscnodes.h"
@@ -345,6 +346,87 @@ static char *statement_text(QueryDesc *qd)
 	return stmt_slice(qd->sourceText, qd->plannedstmt->stmt_location, qd->plannedstmt->stmt_len);
 }
 
+static void append_param(StringInfo buf, ParamListInfo params, int n)
+{
+	ParamExternData workspace;
+	ParamExternData *pv = params->paramFetch != NULL ? params->paramFetch(params, n, false, &workspace) : &params->params[n - 1];
+	Oid typoutput;
+	bool typisvarlena;
+	char *text;
+	const char *q;
+
+	if (pv->isnull)
+	{
+		appendStringInfoString(buf, "NULL");
+		return;
+	}
+	if (pv->ptype == BOOLOID)
+	{
+		appendStringInfoString(buf, DatumGetBool(pv->value) ? "TRUE" : "FALSE");
+		return;
+	}
+	getTypeOutputInfo(pv->ptype, &typoutput, &typisvarlena);
+	text = OidOutputFunctionCall(typoutput, pv->value);
+	appendStringInfoChar(buf, '\'');
+	for (q = text; *q != '\0'; q++)
+	{
+		if (*q == '\'')
+			appendStringInfoChar(buf, '\'');
+		appendStringInfoChar(buf, *q);
+	}
+	appendStringInfoChar(buf, '\'');
+	pfree(text);
+}
+
+static char *bound_text(QueryDesc *qd)
+{
+	const char *sql = statement_text(qd);
+	ParamListInfo params = qd->params;
+	StringInfoData buf;
+	const char *p = sql;
+
+	if (params == NULL || params->numParams == 0)
+		return pstrdup(sql);
+	initStringInfo(&buf);
+	while (*p != '\0')
+	{
+		if (*p == '\'' || *p == '"')
+		{
+			char quote = *p++;
+
+			appendStringInfoChar(&buf, quote);
+			while (*p != '\0')
+			{
+				char c = *p++;
+
+				appendStringInfoChar(&buf, c);
+				if (c == quote)
+				{
+					if (*p == quote)
+						appendStringInfoChar(&buf, *p++);
+					else
+						break;
+				}
+			}
+			continue;
+		}
+		if (*p == '$' && p[1] >= '0' && p[1] <= '9')
+		{
+			int n = 0;
+
+			p++;
+			while (*p >= '0' && *p <= '9')
+				n = n * 10 + (*p++ - '0');
+			if (n < 1 || n > params->numParams)
+				ereport(ERROR, (errmsg("duck: parameter $%d has no value", n)));
+			append_param(&buf, params, n);
+			continue;
+		}
+		appendStringInfoChar(&buf, *p++);
+	}
+	return buf.data;
+}
+
 static bool db_in_scope(void)
 {
 	char *db;
@@ -568,7 +650,9 @@ static bool route_read(QueryDesc *qd)
 	char err[512] = "";
 	int rc;
 
-	rc = endpoint_exec(statement_text(qd), &res, err, sizeof err);
+	char *sql = bound_text(qd);
+
+	rc = endpoint_exec(sql, &res, err, sizeof err);
 	if (rc == 1 && strncmp(err, "partition: ", 11) == 0)
 		ereport(ERROR, (errmsg("duck: reading the partition table was rejected: %s", err + 11)));
 	if (txn_open && rc != 0)
@@ -638,11 +722,9 @@ static void route_write(QueryDesc *qd, bool db_only)
 
 	if (qd->plannedstmt->hasReturning)
 		ereport(ERROR, (errmsg("duck: RETURNING is not supported %s", scope)));
-	if (qd->params != NULL && qd->params->numParams > 0)
-		ereport(ERROR, (errmsg("duck: statements with bind parameters are not supported %s", scope)));
 
 	partition = !txn_open && !IsTransactionBlock() && insert_into_partition(qd);
-	exec_write(statement_text(qd), &res, partition ? "write to a partition table" : "write to DuckDB", partition);
+	exec_write(bound_text(qd), &res, partition ? "write to a partition table" : "write to DuckDB", partition);
 
 	p = strrchr(res.tag, ' ');
 	n = p != NULL ? strtoull(p + 1, NULL, 10) : 0;
