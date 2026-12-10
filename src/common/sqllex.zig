@@ -63,6 +63,17 @@ pub const Lexer = struct {
     }
 };
 
+pub fn hasReturning(sql: []const u8) bool {
+    var lx: Lexer = .{ .sql = sql };
+    var depth: usize = 0;
+    while (lx.next()) |t| {
+        if (sym(t, "(")) depth += 1;
+        if (sym(t, ")") and depth > 0) depth -= 1;
+        if (depth == 0 and kw(t, "RETURNING")) return true;
+    }
+    return false;
+}
+
 pub fn kw(t: Tok, word: []const u8) bool {
     return t.word and !t.quoted and std.ascii.eqlIgnoreCase(t.text, word);
 }

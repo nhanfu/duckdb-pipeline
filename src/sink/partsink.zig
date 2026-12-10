@@ -790,6 +790,7 @@ pub fn lruOf(open: *OpenParts, pi: usize, idle_only: bool) Lru {
     while (it.next()) |pp| {
         if (pp.*.cfg != pi) continue;
         out.count += 1;
+        if (pp.*.pins > 0) continue;
         if (idle_only and pp.*.in_group) continue;
         if (out.victim == null or pp.*.last_used < out.victim.?.last_used) out.victim = pp.*;
     }

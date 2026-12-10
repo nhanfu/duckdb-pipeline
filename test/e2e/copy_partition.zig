@@ -7,7 +7,7 @@ fn pipeRow(a: std.mem.Allocator, s: []const u8) ![]const u8 {
     return std.mem.replaceOwned(u8, a, s, "\t", "|");
 }
 
-test "COPY into a partition table routes each test_id to its file, rejects COPY in a transaction, and reads match Postgres" {
+test "COPY into a partition table routes each test_id to its file, ROLLBACK undoes COPY in a transaction, and reads match Postgres" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -45,10 +45,9 @@ test "COPY into a partition table routes each test_id to its file, rejects COPY 
     const tag_csv = try c.psqlRaw(db, try std.fmt.allocPrint(a, "\\copy readings (test_id, seq, v, note) FROM '{s}' (FORMAT csv, HEADER true)", .{csv}));
     try cl.expect(std.mem.eql(u8, tag_csv, "COPY 40"), "CSV COPY tag was '{s}'", .{tag_csv});
 
-    const script = try c.writeWork("tx_copy.sql", try std.fmt.allocPrint(a, "BEGIN;\n\\copy readings (test_id, seq, v, note) FROM '{s}' (FORMAT binary)\nCOMMIT;\n", .{bin}));
+    const script = try c.writeWork("tx_copy.sql", try std.fmt.allocPrint(a, "BEGIN;\n\\copy readings (test_id, seq, v, note) FROM '{s}' (FORMAT binary)\nROLLBACK;\n", .{bin}));
     const tx = try c.psqlFileOutcome(db, script);
-    try cl.expect(!tx.ok, "COPY inside BEGIN into a partition table was not rejected", .{});
-    try cl.expect(std.mem.indexOf(u8, tx.err, "partition: ") != null and std.mem.indexOf(u8, tx.err, "BEGIN") != null, "COPY inside BEGIN rejected for the wrong reason: {s}", .{tx.err});
+    try cl.expect(tx.ok, "COPY inside BEGIN into a partition table failed: {s}", .{tx.err});
 
     try expectScalar(&c, "SELECT count(*), sum(seq) FROM readings WHERE test_id = 1", "31\t3466");
     try expectScalar(&c, "SELECT count(*), sum(seq) FROM readings WHERE test_id = 2", "31\t4866");

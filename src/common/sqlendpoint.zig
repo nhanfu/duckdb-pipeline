@@ -1,7 +1,7 @@
 const std = @import("std");
 const c = @import("c");
-const dblock = @import("dblock.zig");
 const partmanager = @import("partmanager.zig");
+const sqllex = @import("sqllex.zig");
 const handlers = @import("../handlers/handlers.zig");
 
 const gpa = std.heap.c_allocator;
@@ -13,6 +13,7 @@ const Session = struct {
     conn: c.duckdb_connection,
     in_txn: bool = false,
     pending_ddl: handlers.Pending = .empty,
+    parts: handlers.PartTxns = .{},
 };
 
 pub const Config = struct {
@@ -35,10 +36,24 @@ pub fn start(cfg: Config) void {
     const host = std.fmt.allocPrintSentinel(gpa, "{s}", .{cfg.host}, 0) catch fatal("out of memory");
     if (c.inet_pton(c.AF_INET, host.ptr, &addr.sin_addr) != 1) fatal("invalid host");
     if (c.bind(lfd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_in)) != 0) fatal("cannot bind the SQL port");
-    if (c.listen(lfd, 16) != 0) fatal("cannot listen");
+    if (c.listen(lfd, c.SOMAXCONN) != 0) fatal("cannot listen");
+    var all: c.sigset_t = undefined;
+    var old: c.sigset_t = undefined;
+    _ = c.sigfillset(&all);
+    _ = c.pthread_sigmask(c.SIG_BLOCK, &all, &old);
+    defer _ = c.pthread_sigmask(c.SIG_SETMASK, &old, null);
     var tid: c.pthread_t = undefined;
     if (c.pthread_create(&tid, null, acceptLoop, @ptrFromInt(@as(usize, @intCast(lfd)))) != 0) fatal("cannot create listener thread");
     _ = c.pthread_detach(tid);
+}
+
+fn interrupted() bool {
+    return std.c._errno().* == @backingInt(std.c.E.INTR);
+}
+
+fn pause(ms: c_long) void {
+    var ts = c.struct_timespec{ .tv_sec = 0, .tv_nsec = ms * 1_000_000 };
+    _ = c.nanosleep(&ts, null);
 }
 
 fn fatal(msg: []const u8) noreturn {
@@ -50,9 +65,17 @@ fn acceptLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     const lfd: c_int = @intCast(@intFromPtr(arg));
     while (true) {
         const cfd = c.accept(lfd, null, null);
-        if (cfd < 0) continue;
+        if (cfd < 0) {
+            if (!interrupted()) {
+                std.debug.print("duck: SQL endpoint accept failed (errno {d}), retrying\n", .{std.c._errno().*});
+                pause(100);
+            }
+            continue;
+        }
         var tid: c.pthread_t = undefined;
         if (c.pthread_create(&tid, null, clientMain, @ptrFromInt(@as(usize, @intCast(cfd)))) != 0) {
+            std.debug.print("duck: SQL endpoint cannot start a session thread\n", .{});
+            _ = sendFrame(cfd, 'E', "the SQL endpoint cannot start a session thread");
             _ = c.close(cfd);
             continue;
         }
@@ -65,6 +88,7 @@ fn readAll(fd: c_int, buf: []u8) bool {
     var off: usize = 0;
     while (off < buf.len) {
         const n = c.recv(fd, @ptrCast(buf.ptr + off), buf.len - off, 0);
+        if (n < 0 and interrupted()) continue;
         if (n <= 0) return false;
         off += @intCast(n);
     }
@@ -74,7 +98,8 @@ fn readAll(fd: c_int, buf: []u8) bool {
 pub fn writeAll(fd: c_int, buf: []const u8) bool {
     var off: usize = 0;
     while (off < buf.len) {
-        const n = c.send(fd, @ptrCast(buf.ptr + off), buf.len - off, 0);
+        const n = c.send(fd, @ptrCast(buf.ptr + off), buf.len - off, c.MSG_NOSIGNAL);
+        if (n < 0 and interrupted()) continue;
         if (n <= 0) return false;
         off += @intCast(n);
     }
@@ -95,6 +120,7 @@ pub const Request = struct {
     a: std.mem.Allocator,
     in_txn: bool,
     ctx: *partmanager.Ctx,
+    parts: *handlers.PartTxns,
 };
 
 pub const Out = struct {
@@ -128,35 +154,37 @@ fn clientMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     defer _ = c.close(fd);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
+    if (!authenticate(fd, arena.allocator())) return null;
     var sess: Session = .{ .conn = undefined };
-    dblock.lock();
-    const opened = c.duckdb_connect(g_db, &sess.conn);
-    dblock.unlock();
-    if (opened != c.DuckDBSuccess) return null;
+    if (c.duckdb_connect(g_db, &sess.conn) != c.DuckDBSuccess) {
+        _ = sendFrame(fd, 'E', "cannot open a DuckDB connection");
+        return null;
+    }
     defer {
-        dblock.lock();
+        handlers.finishPartTxns(&sess.parts, false);
         if (sess.in_txn) {
             var r: c.duckdb_result = undefined;
             _ = c.duckdb_query(sess.conn, "ROLLBACK", &r);
             c.duckdb_destroy_result(&r);
         }
         c.duckdb_disconnect(&sess.conn);
-        dblock.unlock();
         handlers.dropPending(&sess.pending_ddl);
         sess.pending_ddl.deinit(gpa);
     }
+    if (!sendFrame(fd, 'O', "")) return null;
     serve(fd, &arena, &sess) catch {};
     return null;
 }
 
+fn authenticate(fd: c_int, a: std.mem.Allocator) bool {
+    const auth = recvFrame(fd, a) catch return false;
+    if (auth.kind == 'A' and std.mem.eql(u8, auth.payload, g_token)) return true;
+    _ = sendFrame(fd, 'E', "authentication failed");
+    return false;
+}
+
 fn serve(fd: c_int, arena: *std.heap.ArenaAllocator, sess: *Session) !void {
     const a = arena.allocator();
-    const auth = try recvFrame(fd, a);
-    if (auth.kind != 'A' or !std.mem.eql(u8, auth.payload, g_token)) {
-        _ = sendFrame(fd, 'E', "authentication failed");
-        return;
-    }
-    if (!sendFrame(fd, 'O', "")) return;
     while (true) {
         _ = arena.reset(.retain_capacity);
         const req = try recvFrame(fd, a);
@@ -206,21 +234,30 @@ pub fn anyOf(w: []const u8, words: []const []const u8) bool {
 }
 
 fn runSql(conn: c.duckdb_connection, zsql: [:0]const u8, r: *c.duckdb_result) c.duckdb_state {
-    dblock.lock();
-    defer dblock.unlock();
     return c.duckdb_query(conn, zsql.ptr, r);
 }
 
 fn control(fd: c_int, sess: *Session, duck_sql: [:0]const u8, tag: []const u8, begin: bool) bool {
+    const commit = std.mem.eql(u8, tag, "COMMIT");
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
+    if (!begin) {
+        if (handlers.partTxnError(&sess.parts, commit)) |msg| {
+            var rb: c.duckdb_result = undefined;
+            _ = c.duckdb_query(sess.conn, "ROLLBACK", &rb);
+            c.duckdb_destroy_result(&rb);
+            sess.in_txn = false;
+            handlers.dropPending(&sess.pending_ddl);
+            return sendFrame(fd, 'E', msg);
+        }
+    }
     if (runSql(sess.conn, duck_sql, &r) != c.DuckDBSuccess) {
         sess.in_txn = false;
         handlers.dropPending(&sess.pending_ddl);
         return sendFrame(fd, 'E', std.mem.span(c.duckdb_result_error(&r)));
     }
     sess.in_txn = begin;
-    if (std.mem.eql(u8, tag, "COMMIT")) handlers.flushPending(&sess.pending_ddl, sess.conn) else handlers.dropPending(&sess.pending_ddl);
+    if (commit) handlers.flushPending(&sess.pending_ddl, sess.conn) else handlers.dropPending(&sess.pending_ddl);
     return sendFrame(fd, 'C', tag);
 }
 
@@ -240,7 +277,7 @@ fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool 
         return control(fd, sess, "ROLLBACK", "ROLLBACK", false);
     }
     if (anyOf(w, &.{ "SAVEPOINT", "RELEASE" })) return sendFrame(fd, 'E', "SAVEPOINT is not supported through the SQL endpoint");
-    if (handlers.serve(fd, sess.conn, sql, a, sess.in_txn)) |keep| return keep;
+    if (handlers.serve(fd, sess.conn, sql, a, sess.in_txn, &sess.parts)) |keep| return keep;
 
     const zsql = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return false;
     var r: c.duckdb_result = undefined;
@@ -251,33 +288,60 @@ fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool 
 
     const dml = std.ascii.eqlIgnoreCase(w, "INSERT") or std.ascii.eqlIgnoreCase(w, "UPDATE") or std.ascii.eqlIgnoreCase(w, "DELETE") or std.ascii.eqlIgnoreCase(w, "COPY");
     const ncols = c.duckdb_column_count(&r);
+    const returning = dml and sqllex.hasReturning(sql);
     if (ncols > 0 and !dml) return sendRows(.{ .fd = fd, .a = a }, &r);
 
-    const changed: u64 = @intCast(c.duckdb_rows_changed(&r));
+    const changed: u64 = if (returning) @intCast(c.duckdb_row_count(&r)) else @intCast(c.duckdb_rows_changed(&r));
     var tag_buf: [64]u8 = undefined;
     const tag = blk: {
-        if (std.ascii.eqlIgnoreCase(w, "INSERT")) break :blk std.fmt.bufPrint(&tag_buf, "INSERT 0 {d}", .{changed}) catch "INSERT";
-        if (std.ascii.eqlIgnoreCase(w, "UPDATE")) break :blk std.fmt.bufPrint(&tag_buf, "UPDATE {d}", .{changed}) catch "UPDATE";
-        if (std.ascii.eqlIgnoreCase(w, "DELETE")) break :blk std.fmt.bufPrint(&tag_buf, "DELETE {d}", .{changed}) catch "DELETE";
+        if (anyOf(w, &.{ "INSERT", "UPDATE", "DELETE" })) break :blk dmlTag(&tag_buf, w, changed);
         if (std.ascii.eqlIgnoreCase(w, "COPY")) break :blk std.fmt.bufPrint(&tag_buf, "COPY {d}", .{changed}) catch "COPY";
         break :blk std.ascii.upperString(&tag_buf, w);
     };
+    if (returning) return sendRowsTag(.{ .fd = fd, .a = a }, &r, tag);
     return sendFrame(fd, 'C', tag);
 }
 
-pub fn sendRows(out: Out, r: *c.duckdb_result) bool {
-    const ncols = c.duckdb_column_count(r);
-    // TIMESTAMPTZ is not read correctly through the C API (returns 0 or NULL), so report an error instead of a wrong value.
-    var i: c.idx_t = 0;
-    while (i < ncols) : (i += 1) {
-        if (c.duckdb_column_type(r, i) == c.DUCKDB_TYPE_TIMESTAMP_TZ)
-            return out.frame('E', "TIMESTAMPTZ columns are not supported through the endpoint yet; use epoch_us(column) or CAST to TIMESTAMP");
-    }
-    return sendResult(out, r, ncols, c.duckdb_row_count(r));
+pub fn dmlTag(buf: []u8, w: []const u8, n: u64) []const u8 {
+    if (std.ascii.eqlIgnoreCase(w, "INSERT")) return std.fmt.bufPrint(buf, "INSERT 0 {d}", .{n}) catch "INSERT";
+    if (std.ascii.eqlIgnoreCase(w, "UPDATE")) return std.fmt.bufPrint(buf, "UPDATE {d}", .{n}) catch "UPDATE";
+    return std.fmt.bufPrint(buf, "DELETE {d}", .{n}) catch "DELETE";
 }
 
-fn sendResult(out: Out, r: *c.duckdb_result, ncols: c.idx_t, rows: c.idx_t) bool {
+fn timestamptzError(out: Out, r: *c.duckdb_result) bool {
+    if (!hasTimestamptz(r)) return false;
+    _ = out.frame('E', "TIMESTAMPTZ columns are not supported through the endpoint yet; use epoch_us(column) or CAST to TIMESTAMP");
+    return true;
+}
+
+pub fn sendRowsTag(out: Out, r: *c.duckdb_result, tag: []const u8) bool {
+    if (timestamptzError(out, r)) return true;
+    if (!sendHeader(out, r)) return false;
+    if (!sendRowFrames(out, r)) return false;
+    return out.frame('C', tag);
+}
+
+pub fn sendRows(out: Out, r: *c.duckdb_result) bool {
+    if (timestamptzError(out, r)) return true;
+    var tag_buf: [64]u8 = undefined;
+    const tag = std.fmt.bufPrint(&tag_buf, "SELECT {d}", .{c.duckdb_row_count(r)}) catch "SELECT";
+    if (!sendHeader(out, r)) return false;
+    if (!sendRowFrames(out, r)) return false;
+    return out.frame('C', tag);
+}
+
+pub fn hasTimestamptz(r: *c.duckdb_result) bool {
+    const ncols = c.duckdb_column_count(r);
+    var i: c.idx_t = 0;
+    while (i < ncols) : (i += 1) {
+        if (c.duckdb_column_type(r, i) == c.DUCKDB_TYPE_TIMESTAMP_TZ) return true;
+    }
+    return false;
+}
+
+pub fn sendHeader(out: Out, r: *c.duckdb_result) bool {
     const a = out.a;
+    const ncols = c.duckdb_column_count(r);
     var hdr: std.ArrayList(u8) = .empty;
     hdr.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(ncols)))) catch return false;
     var col: c.idx_t = 0;
@@ -289,7 +353,14 @@ fn sendResult(out: Out, r: *c.duckdb_result, ncols: c.idx_t, rows: c.idx_t) bool
         hdr.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(name.len)))) catch return false;
         hdr.appendSlice(a, name) catch return false;
     }
-    if (!out.frame('H', hdr.items)) return false;
+    return out.frame('H', hdr.items);
+}
+
+pub fn sendRowFrames(out: Out, r: *c.duckdb_result) bool {
+    const a = out.a;
+    const ncols = c.duckdb_column_count(r);
+    const rows = c.duckdb_row_count(r);
+    var col: c.idx_t = 0;
     var row: c.idx_t = 0;
     while (row < rows) : (row += 1) {
         var payload: std.ArrayList(u8) = .empty;
@@ -309,7 +380,5 @@ fn sendResult(out: Out, r: *c.duckdb_result, ncols: c.idx_t, rows: c.idx_t) bool
         }
         if (!out.frame('R', payload.items)) return false;
     }
-    var tag_buf: [64]u8 = undefined;
-    const tag = std.fmt.bufPrint(&tag_buf, "SELECT {d}", .{rows}) catch "SELECT";
-    return out.frame('C', tag);
+    return true;
 }

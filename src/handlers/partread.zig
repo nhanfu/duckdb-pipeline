@@ -349,6 +349,24 @@ fn scratchPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, pi: usize, keys: []
     return runOn(out, sc, sql);
 }
 
+pub const Pinned = union(enum) { ok: struct { pi: usize, keys: []const []const u8 }, err: []const u8 };
+
+pub fn pinnedKeys(repl: *partmanager.Ctx, conn: c.duckdb_connection, select_sql: []const u8, a: std.mem.Allocator) Pinned {
+    const json = serialize(conn, select_sql, a) orelse return .{ .err = "partition: cannot parse the statement" };
+    const root = std.json.parseFromSliceLeaky(Value, a, json, .{}) catch return .{ .err = "partition: cannot read the syntax tree" };
+    if (field(root, "error")) |e| if (e == .bool and e.bool) {
+        return .{ .err = std.fmt.allocPrint(a, "partition: cannot parse the WHERE clause ({s})", .{str(field(root, "error_message"))}) catch "partition: cannot parse the WHERE clause" };
+    };
+    var st: Scan = .{ .a = a, .repl = repl };
+    walk(&st, field(root, "statements") orelse return .{ .err = "partition: cannot read the syntax tree" });
+    if (st.err) |e| return .{ .err = e };
+    if (st.refs.items.len == 0) return .{ .err = "partition: the statement does not reference a partition table" };
+    if (st.keys.items.len > max_keys) return .{ .err = std.fmt.allocPrint(a, "partition: at most {d} key values per statement", .{max_keys}) catch "partition: too many key values" };
+    const pi = repl.main.tables[st.refs.items[0]].read_part.?;
+    for (st.refs.items) |ti| if (repl.main.tables[ti].read_part.? != pi) return .{ .err = "partition: a statement can only use tables of the same partition" };
+    return .{ .ok = .{ .pi = pi, .keys = st.keys.items } };
+}
+
 pub fn read(req: sqlendpoint.Request, w: []const u8) bool {
     const repl = req.ctx;
     const out = req.out;

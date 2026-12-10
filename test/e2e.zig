@@ -49,4 +49,7 @@ test {
     _ = @import("e2e/partition_three_tables.zig");
     _ = @import("e2e/partition_keyless.zig");
     _ = @import("e2e/duckonly_bind_params.zig");
+    _ = @import("e2e/endpoint_concurrent_sessions.zig");
+    _ = @import("e2e/duckonly_returning.zig");
+    _ = @import("e2e/partition_txn_dml.zig");
 }

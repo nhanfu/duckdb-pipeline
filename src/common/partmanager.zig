@@ -65,6 +65,7 @@ pub const PartSink = struct {
     lsn: u64 = 0,
     in_group: bool = false,
     last_used: u64 = 0,
+    pins: usize = 0,
 };
 
 pub fn validKey(v: []const u8) bool {
@@ -195,13 +196,32 @@ pub fn dropPart(open: *OpenParts, ps: *PartSink) void {
 }
 
 pub fn releaseIdle(open: *OpenParts, ps: *PartSink) bool {
-    if (ps.in_group) return false;
+    if (ps.in_group or ps.pins > 0) return false;
     dropPart(open, ps);
     return true;
 }
 
 pub fn closeAll(open: *OpenParts) void {
+    var keep: std.ArrayList(*PartSink) = .empty;
+    defer keep.deinit(gpa);
     var it = open.valueIterator();
-    while (it.next()) |pp| closePartHandles(pp.*);
+    while (it.next()) |pp| {
+        const ps = pp.*;
+        if (ps.pins == 0) {
+            closePartHandles(ps);
+            continue;
+        }
+        if (ps.sink.app_table != null) _ = c.duckdb_appender_destroy(&ps.sink.app);
+        ps.sink.app_table = null;
+        if (ps.in_group) {
+            var r: c.duckdb_result = undefined;
+            _ = c.duckdb_query(ps.sink.db, "ROLLBACK", &r);
+            c.duckdb_destroy_result(&r);
+            ps.in_group = false;
+        }
+        releaseTables(ps);
+        keep.append(gpa, ps) catch closePartHandles(ps);
+    }
     open.clearRetainingCapacity();
+    for (keep.items) |ps| open.put(gpa, ps.id, ps) catch closePartHandles(ps);
 }

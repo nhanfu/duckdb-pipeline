@@ -18,9 +18,16 @@ const insert_batch_rows: usize = 1000;
 const src_table = "temp.main.__duck_part_src";
 const stage_table = "temp.main.__duck_part_stage";
 
-const MainCol = struct { name: []const u8, type_name: []const u8, default: ?[]const u8 };
+pub const MainCol = struct { name: []const u8, type_name: []const u8, default: ?[]const u8 };
 
-const Parsed = struct { table: []const u8, cols: ?[]const []const u8, source: []const u8 };
+const Parsed = struct { table: []const u8, cols: ?[]const []const u8, source: []const u8, returning: ?[]const u8 = null };
+
+pub const PartTxn = struct { ps: *PartSink, conn: c.duckdb_connection };
+
+pub const PartTxns = struct {
+    list: std.ArrayList(PartTxn) = .empty,
+    failed: bool = false,
+};
 
 const Toks = struct {
     lx: sqllex.Lexer,
@@ -128,6 +135,8 @@ fn parseInsert(sql: []const u8, a: std.mem.Allocator, why: *[]const u8) ?Parsed 
         return null;
     }
     const start = @intFromPtr(first.text.ptr) - @intFromPtr(sql.ptr);
+    var end: usize = sql.len;
+    var returning: ?[]const u8 = null;
     var depth: usize = 0;
     var prev: ?Tok = null;
     var j = i;
@@ -148,20 +157,24 @@ fn parseInsert(sql: []const u8, a: std.mem.Allocator, why: *[]const u8) ?Parsed 
             return null;
         };
         if (depth != 0) continue;
-        if (sqllex.kw(t, "RETURNING")) {
-            why.* = "partition: RETURNING is not supported on partition tables";
-            return null;
+        if (sqllex.kw(t, "RETURNING") and returning == null) {
+            end = @intFromPtr(t.text.ptr) - @intFromPtr(sql.ptr);
+            returning = std.mem.trim(u8, sql[end + t.text.len ..], " \t\r\n;");
+            if (returning.?.len == 0) {
+                why.* = "partition: RETURNING needs a column list";
+                return null;
+            }
         }
         if (sqllex.kw(t, "CONFLICT")) if (prev) |pv| if (sqllex.kw(pv, "ON")) {
             why.* = "partition: ON CONFLICT is not supported on partition tables";
             return null;
         };
     }
-    const source = std.mem.trimEnd(u8, sql[start..], " \t\r\n;");
-    return .{ .table = name.text, .cols = cols, .source = source };
+    const source = std.mem.trimEnd(u8, sql[start..end], " \t\r\n;");
+    return .{ .table = name.text, .cols = cols, .source = source, .returning = returning };
 }
 
-fn mainColumns(conn: c.duckdb_connection, table: []const u8, a: std.mem.Allocator) ?[]MainCol {
+pub fn mainColumns(conn: c.duckdb_connection, table: []const u8, a: std.mem.Allocator) ?[]MainCol {
     const q = std.fmt.allocPrintSentinel(a, "SELECT column_name, data_type, column_default FROM information_schema.columns WHERE table_catalog = current_database() AND table_schema = 'main' AND table_name = '{s}' ORDER BY ordinal_position", .{table}, 0) catch return null;
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
@@ -185,7 +198,7 @@ fn valueText(r: *c.duckdb_result, col: usize, row: usize, a: std.mem.Allocator) 
     return a.dupe(u8, std.mem.span(v)) catch null;
 }
 
-fn scalarText(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) ?[]const u8 {
+pub fn scalarText(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) ?[]const u8 {
     const z = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return null;
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
@@ -194,7 +207,7 @@ fn scalarText(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) 
     return valueText(&r, 0, 0, a);
 }
 
-fn qi(a: std.mem.Allocator, name: []const u8) []const u8 {
+pub fn qi(a: std.mem.Allocator, name: []const u8) []const u8 {
     const esc = std.mem.replaceOwned(u8, a, name, "\"", "\"\"") catch return name;
     return std.fmt.allocPrint(a, "\"{s}\"", .{esc}) catch name;
 }
@@ -220,10 +233,73 @@ fn snapshotDone(conn: c.duckdb_connection, a: std.mem.Allocator) bool {
 }
 
 pub fn handle(req: sqlendpoint.Request) bool {
-    return insert(req.out, req.conn, req.sql, req.a, req.in_txn, req.ctx);
+    return insert(req.out, req.conn, req.sql, req.a, if (req.in_txn) req.parts else null, req.ctx);
 }
 
-fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator, in_txn: bool, repl: *partmanager.Ctx) bool {
+pub fn txnConn(parts: *PartTxns, ps: *PartSink) ?c.duckdb_connection {
+    for (parts.list.items) |pt| if (pt.ps == ps) return pt.conn;
+    var conn: c.duckdb_connection = null;
+    if (c.duckdb_connect(ps.database, &conn) != c.DuckDBSuccess) return null;
+    var r: c.duckdb_result = undefined;
+    const ok = c.duckdb_query(conn, "BEGIN TRANSACTION", &r) == c.DuckDBSuccess;
+    c.duckdb_destroy_result(&r);
+    if (!ok) {
+        c.duckdb_disconnect(&conn);
+        return null;
+    }
+    parts.list.append(gpa, .{ .ps = ps, .conn = conn }) catch {
+        c.duckdb_disconnect(&conn);
+        return null;
+    };
+    ps.pins += 1;
+    return conn;
+}
+
+threadlocal var t_txn_msg: [1024]u8 = undefined;
+
+fn endTxns(parts: *PartTxns, commit: bool) ?[]const u8 {
+    var msg: ?[]const u8 = if (commit and parts.failed) "partition: an earlier write to a partition file failed in this transaction; nothing was committed" else null;
+    var done: std.ArrayList(u8) = .empty;
+    defer done.deinit(gpa);
+    for (parts.list.items) |*pt| {
+        const do_commit = commit and msg == null;
+        var r: c.duckdb_result = undefined;
+        const ok = c.duckdb_query(pt.conn, if (do_commit) "COMMIT" else "ROLLBACK", &r) == c.DuckDBSuccess;
+        if (do_commit and !ok) {
+            msg = std.fmt.bufPrint(&t_txn_msg, "partition: commit of file {s} failed: {s}; files already committed: [{s}]", .{ pt.ps.path, std.mem.span(c.duckdb_result_error(&r)), done.items }) catch "partition: commit of a partition file failed";
+        } else if (do_commit) {
+            if (done.items.len > 0) done.appendSlice(gpa, ", ") catch {};
+            done.appendSlice(gpa, pt.ps.path) catch {};
+        }
+        c.duckdb_destroy_result(&r);
+        c.duckdb_disconnect(&pt.conn);
+        pt.ps.pins -= 1;
+    }
+    var cfgs: std.ArrayList(usize) = .empty;
+    defer cfgs.deinit(gpa);
+    for (parts.list.items) |pt| {
+        if (std.mem.indexOfScalar(usize, cfgs.items, pt.ps.cfg) == null) cfgs.append(gpa, pt.ps.cfg) catch {};
+    }
+    parts.list.clearRetainingCapacity();
+    if (partmanager.g_ctx) |rp| for (cfgs.items) |pi| partsink.capParts(rp.open_parts, rp.parts, pi);
+    parts.failed = false;
+    return msg;
+}
+
+pub fn partTxnError(parts: *PartTxns, commit: bool) ?[]const u8 {
+    if (parts.list.items.len == 0 and !parts.failed) return null;
+    dblock.lock();
+    defer dblock.unlock();
+    return endTxns(parts, commit);
+}
+
+pub fn finishPartTxns(parts: *PartTxns, commit: bool) void {
+    _ = partTxnError(parts, commit);
+    parts.list.deinit(gpa);
+    parts.list = .empty;
+}
+
+fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator, txn: ?*PartTxns, repl: *partmanager.Ctx) bool {
     var why: []const u8 = "";
     const p = parseInsert(sql, a, &why) orelse {
         if (!partread.refsPartition(repl, sql)) return false;
@@ -236,7 +312,6 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
     const pi = repl.main.tables[ti].part orelse return reject(out, "partition: table has no partition writer");
     if (!repl.writable(repl.main.tables[ti])) return reject(out, "partition: writing directly to a partition table through the endpoint requires only=on for the database or the table");
     const table = repl.main.tables[ti].name;
-    if (in_txn) return rejectFmt(out, "INSERT into table {s} cannot run inside an open transaction (BEGIN); write in autocommit mode", .{table});
     if (partread.refsPartition(repl, p.source)) return rejectFmt(out, "INSERT into table {s} cannot read from a partition table", .{table});
     const main_cols = mainColumns(conn, table, a) orelse return reject(out, "partition: cannot read the column list");
     if (main_cols.len == 0) return rejectFmt(out, "table {s} does not exist in DuckDB yet", .{table});
@@ -259,7 +334,7 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
         ntarget = main_cols.len;
     }
 
-    if (csvSource(p.source)) return streamCsv(.{
+    if (txn == null and p.returning == null and csvSource(p.source)) return streamCsv(.{
         .out = out,
         .conn = conn,
         .repl = repl,
@@ -314,7 +389,19 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
     c.duckdb_destroy_result(&kr);
     if (nk > max_keys) return rejectFmt(out, "at most {d} values of {s} per INSERT statement", .{ max_keys, kname });
     for (keys) |k| if (!partmanager.validKey(k)) return rejectFmt(out, "value {s} = '{s}' is not valid", .{ kname, k });
-    if (nk == 0) return out.frame('C', "INSERT 0 0");
+    var ret_r: c.duckdb_result = undefined;
+    var have_ret = false;
+    defer if (have_ret) c.duckdb_destroy_result(&ret_r);
+    if (p.returning) |ret| {
+        const q = std.fmt.allocPrintSentinel(a, "SELECT {s} FROM {s} AS {s}", .{ ret, stage_table, qi(a, table) }, 0) catch return reject(out, "partition: out of memory");
+        have_ret = true;
+        if (c.duckdb_query(conn, q.ptr, &ret_r) != c.DuckDBSuccess) return rejectFmt(out, "RETURNING failed: {s}", .{std.mem.span(c.duckdb_result_error(&ret_r))});
+        if (sqlendpoint.hasTimestamptz(&ret_r)) return reject(out, "partition: RETURNING cannot return TIMESTAMPTZ columns through the endpoint yet");
+    }
+    if (nk == 0) {
+        if (have_ret) return sqlendpoint.sendRowsTag(out, &ret_r, "INSERT 0 0");
+        return out.frame('C', "INSERT 0 0");
+    }
 
     var opened: std.ArrayList(*PartSink) = .empty;
     var total: u64 = 0;
@@ -329,7 +416,7 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
             _ = partsink.endPart(ps, false);
             break;
         };
-        total += writeKey(repl, conn, ps, pi, table, main_cols, kname, k, a) catch |e| {
+        total += writeKey(repl, conn, ps, pi, table, main_cols, kname, k, txn, a) catch |e| {
             failed = std.fmt.allocPrint(a, "partition: write to file {s} = {s} failed: {s}", .{ kname, k, errText(e) }) catch "partition: file write failed";
             break;
         };
@@ -340,14 +427,11 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
             partmanager.releaseTables(ps);
         }
         partsink.capParts(repl.open_parts, repl.parts, pi);
+        if (txn) |t| t.failed = true;
         return reject(out, msg);
     }
     var done: std.ArrayList(u8) = .empty;
     for (opened.items, keys) |ps, k| {
-        if (failed != null) {
-            _ = partsink.endPart(ps, false);
-            continue;
-        }
         if (!partsink.endPart(ps, true)) {
             failed = std.fmt.allocPrint(a, "partition: commit of file {s} = {s} failed; files already committed: [{s}]", .{ kname, k, done.items }) catch "partition: commit failed";
             continue;
@@ -359,12 +443,16 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
     if (failed) |msg| return reject(out, msg);
     var tag_buf: [64]u8 = undefined;
     const tag = std.fmt.bufPrint(&tag_buf, "INSERT 0 {d}", .{total}) catch "INSERT";
+    if (have_ret) {
+        _ = sqlendpoint.sendRowsTag(out, &ret_r, tag);
+        return true;
+    }
     return out.frame('C', tag);
 }
 
 threadlocal var t_err: []const u8 = "";
 
-fn errText(e: anyerror) []const u8 {
+pub fn errText(e: anyerror) []const u8 {
     if (t_err.len > 0) return t_err;
     return @errorName(e);
 }
@@ -374,11 +462,11 @@ fn setErr(a: std.mem.Allocator, msg: []const u8) error{PartWrite} {
     return error.PartWrite;
 }
 
-fn runPart(ps: *PartSink, sql: []const u8, a: std.mem.Allocator) error{PartWrite}!void {
-    if (partread.execOn(ps.sink.db, sql, a)) |e| return setErr(a, e);
+fn runPart(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) error{PartWrite}!void {
+    if (partread.execOn(conn, sql, a)) |e| return setErr(a, e);
 }
 
-fn createSequences(ps: *PartSink, ddl: []const u8, a: std.mem.Allocator) error{PartWrite}!void {
+fn createSequences(conn: c.duckdb_connection, ddl: []const u8, a: std.mem.Allocator) error{PartWrite}!void {
     const pat = "nextval('";
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, ddl, pos, pat)) |at| {
@@ -386,34 +474,41 @@ fn createSequences(ps: *PartSink, ddl: []const u8, a: std.mem.Allocator) error{P
         const e = std.mem.indexOfScalarPos(u8, ddl, s, '\'') orelse break;
         pos = e;
         const q = std.fmt.allocPrint(a, "CREATE SEQUENCE IF NOT EXISTS {s}", .{ddl[s..e]}) catch return setErr(a, "out of memory");
-        try runPart(ps, q, a);
+        try runPart(conn, q, a);
     }
 }
 
-fn mainDdl(conn: c.duckdb_connection, table: []const u8, a: std.mem.Allocator) ?[]const u8 {
+pub fn mainDdl(conn: c.duckdb_connection, table: []const u8, a: std.mem.Allocator) ?[]const u8 {
     const q = std.fmt.allocPrint(a, "SELECT sql FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = 'main' AND table_name = '{s}'", .{table}) catch return null;
     return scalarText(conn, q, a);
 }
 
-fn ensureTable(main_ddl: ?[]const u8, ps: *PartSink, table: []const u8, main_cols: []const MainCol, a: std.mem.Allocator) error{PartWrite}![]Col {
-    var fc = partread.columns(ps.sink.db, null, table, a) orelse return setErr(a, "cannot read the columns of the partition file");
+pub fn findTxn(txn: ?*PartTxns, ps: *PartSink) ?c.duckdb_connection {
+    const t = txn orelse return null;
+    for (t.list.items) |pt| if (pt.ps == ps) return pt.conn;
+    return null;
+}
+
+pub fn ensureTable(main_ddl: ?[]const u8, ps: *PartSink, txn: ?*PartTxns, table: []const u8, main_cols: []const MainCol, a: std.mem.Allocator) error{PartWrite}![]Col {
+    const conn = findTxn(txn, ps) orelse ps.sink.db;
+    var fc = partread.columns(conn, null, table, a) orelse return setErr(a, "cannot read the columns of the partition file");
     var changed = false;
     if (fc.len == 0) {
         const ddl = main_ddl orelse return setErr(a, "cannot read the CREATE statement of the main table");
-        try createSequences(ps, ddl, a);
-        try runPart(ps, ddl, a);
+        try createSequences(conn, ddl, a);
+        try runPart(conn, ddl, a);
         changed = true;
     } else {
         for (main_cols) |mc| {
             if (findCol(fc, mc.name) != null) continue;
             const q = std.fmt.allocPrint(a, "ALTER TABLE {s} ADD COLUMN {s} {s}", .{ qi(a, table), qi(a, mc.name), mc.type_name }) catch return setErr(a, "out of memory");
-            try runPart(ps, q, a);
+            try runPart(conn, q, a);
             changed = true;
         }
     }
     if (!changed) return fc;
     partmanager.releaseTables(ps);
-    fc = partread.columns(ps.sink.db, null, table, a) orelse return setErr(a, "cannot read the columns of the partition file");
+    fc = partread.columns(conn, null, table, a) orelse return setErr(a, "cannot read the columns of the partition file");
     return fc;
 }
 
@@ -434,24 +529,32 @@ fn fetchSql(fc: []const Col, main_cols: []const MainCol, kname: []const u8, key:
     return q.toOwnedSliceSentinel(a, 0);
 }
 
-fn writeKey(repl: *partmanager.Ctx, conn: c.duckdb_connection, ps: *PartSink, pi: usize, table: []const u8, main_cols: []const MainCol, kname: []const u8, key: []const u8, a: std.mem.Allocator) error{PartWrite}!u64 {
+fn writeKey(repl: *partmanager.Ctx, conn: c.duckdb_connection, ps: *PartSink, pi: usize, table: []const u8, main_cols: []const MainCol, kname: []const u8, key: []const u8, txn: ?*PartTxns, a: std.mem.Allocator) error{PartWrite}!u64 {
     t_err = "";
-    const fc = try ensureTable(mainDdl(conn, table, a), ps, table, main_cols, a);
+    const fc = try ensureTable(mainDdl(conn, table, a), ps, txn, table, main_cols, a);
+    const dst = try writeConn(ps, txn, a);
     const writer = repl.parts[pi].writer;
     const q = fetchSql(fc, main_cols, kname, key, writer == .insert, a) catch return setErr(a, "out of memory");
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
     if (c.duckdb_query(conn, q.ptr, &r) != c.DuckDBSuccess) return setErr(a, std.mem.span(c.duckdb_result_error(&r)));
     return switch (writer) {
-        .appender => appendRows(ps, table, &r, a),
-        .insert => insertRows(ps, table, fc, &r, a),
+        .appender => appendRows(dst, table, &r, a),
+        .insert => insertRows(dst, table, fc, &r, a),
     };
 }
 
-fn appendRows(ps: *PartSink, table: []const u8, r: *c.duckdb_result, a: std.mem.Allocator) error{PartWrite}!u64 {
+pub fn writeConn(ps: *PartSink, txn: ?*PartTxns, a: std.mem.Allocator) error{PartWrite}!c.duckdb_connection {
+    const t = txn orelse return ps.sink.db;
+    if (findTxn(t, ps)) |conn| return conn;
+    if (!partsink.endPart(ps, true)) return setErr(a, "cannot commit the table definition of the partition file");
+    return txnConn(t, ps) orelse setErr(a, "cannot open a transaction on the partition file");
+}
+
+fn appendRows(dst: c.duckdb_connection, table: []const u8, r: *c.duckdb_result, a: std.mem.Allocator) error{PartWrite}!u64 {
     const zt = std.fmt.allocPrintSentinel(a, "{s}", .{table}, 0) catch return setErr(a, "out of memory");
     var app: c.duckdb_appender = null;
-    if (c.duckdb_appender_create(ps.sink.db, null, zt.ptr, &app) != c.DuckDBSuccess) {
+    if (c.duckdb_appender_create(dst, null, zt.ptr, &app) != c.DuckDBSuccess) {
         const msg = if (app != null) std.mem.span(c.duckdb_appender_error(app)) else "cannot open the appender";
         const e = setErr(a, msg);
         _ = c.duckdb_appender_destroy(&app);
@@ -470,7 +573,7 @@ fn appendRows(ps: *PartSink, table: []const u8, r: *c.duckdb_result, a: std.mem.
     return n;
 }
 
-fn insertRows(ps: *PartSink, table: []const u8, fc: []const Col, r: *c.duckdb_result, a: std.mem.Allocator) error{PartWrite}!u64 {
+pub fn insertRows(dst: c.duckdb_connection, table: []const u8, fc: []const Col, r: *c.duckdb_result, a: std.mem.Allocator) error{PartWrite}!u64 {
     var head: std.ArrayList(u8) = .empty;
     head.print(a, "INSERT INTO {s} (", .{qi(a, table)}) catch return setErr(a, "out of memory");
     for (fc, 0..) |col, i| {
@@ -507,7 +610,7 @@ fn insertRows(ps: *PartSink, table: []const u8, fc: []const Col, r: *c.duckdb_re
         stmt.append(a, ')') catch return setErr(a, "out of memory");
         in_batch += 1;
         if (in_batch == insert_batch_rows or row + 1 == rows) {
-            try runPart(ps, stmt.items, a);
+            if (partread.execOn(dst, stmt.items, a)) |e| return setErr(a, e);
             in_batch = 0;
         }
     }
@@ -548,7 +651,7 @@ const bulk_max_threads: usize = 8;
 const bulk_workers: usize = 8;
 const stage_key = "__duck_key";
 
-fn sqlString(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+pub fn sqlString(a: std.mem.Allocator, s: []const u8) ![]const u8 {
     const esc = try std.mem.replaceOwned(u8, a, s, "'", "''");
     return std.fmt.allocPrint(a, "'{s}'", .{esc});
 }
@@ -722,7 +825,7 @@ fn streamCsv(s: Stream) bool {
             break;
         };
         t_err = "";
-        _ = ensureTable(ddl, ps, s.table, s.main_cols, a) catch |e| {
+        _ = ensureTable(ddl, ps, null, s.table, s.main_cols, a) catch |e| {
             failed = std.fmt.allocPrint(a, "partition: write to file {s} = {s} failed: {s}", .{ kname, k, errText(e) }) catch "partition: file write failed";
             break;
         };

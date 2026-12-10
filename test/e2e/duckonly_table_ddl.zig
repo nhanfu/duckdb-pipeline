@@ -52,7 +52,7 @@ test "DDL on a DuckDB-only table runs on DuckDB then Postgres, other tables repl
     try c.waitEndpoint("SELECT note FROM orders WHERE id = 1", "x", 60);
 
     try rejected(&c, "DROP TABLE events, orders", "DDL cannot change DuckDB-only table \"events\" together with table \"orders\"");
-    try rejected(&c, "INSERT INTO events VALUES (2, 'b', 1) RETURNING id", "RETURNING is not supported on DuckDB-only tables");
+    try rejected(&c, "INSERT INTO events VALUES (1, 'dup', 1) RETURNING id", "rejected by DuckDB");
     try rejected(&c, "WITH x AS (INSERT INTO events VALUES (3, 'c', 1) RETURNING id) INSERT INTO orders SELECT id, 1 FROM x", "cannot write to DuckDB-only table \"events\" and Postgres table \"orders\"");
     try rejected(&c, "INSERT INTO orders SELECT id + 100, 1.0, kind FROM events", "a write to a Postgres table cannot read DuckDB-only table \"events\"");
     try rejected(&c, "TRUNCATE events", "TRUNCATE is not supported for DuckDB-only table \"events\"");

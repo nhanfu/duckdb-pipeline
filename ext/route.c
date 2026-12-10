@@ -27,6 +27,7 @@
 #include "port/pg_bswap.h"
 #include "mb/pg_wchar.h"
 #include "storage/fd.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -47,6 +48,7 @@ static ExecutorRun_hook_type prev_ExecutorRun = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 
 static int sess_fd = -1;
+static char endpoint_fail[128] = "";
 static bool txn_open = false;
 static bool txn_wrote = false;
 static bool txn_poisoned = false;
@@ -102,11 +104,22 @@ static bool send_frame(int fd, char kind, const char *payload, uint32 len)
 	return len == 0 || io_send(fd, payload, len);
 }
 
+static void note_io_failure(const char *step)
+{
+	if (errno == EAGAIN || errno == EWOULDBLOCK)
+		snprintf(endpoint_fail, sizeof endpoint_fail, "%s: no answer within 30 s", step);
+	else if (errno != 0)
+		snprintf(endpoint_fail, sizeof endpoint_fail, "%s: %s", step, strerror(errno));
+	else
+		snprintf(endpoint_fail, sizeof endpoint_fail, "%s: connection closed by the endpoint", step);
+}
+
 static bool recv_frame(int fd, char *kind, char **payload, uint32 *len)
 {
 	char hdr[5];
 	uint32 be;
 
+	errno = 0;
 	if (!io_recv(fd, hdr, 5))
 		return false;
 	memcpy(&be, hdr + 1, 4);
@@ -157,7 +170,10 @@ static int endpoint_connect(void)
 	int fd;
 
 	if (listen == NULL || *listen == '\0')
+	{
+		snprintf(endpoint_fail, sizeof endpoint_fail, "no listen address is configured");
 		return -1;
+	}
 	colon = strrchr(listen, ':');
 	if (colon == NULL || colon - listen >= (long) sizeof host)
 		return -1;
@@ -175,6 +191,7 @@ static int endpoint_connect(void)
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 	if (connect(fd, (struct sockaddr *) &sa, sizeof sa) != 0)
 	{
+		note_io_failure("connect");
 		close(fd);
 		return -1;
 	}
@@ -191,21 +208,30 @@ static void session_close(void)
 static int session_open(void)
 {
 	char *token;
-	char kind;
-	char *pl;
+	char kind = 0;
+	char *pl = NULL;
 	uint32 len;
 	int fd;
+	bool got;
 
 	if (sess_fd >= 0)
 		return 0;
 	token = duck_read_token(duck_token_file != NULL ? duck_token_file : "");
 	if (token == NULL)
+	{
+		snprintf(endpoint_fail, sizeof endpoint_fail, "cannot read the token file");
 		return -1;
+	}
 	fd = endpoint_connect();
 	if (fd < 0)
 		return -1;
-	if (!send_frame(fd, 'A', token, (uint32) strlen(token)) || !recv_frame(fd, &kind, &pl, &len) || kind != 'O')
+	got = send_frame(fd, 'A', token, (uint32) strlen(token)) && recv_frame(fd, &kind, &pl, &len);
+	if (!got || kind != 'O')
 	{
+		if (got && kind == 'E')
+			snprintf(endpoint_fail, sizeof endpoint_fail, "handshake rejected: %s", pl);
+		else
+			note_io_failure("handshake");
 		close(fd);
 		return -1;
 	}
@@ -224,11 +250,17 @@ static int endpoint_exec(const char *sql, DuckResult *res, char *err, size_t err
 	if (session_open() < 0)
 		return -1;
 	if (!send_frame(sess_fd, 'Q', sql, (uint32) strlen(sql)))
+	{
+		note_io_failure("send");
 		goto broken;
+	}
 	for (;;)
 	{
 		if (!recv_frame(sess_fd, &kind, &pl, &len))
+		{
+			note_io_failure("receive");
 			goto broken;
+		}
 		if (kind == 'H')
 		{
 			if (len < 2)
@@ -287,7 +319,10 @@ static int endpoint_exec(const char *sql, DuckResult *res, char *err, size_t err
 			break;
 		}
 		else
+		{
+			snprintf(endpoint_fail, sizeof endpoint_fail, "unexpected frame '%c'", kind);
 			goto broken;
+		}
 	}
 	return rc;
 broken:
@@ -301,7 +336,7 @@ static void duck_exec_or_error(const char *sql, DuckResult *res, const char *wha
 	int rc = endpoint_exec(sql, res, err, sizeof err);
 
 	if (rc == -1)
-		ereport(ERROR, (errmsg("duck: cannot connect to the SQL endpoint while %s", what)));
+		ereport(ERROR, (errmsg("duck: cannot connect to the SQL endpoint while %s (%s)", what, endpoint_fail)));
 	if (rc == 1)
 		ereport(ERROR, (errmsg("duck: %s was rejected by DuckDB: %s", what, err)));
 }
@@ -565,7 +600,7 @@ static bool read_eligible(QueryDesc *qd)
 	return nrel > 0 && (only || read_scope());
 }
 
-static bool deliver_rows(QueryDesc *qd, DuckResult *res)
+static bool deliver_rows(QueryDesc *qd, DuckResult *res, bool strict)
 {
 	TupleDesc td = qd->tupDesc;
 	int natts = td->natts;
@@ -582,7 +617,11 @@ static bool deliver_rows(QueryDesc *qd, DuckResult *res)
 	bool ok = true;
 
 	if (res->ncols != natts)
+	{
+		if (strict)
+			ereport(ERROR, (errmsg("duck: RETURNING produced %d columns in DuckDB but Postgres expects %d", res->ncols, natts)));
 		return false;
+	}
 
 	cxt = AllocSetContextCreate(CurrentMemoryContext, "duck route read", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(cxt);
@@ -613,6 +652,8 @@ static bool deliver_rows(QueryDesc *qd, DuckResult *res)
 			esc.error_occurred = false;
 			if (!InputFunctionCallSafe(&finfo[c], cell, ioparam[c], TupleDescAttr(td, c)->atttypmod, (Node *) &esc, &vals[k]))
 			{
+				if (strict)
+					ereport(ERROR, (errmsg("duck: RETURNING column \"%s\" value \"%s\" from DuckDB cannot be converted to type %s", NameStr(TupleDescAttr(td, c)->attname), cell, format_type_be(TupleDescAttr(td, c)->atttypid))));
 				ok = false;
 				break;
 			}
@@ -624,7 +665,7 @@ static bool deliver_rows(QueryDesc *qd, DuckResult *res)
 		return false;
 	}
 
-	qd->dest->rStartup(qd->dest, CMD_SELECT, td);
+	qd->dest->rStartup(qd->dest, qd->operation, td);
 	slot = MakeSingleTupleTableSlot(td, &TTSOpsVirtual);
 	for (r = 0; r < res->nrows; r++)
 	{
@@ -662,7 +703,7 @@ static bool route_read(QueryDesc *qd)
 		elog(DEBUG1, "duck: read through DuckDB failed (%d), falling back to Postgres: %s", rc, err);
 		return false;
 	}
-	if (!deliver_rows(qd, &res))
+	if (!deliver_rows(qd, &res, false))
 	{
 		elog(DEBUG1, "duck: cannot convert the DuckDB result to Postgres types, falling back to Postgres");
 		return false;
@@ -712,22 +753,24 @@ static void exec_write(const char *sql, DuckResult *res, const char *what, bool 
 	duck_exec_or_error(sql, res, what);
 }
 
-static void route_write(QueryDesc *qd, bool db_only)
+static void route_write(QueryDesc *qd)
 {
 	DuckResult res;
 	uint64 n;
 	const char *p;
 	bool partition;
-	const char *scope = db_only ? "when duck.duckdb_only = on" : "on DuckDB-only tables";
-
-	if (qd->plannedstmt->hasReturning)
-		ereport(ERROR, (errmsg("duck: RETURNING is not supported %s", scope)));
 
 	partition = !txn_open && !IsTransactionBlock() && insert_into_partition(qd);
 	exec_write(bound_text(qd), &res, partition ? "write to a partition table" : "write to DuckDB", partition);
 
 	p = strrchr(res.tag, ' ');
 	n = p != NULL ? strtoull(p + 1, NULL, 10) : 0;
+	if (qd->plannedstmt->hasReturning && qd->tupDesc != NULL && qd->dest != NULL)
+	{
+		if (res.ncols == 0 && res.nrows == 0)
+			res.ncols = qd->tupDesc->natts;
+		deliver_rows(qd, &res, true);
+	}
 	qd->estate->es_processed = n;
 }
 
@@ -751,7 +794,7 @@ static void duck_ExecutorRun(DUCK_RUN_PARAMS)
 
 			if (db_only || writes_duckonly(qd->plannedstmt))
 			{
-				route_write(qd, db_only);
+				route_write(qd);
 				return;
 			}
 		}

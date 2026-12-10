@@ -6,25 +6,31 @@ const sqlendpoint = @import("../common/sqlendpoint.zig");
 const replicator = @import("replicator.zig");
 const partread = @import("partread.zig");
 const duckonly_writer = @import("duckonly_writer.zig");
+const partition_dml = @import("partition_dml.zig");
 
 pub const Config = replicator.Config;
 pub const Pending = duckonly_writer.Pending;
 pub const flushPending = duckonly_writer.flushPending;
 pub const dropPending = duckonly_writer.dropPending;
+pub const PartTxns = duckonly_writer.PartTxns;
+pub const partTxnError = duckonly_writer.partTxnError;
+pub const finishPartTxns = duckonly_writer.finishPartTxns;
 pub const afterDdl = duckonly_writer.afterDdl;
 
 pub fn run(cfg: Config) !void {
     return replicator.run(cfg);
 }
 
-pub fn serve(fd: c_int, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator, in_txn: bool) ?bool {
+pub fn serve(fd: c_int, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator, in_txn: bool, parts: *PartTxns) ?bool {
     var buf: std.ArrayList(u8) = .empty;
     const out: sqlendpoint.Out = .{ .fd = fd, .buf = &buf, .a = a };
+    const seen = partmanager.g_ctx orelse return null;
+    if (!partread.mentions(seen, sql)) return null;
     dblock.lock();
     const handled = blk: {
         const ctx = partmanager.g_ctx orelse break :blk false;
         if (!partread.mentions(ctx, sql)) break :blk false;
-        break :blk route(.{ .out = out, .conn = conn, .sql = sql, .a = a, .in_txn = in_txn, .ctx = ctx });
+        break :blk route(.{ .out = out, .conn = conn, .sql = sql, .a = a, .in_txn = in_txn, .ctx = ctx, .parts = parts });
     };
     dblock.unlock();
     if (!handled) return null;
@@ -34,9 +40,10 @@ pub fn serve(fd: c_int, conn: c.duckdb_connection, sql: []const u8, a: std.mem.A
 fn route(req: sqlendpoint.Request) bool {
     const w = sqlendpoint.firstWord(req.sql);
     if (std.ascii.eqlIgnoreCase(w, "INSERT")) return duckonly_writer.handle(req);
-    if (sqlendpoint.anyOf(w, &.{ "UPDATE", "DELETE", "MERGE", "COPY", "TRUNCATE" })) {
+    if (sqlendpoint.anyOf(w, &.{ "UPDATE", "DELETE" })) return partition_dml.handle(req, w);
+    if (sqlendpoint.anyOf(w, &.{ "MERGE", "COPY", "TRUNCATE" })) {
         if (!partread.refsPartition(req.ctx, req.sql)) return false;
-        return partread.reject(req.out, "partition: a partition table only accepts INSERT ... VALUES or INSERT ... SELECT; UPDATE/DELETE/MERGE/COPY/TRUNCATE are not supported");
+        return partread.reject(req.out, "partition: MERGE, COPY and TRUNCATE are not supported on partition tables; use INSERT, or UPDATE/DELETE with WHERE <key> = constant");
     }
     return partread.read(req, w);
 }

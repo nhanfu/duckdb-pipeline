@@ -66,8 +66,8 @@ fn checkDb(c: *cl.Cluster, db: []const u8, port: u16) !void {
     try cl.expect(std.mem.eql(u8, count, "2"), "{s}: notes row count {s}", .{ db, count });
     const max = cl.Cluster.line(try c.queryAt(port, cl.token, "SELECT max(results) FROM notes"), 2);
     try cl.expect(std.mem.eql(u8, max, "1"), "{s}: reading column results gave {s}", .{ db, max });
-    try rejected(c, port, "UPDATE results SET seq = 1 WHERE test_id = 1", db);
-    try rejected(c, port, "DELETE FROM results WHERE test_id = 1", db);
+    try rejected(c, port, "UPDATE results SET seq = 1 WHERE seq = 2", db);
+    try rejected(c, port, "DELETE FROM results WHERE seq = 2", db);
     try rejected(c, port, "INSERT INTO notes SELECT seq, 'x', 0 FROM results WHERE test_id = 1", db);
     try rejected(c, port, "UPDATE notes SET body = 'y' FROM results WHERE notes.id = results.seq", db);
 }

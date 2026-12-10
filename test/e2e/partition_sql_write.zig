@@ -58,18 +58,17 @@ fn checkCase(c: *cl.Cluster, db: []const u8, port: u16, mode: []const u8) !void 
     try expectRow(c, port, "SELECT count(*), sum(seq), count(v) FROM readings WHERE test_id = 3", "101\t6450\t100", mode);
     try expectRow(c, port, "SELECT count(*) FROM readings WHERE test_id IN (1, 2, 3)", "304", mode);
 
-    try rejectedPg(c, db, "UPDATE readings SET v = 0 WHERE test_id = 1", "partition: ", mode);
-    try rejectedPg(c, db, "DELETE FROM readings WHERE test_id = 1", "partition: ", mode);
-    try rejectedPg(c, db, "INSERT INTO readings VALUES (1, 900, 0) RETURNING seq", "RETURNING", mode);
-    const begin_err = try c.psqlRejected(db, "BEGIN; INSERT INTO readings VALUES (1, 901, 0); COMMIT;");
-    try cl.expect(std.mem.indexOf(u8, begin_err, "partition: ") != null and std.mem.indexOf(u8, begin_err, "BEGIN") != null, "{s}: INSERT inside BEGIN rejected for the wrong reason: {s}", .{ mode, begin_err });
+    try rejectedPg(c, db, "UPDATE readings SET v = 0 WHERE seq = 1", "partition: ", mode);
+    try rejectedPg(c, db, "DELETE FROM readings WHERE seq = 1", "partition: ", mode);
+    try rejectedPg(c, db, "INSERT INTO readings VALUES (1, 900, 0) ON CONFLICT DO NOTHING", "ON CONFLICT", mode);
+    _ = try c.psql(db, "BEGIN; INSERT INTO readings VALUES (1, 901, 0); ROLLBACK;");
 
-    try rejectedEp(c, port, "INSERT INTO readings VALUES (1, 902, 0) RETURNING seq", mode);
+    try rejectedEp(c, port, "INSERT INTO readings VALUES (1, 902, 0) RETURNING", mode);
     try rejectedEp(c, port, "INSERT INTO readings VALUES (NULL, 903, 0)", mode);
     try rejectedEp(c, port, "INSERT INTO readings VALUES (1, 904, 0) ON CONFLICT DO NOTHING", mode);
     try rejectedEp(c, port, "INSERT INTO readings DEFAULT VALUES", mode);
-    try rejectedEp(c, port, "UPDATE readings SET v = 1 WHERE test_id = 1", mode);
-    try rejectedEp(c, port, "DELETE FROM readings WHERE test_id = 1", mode);
+    try rejectedEp(c, port, "UPDATE readings SET v = 1 WHERE seq = 1", mode);
+    try rejectedEp(c, port, "DELETE FROM readings WHERE test_id = 1 OR seq = 1", mode);
     try rejectedEp(c, port, "INSERT INTO readings VALUES (1, 905)", mode);
     try expectRow(c, port, "SELECT count(*) FROM readings WHERE test_id IN (1, 2, 3)", "304", mode);
 

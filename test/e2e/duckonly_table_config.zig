@@ -59,8 +59,8 @@ test "invalid per-table only= options are skipped with a clear warning, and only
     try cl.expect(std.mem.eql(u8, cl.Cluster.line(r1, 2), "3\t1"), "partition test_id = 1 returned {s}", .{r1});
     const r2 = try c.query("SELECT count(*), sum(v) FROM readings WHERE test_id = 2");
     try cl.expect(std.mem.eql(u8, cl.Cluster.line(r2, 2), "1\t2.5"), "partition test_id = 2 returned {s}", .{r2});
-    const upd = try c.psqlOutcome(db, "UPDATE readings SET v = 0 WHERE test_id = 1");
-    try cl.expect(!upd.ok and std.mem.indexOf(u8, upd.err, "partition table only accepts INSERT") != null, "UPDATE on the DuckDB-only partition table was not rejected: {s}", .{upd.err});
+    const upd = try c.psqlOutcome(db, "UPDATE readings SET v = 0 WHERE seq = 1");
+    try cl.expect(!upd.ok and std.mem.indexOf(u8, upd.err, "needs WHERE test_id = constant") != null, "UPDATE on the DuckDB-only partition table without the key was not rejected: {s}", .{upd.err});
 
     c.stop();
     try cl.expect(c.fileExists(try std.fmt.allocPrint(a, "{s}/tests/test_1.duckdb", .{c.work})), "partition file test_1 is missing", .{});
