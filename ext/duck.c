@@ -247,7 +247,7 @@ static bool parse_partition_line(char *line)
 			return false;
 	if (duck_npartitions >= DUCK_MAX_PARTITIONS)
 	{
-		ereport(WARNING, (errmsg("duck: vượt quá %d partition trong duck.databases_file", DUCK_MAX_PARTITIONS)));
+		ereport(WARNING, (errmsg("duck: more than %d partitions in duck.databases_file", DUCK_MAX_PARTITIONS)));
 		return false;
 	}
 	p = &duck_partitions[duck_npartitions++];
@@ -394,7 +394,7 @@ static void validate_partitioning(void)
 		if (duck_db_config(duck_partitions[i].db) != NULL)
 			duck_partitions[n++] = duck_partitions[i];
 		else
-			ereport(WARNING, (errmsg("duck: partition %s tham chiếu db %s không có trong duck.databases_file, bỏ qua", duck_partitions[i].name, duck_partitions[i].db)));
+			ereport(WARNING, (errmsg("duck: partition %s references db %s which is not in duck.databases_file; skipping", duck_partitions[i].name, duck_partitions[i].db)));
 	}
 	duck_npartitions = n;
 	for (i = 0, n = 0; i < duck_nbindings; i++)
@@ -402,11 +402,11 @@ static void validate_partitioning(void)
 		if (binding_valid(&duck_bindings[i], n))
 			duck_bindings[n++] = duck_bindings[i];
 		else
-			ereport(WARNING, (errmsg("duck: bảng %s của db %s có cấu hình partition không hợp lệ, bỏ qua", duck_bindings[i].table, duck_bindings[i].db)));
+			ereport(WARNING, (errmsg("duck: table %s of db %s has an invalid partition configuration; skipping", duck_bindings[i].table, duck_bindings[i].db)));
 	}
 	duck_nbindings = n;
 	if (duck_npartitions > 0 || duck_nbindings > 0)
-		ereport(LOG, (errmsg("duck: %d partition, %d cấu hình bảng", duck_npartitions, duck_nbindings)));
+		ereport(LOG, (errmsg("duck: %d partitions, %d table bindings", duck_npartitions, duck_nbindings)));
 }
 
 static void load_db_configs(void)
@@ -419,13 +419,13 @@ static void load_db_configs(void)
 		return;
 	if (duck_data_dir == NULL || *duck_data_dir == '\0' || duck_conninfo == NULL || *duck_conninfo == '\0')
 	{
-		ereport(WARNING, (errmsg("duck: duck.databases_file cần duck.data_dir và duck.conninfo")));
+		ereport(WARNING, (errmsg("duck: duck.databases_file requires duck.data_dir and duck.conninfo")));
 		return;
 	}
 	f = fopen(duck_databases_file, "r");
 	if (f == NULL)
 	{
-		ereport(WARNING, (errmsg("duck: không mở được duck.databases_file")));
+		ereport(WARNING, (errmsg("duck: cannot open duck.databases_file")));
 		return;
 	}
 	while (fgets(line, sizeof line, f) != NULL)
@@ -440,23 +440,23 @@ static void load_db_configs(void)
 		if (keyword_is(p, "partition"))
 		{
 			if (!parse_partition_line(p))
-				ereport(WARNING, (errmsg("duck: dòng %d của duck.databases_file (partition) không hợp lệ, bỏ qua", lineno)));
+				ereport(WARNING, (errmsg("duck: line %d of duck.databases_file (partition) is invalid; skipping", lineno)));
 			continue;
 		}
 		if (keyword_is(p, "table"))
 		{
 			if (!parse_binding_line(p))
-				ereport(WARNING, (errmsg("duck: dòng %d của duck.databases_file (table) không hợp lệ, bỏ qua", lineno)));
+				ereport(WARNING, (errmsg("duck: line %d of duck.databases_file (table) is invalid; skipping", lineno)));
 			continue;
 		}
 		if (duck_ndbs >= DUCK_MAX_DBS)
 		{
-			ereport(WARNING, (errmsg("duck: vượt quá %d database trong duck.databases_file", DUCK_MAX_DBS)));
+			ereport(WARNING, (errmsg("duck: more than %d databases in duck.databases_file", DUCK_MAX_DBS)));
 			break;
 		}
 		if (!parse_db_line(p, &duck_dbs[duck_ndbs]))
 		{
-			ereport(WARNING, (errmsg("duck: dòng %d của duck.databases_file không hợp lệ, bỏ qua", lineno)));
+			ereport(WARNING, (errmsg("duck: line %d of duck.databases_file is invalid; skipping", lineno)));
 			continue;
 		}
 		duck_ndbs++;
@@ -504,14 +504,14 @@ void duck_worker_main(Datum arg)
 	if (listen != NULL) {
 		token = duck_read_token(duck_token_file ? duck_token_file : "");
 		if (token == NULL) {
-			elog(LOG, "duck: không đọc được duck.token_file, endpoint SQL không bật");
+			elog(LOG, "duck: cannot read duck.token_file; SQL endpoint disabled");
 			listen = NULL;
 		}
 	}
 
-	elog(LOG, "duck: replicator khởi động");
+	elog(LOG, "duck: replicator starting");
 	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, listen, token, duck_group_rows, (d != NULL ? d->only : (duck_duckdb_only && duck_conninfo_in_scope(conninfo))) ? 1 : 0);
-	elog(LOG, "duck: replicator dừng, mã %d", rc);
+	elog(LOG, "duck: replicator stopped, code %d", rc);
 	proc_exit(rc == 0 ? 0 : 1);
 }
 
@@ -535,20 +535,20 @@ void _PG_init(void)
 {
 	int i;
 
-	DefineCustomStringVariable("duck.conninfo", "Chuỗi kết nối libpq tới database nguồn", NULL, &duck_conninfo, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.slot", "Tên replication slot", NULL, &duck_slot, "duck_slot", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.publication", "Tên publication", NULL, &duck_publication, "duck_pub", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.tables", "Các bảng và writer, dạng tên:writer,... (writer: appender; sql khi duck.duckdb_only = on)", NULL, &duck_tables, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.database_file", "File DuckDB cục bộ (đường dẫn tuyệt đối)", NULL, &duck_database_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.sql_listen", "host:port của endpoint SQL, rỗng thì tắt", NULL, &duck_sql_listen, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.token_file", "File chứa token của endpoint SQL", NULL, &duck_token_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomIntVariable("duck.group_rows", "Số thay đổi tối đa mỗi transaction DuckDB khi stream", NULL, &duck_group_rows, 1000000, 1, INT_MAX, PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.databases_file", "File cấu hình nhiều database, mỗi dòng: db=<tên> tables=<bảng:writer,...> only=on|off listen=host:port", NULL, &duck_databases_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.data_dir", "Thư mục chứa file DuckDB của từng database (duck.databases_file)", NULL, &duck_data_dir, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.conninfo", "libpq connection string to the source database", NULL, &duck_conninfo, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.slot", "Replication slot name", NULL, &duck_slot, "duck_slot", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.publication", "Publication name", NULL, &duck_publication, "duck_pub", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.tables", "Tables and writers, as name:writer,... (writer: appender; sql when duck.duckdb_only = on)", NULL, &duck_tables, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.database_file", "Local DuckDB file (absolute path)", NULL, &duck_database_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.sql_listen", "host:port of the SQL endpoint; empty disables it", NULL, &duck_sql_listen, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.token_file", "File containing the SQL endpoint token", NULL, &duck_token_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("duck.group_rows", "Maximum changes per DuckDB transaction while streaming", NULL, &duck_group_rows, 1000000, 1, INT_MAX, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.databases_file", "Configuration file for several databases, one per line: db=<name> tables=<table:writer,...> only=on|off listen=host:port", NULL, &duck_databases_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.data_dir", "Directory holding the DuckDB file of each database (duck.databases_file)", NULL, &duck_data_dir, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 
-	DefineCustomBoolVariable("duck.route_reads", "Đọc qua DuckDB, chỉ chuyển về Postgres khi DuckDB không xử lý được", NULL, &duck_route_reads, true, PGC_USERSET, 0, NULL, NULL, NULL);
-	DefineCustomBoolVariable("duck.duckdb_only", "Mọi ghi chỉ vào DuckDB, Postgres không nhận ghi (ảnh hưởng database trong duck.database, hoặc mọi database nếu duck.database rỗng)", NULL, &duck_duckdb_only, false, PGC_SIGHUP, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.database", "Database mà duck phục vụ đọc và duck.duckdb_only ghi, rỗng nghĩa là mọi database", NULL, &duck_database, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("duck.route_reads", "Read through DuckDB; fall back to Postgres only when DuckDB cannot handle the query", NULL, &duck_route_reads, true, PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("duck.duckdb_only", "All writes go to DuckDB only and Postgres accepts no writes (applies to the database in duck.database, or to every database when duck.database is empty)", NULL, &duck_duckdb_only, false, PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.database", "Database that duck serves reads and duck.duckdb_only writes for; empty means every database", NULL, &duck_database, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
 
 	duck_route_init();
 
@@ -562,7 +562,7 @@ void _PG_init(void)
 		return;
 	}
 	if (duck_conninfo == NULL || *duck_conninfo == '\0' || duck_tables == NULL || *duck_tables == '\0' || duck_database_file == NULL || *duck_database_file == '\0') {
-		ereport(WARNING, (errmsg("duck: thiếu duck.conninfo, duck.tables hoặc duck.database_file, không đăng ký replicator")));
+		ereport(WARNING, (errmsg("duck: duck.conninfo, duck.tables or duck.database_file is missing; replicator not registered")));
 		return;
 	}
 	duck_register_worker(Int32GetDatum(-1), "");

@@ -1,0 +1,462 @@
+const std = @import("std");
+const Io = std.Io;
+const Dir = Io.Dir;
+const net = Io.net;
+
+pub const token = "ext-secret-token";
+
+const default_pg_bin = "/usr/lib/postgresql/18/bin";
+const default_pg_port: u16 = 5439;
+const default_ep_port: u16 = 9602;
+
+pub const Cluster = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    work: []const u8,
+    pgdata: []const u8,
+    sock: []const u8,
+    extlib: []const u8,
+    pg_log: []const u8,
+    pg_bin: []const u8,
+    pg_port: u16,
+    ep_port: u16,
+    user: []const u8,
+    db_name: []const u8,
+    started: bool = false,
+
+    pub fn init(gpa: std.mem.Allocator, io: Io, name: []const u8) !Cluster {
+        const base = envOr("TMPDIR", "/tmp");
+        const work = try std.fmt.allocPrint(gpa, "{s}/duck-e2e-{s}-{d}", .{ base, name, std.c.getpid() });
+        try Dir.cwd().createDirPath(io, work);
+        try Dir.cwd().createDirPath(io, try std.fmt.allocPrint(gpa, "{s}/sock", .{work}));
+        try Dir.cwd().createDirPath(io, try std.fmt.allocPrint(gpa, "{s}/extlib", .{work}));
+        const root = try Dir.cwd().realPathFileAlloc(io, projectRoot(), gpa);
+        const lib = try std.fmt.allocPrint(gpa, "{s}/zig-out/lib/libduck.so", .{root});
+        try Dir.cwd().access(io, lib, .{});
+        try Dir.cwd().symLink(io, lib, try std.fmt.allocPrint(gpa, "{s}/extlib/duck.so", .{work}), .{});
+        const tok = try std.fmt.allocPrint(gpa, "{s}/token", .{work});
+        try writeFile(io, tok, token ++ "\n");
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .work = work,
+            .pgdata = try std.fmt.allocPrint(gpa, "{s}/pgdata", .{work}),
+            .sock = try std.fmt.allocPrint(gpa, "{s}/sock", .{work}),
+            .extlib = try std.fmt.allocPrint(gpa, "{s}/extlib", .{work}),
+            .pg_log = try std.fmt.allocPrint(gpa, "{s}/pg.log", .{work}),
+            .pg_bin = envOr("PG_BIN", default_pg_bin),
+            .pg_port = envPort("PGPORT", default_pg_port),
+            .ep_port = envPort("EPORT", default_ep_port),
+            .user = envOr("USER", "postgres"),
+            .db_name = "duck_test",
+        };
+    }
+
+    /// Stops the server and removes the work directory unless KEEP_WORK is set or the test failed.
+    pub fn deinit(self: *Cluster, failed: bool) void {
+        self.stop();
+        if (failed or std.c.getenv("KEEP_WORK") != null) {
+            std.debug.print("log: {s}\n", .{self.work});
+            return;
+        }
+        Dir.cwd().deleteTree(self.io, self.work) catch {};
+    }
+
+    pub fn path(self: *Cluster, name: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ self.work, name });
+    }
+
+    /// Initializes the data directory and writes postgresql.conf. `extra` is appended verbatim.
+    pub fn init_db(self: *Cluster, extra: []const u8) !void {
+        const r = try run(self, &.{
+            try join(self.gpa, self.pg_bin, "initdb"), "-D", self.pgdata, "-U", self.user, "-E", "UTF8", "--auth=trust",
+        });
+        if (!exitedOk(r.term)) return fail("initdb: {s}", .{tail(r.stderr)});
+        const conf = try std.fmt.allocPrint(self.gpa,
+            \\port = {d}
+            \\listen_addresses = ''
+            \\unix_socket_directories = '{s}'
+            \\wal_level = logical
+            \\max_replication_slots = 10
+            \\max_wal_senders = 10
+            \\shared_preload_libraries = 'duck'
+            \\dynamic_library_path = '{s}:$libdir'
+            \\duck.conninfo = 'host={s} port={d} dbname={s}'
+            \\duck.slot = 'duck_ext_slot'
+            \\duck.publication = 'duck_ext_pub'
+            \\duck.database_file = '{s}/replica.duckdb'
+            \\duck.sql_listen = '127.0.0.1:{d}'
+            \\duck.token_file = '{s}/token'
+            \\duck.group_rows = 50000
+            \\duck.route_reads = off
+            \\{s}
+            \\
+        , .{ self.pg_port, self.sock, self.extlib, self.sock, self.pg_port, self.db_name, self.work, self.ep_port, self.work, extra });
+        const conf_path = try join(self.gpa, self.pgdata, "postgresql.conf");
+        var file = try Dir.cwd().openFile(self.io, conf_path, .{ .mode = .read_write });
+        defer file.close(self.io);
+        const end = try file.length(self.io);
+        try file.writePositionalAll(self.io, conf, end);
+    }
+
+    pub fn start(self: *Cluster) !void {
+        const r = try run(self, &.{ try join(self.gpa, self.pg_bin, "pg_ctl"), "-D", self.pgdata, "-l", self.pg_log, "-w", "start" });
+        try self.afterStart(r);
+    }
+
+    /// Starts Postgres with one extra environment variable, given as "NAME=value".
+    /// The variable is passed through `env` because the child inherits Zig's startup
+    /// environment, not later changes made with setenv.
+    pub fn startWithEnv(self: *Cluster, assignment: []const u8) !void {
+        const r = try run(self, &.{ "env", assignment, try join(self.gpa, self.pg_bin, "pg_ctl"), "-D", self.pgdata, "-l", self.pg_log, "-w", "start" });
+        try self.afterStart(r);
+    }
+
+    fn afterStart(self: *Cluster, r: std.process.RunResult) !void {
+        if (!exitedOk(r.term)) return fail("cannot start Postgres: {s}", .{tail(try readFile(self, self.pg_log))});
+        self.started = true;
+        _ = try self.psql("postgres", try std.fmt.allocPrint(self.gpa, "CREATE DATABASE {s}", .{self.db_name}));
+    }
+
+    pub fn restart(self: *Cluster) !void {
+        const r = try run(self, &.{ try join(self.gpa, self.pg_bin, "pg_ctl"), "-D", self.pgdata, "-l", self.pg_log, "-w", "start" });
+        if (!exitedOk(r.term)) return fail("cannot restart Postgres: {s}", .{tail(try readFile(self, self.pg_log))});
+        self.started = true;
+    }
+
+    pub fn stop(self: *Cluster) void {
+        if (!self.started) return;
+        _ = run(self, &.{ self.pg_bin_path("pg_ctl"), "-D", self.pgdata, "-m", "fast", "stop" }) catch {};
+        self.started = false;
+    }
+
+    fn pg_bin_path(self: *Cluster, name: []const u8) []const u8 {
+        return join(self.gpa, self.pg_bin, name) catch name;
+    }
+
+    /// Runs one SQL statement through psql and returns trimmed stdout (-At).
+    pub fn psql(self: *Cluster, db: []const u8, sql: []const u8) ![]const u8 {
+        const port = try std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port});
+        const r = try run(self, &.{ "psql", "-h", self.sock, "-p", port, "-U", self.user, "-d", db, "-At", "-v", "ON_ERROR_STOP=1", "-c", sql });
+        if (!exitedOk(r.term)) return fail("psql [{s}]: {s}", .{ sql, tail(r.stderr) });
+        return std.mem.trim(u8, r.stdout, " \r\n\t");
+    }
+
+    /// Like `psql` but returns the raw output including the command tag line (no -t).
+    pub fn psqlRaw(self: *Cluster, db: []const u8, sql: []const u8) ![]const u8 {
+        const port = try std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port});
+        const r = try run(self, &.{ "psql", "-h", self.sock, "-p", port, "-U", self.user, "-d", db, "-v", "ON_ERROR_STOP=1", "-c", sql });
+        if (!exitedOk(r.term)) return fail("psql [{s}]: {s}", .{ sql, tail(r.stderr) });
+        return std.mem.trim(u8, r.stdout, " \r\n\t");
+    }
+
+    /// Sends one statement to the duck SQL endpoint and returns the response lines joined by '\n'.
+    /// Header rows are prefixed by nothing, data rows are tab-separated, and the final line is
+    /// "C <tag>" or "E <message>".
+    pub fn query(self: *Cluster, sql: []const u8) ![]const u8 {
+        return self.queryAs(token, sql);
+    }
+
+    /// Same as `query` but authenticates with `tok` instead of the configured token.
+    pub fn queryAs(self: *Cluster, tok: []const u8, sql: []const u8) ![]const u8 {
+        return self.queryAt(self.ep_port, tok, sql);
+    }
+
+    /// Sends `sql` to the endpoint listening on `port` with token `tok`.
+    pub fn queryAt(self: *Cluster, port: u16, tok: []const u8, sql: []const u8) ![]const u8 {
+        const addr = try net.IpAddress.parse("127.0.0.1", port);
+        const stream = try addr.connect(self.io, .{ .mode = .stream });
+        defer stream.close(self.io);
+        var rbuf: [1 << 16]u8 = undefined;
+        var wbuf: [1 << 16]u8 = undefined;
+        var reader = stream.reader(self.io, &rbuf);
+        var writer = stream.writer(self.io, &wbuf);
+        try sendFrame(&writer.interface, 'A', tok);
+        const first = try recvFrame(self.gpa, &reader.interface);
+        if (first.kind == 'E') return try std.fmt.allocPrint(self.gpa, "E {s}", .{first.payload});
+        try sendFrame(&writer.interface, 'Q', sql);
+        var out: std.ArrayList(u8) = .empty;
+        while (true) {
+            const f = try recvFrame(self.gpa, &reader.interface);
+            switch (f.kind) {
+                'H' => try out.appendSlice(self.gpa, try parseHeader(self.gpa, f.payload)),
+                'R' => try out.appendSlice(self.gpa, try parseRow(self.gpa, f.payload)),
+                'C' => {
+                    try out.print(self.gpa, "C {s}", .{f.payload});
+                    break;
+                },
+                'E' => {
+                    try out.print(self.gpa, "E {s}", .{f.payload});
+                    break;
+                },
+                else => {},
+            }
+            if (f.kind == 'H' or f.kind == 'R') try out.append(self.gpa, '\n');
+        }
+        try sendFrame(&writer.interface, 'X', "");
+        return std.mem.trimEnd(u8, out.items, "\n");
+    }
+
+    /// Runs `sql` with the duckdb CLI against `file` and returns its stdout (csv, no header).
+    pub fn duckdbCli(self: *Cluster, file: []const u8, sql: []const u8) ![]const u8 {
+        const r = try run(self, &.{ "duckdb", "-noheader", "-csv", file, sql });
+        if (!exitedOk(r.term)) return fail("duckdb [{s}]: {s}", .{ sql, tail(r.stderr) });
+        return std.mem.trim(u8, r.stdout, " \r\n\t");
+    }
+
+    /// Appends lines to postgresql.conf (takes effect on the next start or reload).
+    pub fn appendConf(self: *Cluster, text: []const u8) !void {
+        const conf_path = try join(self.gpa, self.pgdata, "postgresql.conf");
+        var file = try Dir.cwd().openFile(self.io, conf_path, .{ .mode = .read_write });
+        defer file.close(self.io);
+        const end = try file.length(self.io);
+        try file.writePositionalAll(self.io, text, end);
+    }
+
+    pub fn fileExists(self: *Cluster, file_path: []const u8) bool {
+        Dir.cwd().access(self.io, file_path, .{}) catch return false;
+        return true;
+    }
+
+    pub fn removeFile(self: *Cluster, file_path: []const u8) !void {
+        Dir.cwd().deleteFile(self.io, file_path) catch |e| switch (e) {
+            error.FileNotFound => {},
+            else => return e,
+        };
+    }
+
+    /// Returns the stderr of a psql statement that must be rejected; fails if it succeeds.
+    pub fn psqlRejected(self: *Cluster, db: []const u8, sql: []const u8) ![]const u8 {
+        const port = try std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port});
+        const r = try run(self, &.{ "psql", "-h", self.sock, "-p", port, "-U", self.user, "-d", db, "-v", "ON_ERROR_STOP=1", "-c", sql });
+        if (exitedOk(r.term)) return fail("statement should have been rejected: {s}", .{sql});
+        return r.stderr;
+    }
+
+    /// Returns the first data value of an endpoint query (line 2 of the response).
+    pub fn scalar(self: *Cluster, sql: []const u8) ![]const u8 {
+        return line(try self.query(sql), 2);
+    }
+
+    /// Waits until the replication slot "duck_<db>" has flushed all WAL.
+    pub fn waitFlush(self: *Cluster) !void {
+        const sql = try std.fmt.allocPrint(self.gpa, "SELECT coalesce(confirmed_flush_lsn >= pg_current_wal_lsn(), false) FROM pg_replication_slots WHERE slot_name = 'duck_{s}'", .{self.db_name});
+        for (0..60) |_| {
+            const ok = self.psql(self.db_name, sql) catch "";
+            if (std.mem.eql(u8, ok, "t")) return;
+            self.sleepSec(1);
+        }
+        return fail("replicator did not flush all WAL", .{});
+    }
+
+    /// Result of a psql run that may fail on purpose.
+    pub const Outcome = struct { ok: bool, out: []const u8, err: []const u8 };
+
+    /// Runs `sql` with psql -c and returns the outcome instead of failing.
+    pub fn psqlOutcome(self: *Cluster, db: []const u8, sql: []const u8) !Outcome {
+        const port = try std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port});
+        const r = try run(self, &.{ "psql", "-h", self.sock, "-p", port, "-U", self.user, "-d", db, "-v", "ON_ERROR_STOP=1", "-c", sql });
+        return .{ .ok = exitedOk(r.term), .out = std.mem.trim(u8, r.stdout, " \r\n\t"), .err = r.stderr };
+    }
+
+    /// Runs a psql script file and returns the outcome instead of failing.
+    pub fn psqlFileOutcome(self: *Cluster, db: []const u8, file: []const u8) !Outcome {
+        const port = try std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port});
+        const r = try run(self, &.{ "psql", "-h", self.sock, "-p", port, "-U", self.user, "-d", db, "-v", "ON_ERROR_STOP=1", "-f", file });
+        return .{ .ok = exitedOk(r.term), .out = std.mem.trim(u8, r.stdout, " \r\n\t"), .err = r.stderr };
+    }
+
+    /// Counts entries directly under the Postgres data directory whose name matches `pattern`.
+    pub fn countPgdata(self: *Cluster, pattern: []const u8) !usize {
+        const r = try run(self, &.{ "find", self.pgdata, "-maxdepth", "1", "-name", pattern });
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, r.stdout, '\n');
+        while (it.next()) |ln| {
+            if (ln.len > 0) n += 1;
+        }
+        return n;
+    }
+
+    /// True when `sql` makes psql fail (the statement must be rejected).
+    pub fn psqlFails(self: *Cluster, db: []const u8, sql: []const u8) bool {
+        const port = std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port}) catch return true;
+        const r = run(self, &.{ "psql", "-h", self.sock, "-p", port, "-U", self.user, "-d", db, "-At", "-v", "ON_ERROR_STOP=1", "-c", sql }) catch return true;
+        return !exitedOk(r.term);
+    }
+
+    /// Writes a file inside the work directory and returns its absolute path.
+    pub fn writeWork(self: *Cluster, name: []const u8, data: []const u8) ![]const u8 {
+        const p = try self.path(name);
+        try writeFile(self.io, p, data);
+        return p;
+    }
+
+    /// Runs the SQL file at `file` through psql (-f) and returns trimmed stdout.
+    pub fn psqlFile(self: *Cluster, db: []const u8, file: []const u8) ![]const u8 {
+        const port = try std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port});
+        const r = try run(self, &.{ "psql", "-h", self.sock, "-p", port, "-U", self.user, "-d", db, "-At", "-v", "ON_ERROR_STOP=1", "-f", file });
+        if (!exitedOk(r.term)) return fail("psql -f {s}: {s}", .{ file, tail(r.stderr) });
+        return std.mem.trim(u8, r.stdout, " \r\n\t");
+    }
+
+    pub fn readLog(self: *Cluster) ![]const u8 {
+        return readFile(self, self.pg_log);
+    }
+
+    pub fn sleepSec(self: *Cluster, seconds: i64) void {
+        Io.sleep(self.io, .fromSeconds(seconds), .awake) catch {};
+    }
+
+    /// Polls `sql` on the endpoint until line 2 of the response equals `want` or `timeout_s` passes.
+    pub fn waitEndpoint(self: *Cluster, sql: []const u8, want: []const u8, timeout_s: usize) !void {
+        var last: []const u8 = "";
+        for (0..timeout_s) |_| {
+            last = line(self.query(sql) catch "", 2);
+            if (std.mem.eql(u8, last, want)) return;
+            self.sleepSec(1);
+        }
+        return fail("endpoint {s} = '{s}', want '{s}'", .{ sql, last, want });
+    }
+
+    /// Returns the N-th line (1-based) of a query response, or an empty string if absent.
+    pub fn line(text: []const u8, n: usize) []const u8 {
+        var it = std.mem.splitScalar(u8, text, '\n');
+        var i: usize = 1;
+        while (it.next()) |l| : (i += 1) if (i == n) return l;
+        return "";
+    }
+};
+
+const Frame = struct { kind: u8, payload: []u8 };
+
+fn sendFrame(w: *Io.Writer, kind: u8, payload: []const u8) !void {
+    var hdr: [5]u8 = undefined;
+    hdr[0] = kind;
+    std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
+    try w.writeAll(&hdr);
+    try w.writeAll(payload);
+    try w.flush();
+}
+
+fn recvFrame(gpa: std.mem.Allocator, r: *Io.Reader) !Frame {
+    var hdr: [5]u8 = undefined;
+    try r.readSliceAll(&hdr);
+    const n = std.mem.readInt(u32, hdr[1..5], .big);
+    const payload = try gpa.alloc(u8, n);
+    try r.readSliceAll(payload);
+    return .{ .kind = hdr[0], .payload = payload };
+}
+
+fn parseHeader(gpa: std.mem.Allocator, p: []const u8) ![]const u8 {
+    const ncols = std.mem.readInt(u16, p[0..2], .big);
+    var off: usize = 2;
+    var names: std.ArrayList(u8) = .empty;
+    for (0..ncols) |i| {
+        const tl = p[off];
+        off += 1 + tl;
+        const nl = std.mem.readInt(u16, p[off..][0..2], .big);
+        off += 2;
+        if (i > 0) try names.append(gpa, '\t');
+        try names.appendSlice(gpa, p[off .. off + nl]);
+        off += nl;
+    }
+    return names.items;
+}
+
+fn parseRow(gpa: std.mem.Allocator, p: []const u8) ![]const u8 {
+    const ncols = std.mem.readInt(u16, p[0..2], .big);
+    var off: usize = 2;
+    var vals: std.ArrayList(u8) = .empty;
+    for (0..ncols) |i| {
+        const n = std.mem.readInt(i32, p[off..][0..4], .big);
+        off += 4;
+        if (i > 0) try vals.append(gpa, '\t');
+        if (n == -1) {
+            try vals.appendSlice(gpa, "NULL");
+        } else {
+            const len: usize = @intCast(n);
+            try vals.appendSlice(gpa, p[off .. off + len]);
+            off += len;
+        }
+    }
+    return vals.items;
+}
+
+/// Returns the last non-empty line of `text` (psql prints command tags such as SET on their own lines).
+pub fn lastLine(text: []const u8) []const u8 {
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
+    var last: []const u8 = text;
+    while (it.next()) |l| last = l;
+    return last;
+}
+
+/// Fails the test with a message unless `ok` holds.
+pub fn expect(ok: bool, comptime fmt: []const u8, args: anytype) !void {
+    if (!ok) return fail(fmt, args);
+}
+
+pub fn fail(comptime fmt: []const u8, args: anytype) error{TestFailed} {
+    std.debug.print("FAIL: " ++ fmt ++ "\n", args);
+    return error.TestFailed;
+}
+
+pub fn envOr(name: []const u8, default: []const u8) []const u8 {
+    const v = std.c.getenv(zname(name)) orelse return default;
+    return std.mem.span(v);
+}
+
+fn envPort(name: []const u8, default: u16) u16 {
+    const v = std.c.getenv(zname(name)) orelse return default;
+    return std.fmt.parseInt(u16, std.mem.span(v), 10) catch default;
+}
+
+fn zname(name: []const u8) [*:0]const u8 {
+    const S = struct {
+        var buf: [256:0]u8 = undefined;
+    };
+    @memcpy(S.buf[0..name.len], name);
+    S.buf[name.len] = 0;
+    return &S.buf;
+}
+
+pub fn projectRoot() []const u8 {
+    return ".";
+}
+
+pub fn join(gpa: std.mem.Allocator, a: []const u8, b: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "{s}/{s}", .{ a, b });
+}
+
+fn exitedOk(term: std.process.Child.Term) bool {
+    return switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+}
+
+fn run(self: *Cluster, argv: []const []const u8) !std.process.RunResult {
+    return std.process.run(self.gpa, self.io, .{ .argv = argv, .stdout_limit = .limited(1 << 22), .stderr_limit = .limited(1 << 20) });
+}
+
+fn tail(s: []const u8) []const u8 {
+    const lines = 5;
+    var count: usize = 0;
+    var i: usize = s.len;
+    while (i > 0) : (i -= 1) {
+        if (s[i - 1] == '\n') {
+            count += 1;
+            if (count > lines) return s[i..];
+        }
+    }
+    return s;
+}
+
+fn writeFile(io: Io, path: []const u8, data: []const u8) !void {
+    var f = try Dir.cwd().createFile(io, path, .{});
+    defer f.close(io);
+    try f.writeStreamingAll(io, data);
+}
+
+fn readFile(self: *Cluster, path: []const u8) ![]const u8 {
+    return Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(1 << 22));
+}

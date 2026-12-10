@@ -299,9 +299,9 @@ static void duck_exec_or_error(const char *sql, DuckResult *res, const char *wha
 	int rc = endpoint_exec(sql, res, err, sizeof err);
 
 	if (rc == -1)
-		ereport(ERROR, (errmsg("duck: không kết nối được endpoint SQL khi %s", what)));
+		ereport(ERROR, (errmsg("duck: cannot connect to the SQL endpoint while %s", what)));
 	if (rc == 1)
-		ereport(ERROR, (errmsg("duck: %s bị DuckDB từ chối: %s", what, err)));
+		ereport(ERROR, (errmsg("duck: %s was rejected by DuckDB: %s", what, err)));
 }
 
 static void txn_begin_if_needed(void)
@@ -310,7 +310,7 @@ static void txn_begin_if_needed(void)
 
 	if (txn_open)
 		return;
-	duck_exec_or_error("BEGIN", &res, "mở giao dịch DuckDB");
+	duck_exec_or_error("BEGIN", &res, "open a DuckDB transaction");
 	txn_open = true;
 }
 
@@ -504,17 +504,17 @@ static bool route_read(QueryDesc *qd)
 
 	rc = endpoint_exec(statement_text(qd), &res, err, sizeof err);
 	if (rc == 1 && strncmp(err, "partition: ", 11) == 0)
-		ereport(ERROR, (errmsg("duck: đọc bảng partition bị từ chối: %s", err + 11)));
+		ereport(ERROR, (errmsg("duck: reading the partition table was rejected: %s", err + 11)));
 	if (txn_open && rc != 0)
-		ereport(ERROR, (errmsg("duck: đọc trong giao dịch DuckDB thất bại: %s", rc == 1 ? err : "mất kết nối endpoint SQL")));
+		ereport(ERROR, (errmsg("duck: read inside a DuckDB transaction failed: %s", rc == 1 ? err : "lost connection to the SQL endpoint")));
 	if (rc != 0)
 	{
-		elog(DEBUG1, "duck: đọc qua DuckDB không thành công (%d), chuyển về Postgres: %s", rc, err);
+		elog(DEBUG1, "duck: read through DuckDB failed (%d), falling back to Postgres: %s", rc, err);
 		return false;
 	}
 	if (!deliver_rows(qd, &res))
 	{
-		elog(DEBUG1, "duck: không chuyển được kết quả DuckDB sang kiểu Postgres, chuyển về Postgres");
+		elog(DEBUG1, "duck: cannot convert the DuckDB result to Postgres types, falling back to Postgres");
 		return false;
 	}
 	return true;
@@ -570,12 +570,12 @@ static void route_write(QueryDesc *qd)
 	bool partition;
 
 	if (qd->plannedstmt->hasReturning)
-		ereport(ERROR, (errmsg("duck: RETURNING chưa được hỗ trợ khi duck.duckdb_only = on")));
+		ereport(ERROR, (errmsg("duck: RETURNING is not supported when duck.duckdb_only = on")));
 	if (qd->params != NULL && qd->params->numParams > 0)
-		ereport(ERROR, (errmsg("duck: câu lệnh có tham số bind chưa được hỗ trợ khi duck.duckdb_only = on")));
+		ereport(ERROR, (errmsg("duck: statements with bind parameters are not supported when duck.duckdb_only = on")));
 
 	partition = !txn_open && !IsTransactionBlock() && insert_into_partition(qd);
-	exec_write(statement_text(qd), &res, partition ? "ghi vào bảng partition" : "ghi vào DuckDB", partition);
+	exec_write(statement_text(qd), &res, partition ? "write to a partition table" : "write to DuckDB", partition);
 
 	p = strrchr(res.tag, ' ');
 	n = p != NULL ? strtoull(p + 1, NULL, 10) : 0;
@@ -901,29 +901,29 @@ static void copy_read_all(StringInfo data, FILE *out)
 		pq_startmsgread();
 		mtype = pq_getbyte();
 		if (mtype == EOF)
-			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: mất kết nối khi COPY vào DuckDB")));
+			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: lost connection during COPY into DuckDB")));
 		if (pq_getmessage(&msg, PQ_LARGE_MESSAGE_LIMIT))
-			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: mất kết nối khi COPY vào DuckDB")));
+			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: lost connection during COPY into DuckDB")));
 		if (mtype == 'd' && out != NULL)
 		{
 			if (msg.len > 0 && fwrite(msg.data, 1, msg.len, out) != (size_t) msg.len)
-				ereport(ERROR, (errcode_for_file_access(), errmsg("duck: không ghi được file tạm cho COPY CSV: %m")));
+				ereport(ERROR, (errcode_for_file_access(), errmsg("duck: cannot write the temporary file for COPY CSV: %m")));
 		}
 		else if (mtype == 'd')
 			appendBinaryStringInfo(data, msg.data, msg.len);
 		else if (mtype == 'c')
 			break;
 		else if (mtype == 'f')
-			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("duck: COPY bị client hủy: %s", msg.data)));
+			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("duck: COPY was cancelled by the client: %s", msg.data)));
 		else
-			ereport(ERROR, (errcode(ERRCODE_PROTOCOL_VIOLATION), errmsg("duck: thông điệp không hợp lệ trong COPY: '%c'", mtype)));
+			ereport(ERROR, (errcode(ERRCODE_PROTOCOL_VIOLATION), errmsg("duck: invalid message in COPY: '%c'", mtype)));
 	}
 }
 
 static void copy_need(StringInfo data, size_t *pos, size_t n)
 {
 	if (*pos + n > (size_t) data->len)
-		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: dữ liệu COPY binary bị cắt cụt")));
+		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY data is truncated")));
 }
 
 static void copy_append_ident(StringInfo s, const char *name)
@@ -1039,7 +1039,7 @@ static void copy_append_value(StringInfo s, Oid typid, const char *p, int len)
 			memcpy(&v, p, 8);
 			us = (int64) pg_ntoh64(v);
 			if (us == PG_INT64_MAX || us == PG_INT64_MIN)
-				ereport(ERROR, (errmsg("duck: COPY chưa hỗ trợ giá trị timestamp vô hạn")));
+				ereport(ERROR, (errmsg("duck: COPY does not support infinite timestamp values yet")));
 			us += PG_EPOCH_OFFSET_US;
 			if (typid == TIMESTAMPTZOID)
 				appendStringInfo(s, "(TIMESTAMPTZ '1970-01-01 00:00:00+00' + to_microseconds(%lld))", (long long) us);
@@ -1062,7 +1062,7 @@ static void copy_append_value(StringInfo s, Oid typid, const char *p, int len)
 		default:
 			break;
 	}
-	ereport(ERROR, (errmsg("duck: COPY chưa hỗ trợ kiểu cột OID %u hoặc độ dài trường không hợp lệ", typid)));
+	ereport(ERROR, (errmsg("duck: COPY does not support column type OID %u or the field length is invalid", typid)));
 }
 
 static void copy_append_literal(StringInfo s, const char *v)
@@ -1085,12 +1085,12 @@ static void copy_csv_from_duckdb(CopyStmt *stmt, const CopyCsvOpts *o, QueryComp
 	int i;
 
 	if (ncols == 0)
-		ereport(ERROR, (errmsg("duck: COPY vào DuckDB phải liệt kê tên cột")));
+		ereport(ERROR, (errmsg("duck: COPY into DuckDB must list the column names")));
 	if (GetDatabaseEncoding() != PG_UTF8 || pg_get_client_encoding() != PG_UTF8)
-		ereport(ERROR, (errmsg("duck: COPY CSV vào DuckDB cần client_encoding và encoding của database là UTF8")));
+		ereport(ERROR, (errmsg("duck: COPY CSV into DuckDB requires client_encoding and the database encoding to be UTF8")));
 	relid = RangeVarGetRelid(stmt->relation, AccessShareLock, false);
 	if (!relation_routable(relid))
-		ereport(ERROR, (errmsg("duck: COPY vào bảng không thuộc DuckDB")));
+		ereport(ERROR, (errmsg("duck: COPY into a table that is not in DuckDB")));
 	partition = relation_partitioned(relid);
 	initStringInfo(&sql);
 	appendStringInfoString(&sql, partition ? "INSERT INTO " : "COPY ");
@@ -1101,7 +1101,7 @@ static void copy_csv_from_duckdb(CopyStmt *stmt, const CopyCsvOpts *o, QueryComp
 		char *cname = strVal(lfirst(lc));
 
 		if (get_attnum(relid, cname) == InvalidAttrNumber)
-			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN), errmsg("cột \"%s\" không tồn tại", cname)));
+			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN), errmsg("column \"%s\" does not exist", cname)));
 		if (lc != list_head(stmt->attlist))
 			appendStringInfoString(&sql, ", ");
 		copy_append_ident(&sql, cname);
@@ -1147,7 +1147,7 @@ static void copy_csv_from_duckdb(CopyStmt *stmt, const CopyCsvOpts *o, QueryComp
 
 	f = AllocateFile(path, PG_BINARY_W);
 	if (f == NULL)
-		ereport(ERROR, (errcode_for_file_access(), errmsg("duck: không tạo được file tạm \"%s\" cho COPY CSV: %m", path)));
+		ereport(ERROR, (errcode_for_file_access(), errmsg("duck: cannot create temporary file \"%s\" for COPY CSV: %m", path)));
 	PG_TRY();
 	{
 		copy_send_in_response(ncols, 0);
@@ -1155,10 +1155,10 @@ static void copy_csv_from_duckdb(CopyStmt *stmt, const CopyCsvOpts *o, QueryComp
 		if (FreeFile(f) != 0)
 		{
 			f = NULL;
-			ereport(ERROR, (errcode_for_file_access(), errmsg("duck: không đóng được file tạm \"%s\" cho COPY CSV: %m", path)));
+			ereport(ERROR, (errcode_for_file_access(), errmsg("duck: cannot close temporary file \"%s\" for COPY CSV: %m", path)));
 		}
 		f = NULL;
-		exec_write(sql.data, &res, "COPY CSV vào DuckDB", partition);
+		exec_write(sql.data, &res, "COPY CSV into DuckDB", partition);
 	}
 	PG_FINALLY();
 	{
@@ -1196,10 +1196,10 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 		return;
 	}
 	if (ncols == 0)
-		ereport(ERROR, (errmsg("duck: COPY vào DuckDB phải liệt kê tên cột")));
+		ereport(ERROR, (errmsg("duck: COPY into DuckDB must list the column names")));
 	relid = RangeVarGetRelid(stmt->relation, AccessShareLock, false);
 	if (!relation_routable(relid))
-		ereport(ERROR, (errmsg("duck: COPY vào bảng không thuộc DuckDB")));
+		ereport(ERROR, (errmsg("duck: COPY into a table that is not in DuckDB")));
 	relname = get_rel_name(relid);
 	partition = relation_partitioned(relid);
 	types = palloc(sizeof(Oid) * ncols);
@@ -1213,7 +1213,7 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 		AttrNumber attnum = get_attnum(relid, cname);
 
 		if (attnum == InvalidAttrNumber)
-			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN), errmsg("cột \"%s\" không tồn tại", cname)));
+			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN), errmsg("column \"%s\" does not exist", cname)));
 		types[col] = get_atttype(relid, attnum);
 		if (col > 0)
 			appendStringInfoString(&sql, ", ");
@@ -1228,14 +1228,14 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 
 	copy_need(&data, &pos, 11 + 4 + 4);
 	if (memcmp(data.data, "PGCOPY\n\377\r\n\0", 11) != 0)
-		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: COPY binary thiếu header PGCOPY")));
+		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY is missing the PGCOPY header")));
 	pos = 11;
 	pos += 4;
 	memcpy(&extlen, data.data + pos, 4);
 	pos += 4;
 	extlen = (int32) pg_ntoh32((uint32) extlen);
 	if (extlen < 0)
-		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: COPY binary có độ dài header mở rộng âm")));
+		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY has a negative header extension length")));
 	copy_need(&data, &pos, (size_t) extlen);
 	pos += (size_t) extlen;
 
@@ -1250,7 +1250,7 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 		if ((int16) pg_ntoh16(nf) == -1)
 			break;
 		if ((int) pg_ntoh16(nf) != ncols)
-			ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: COPY binary có %d trường, cần %d", (int) pg_ntoh16(nf), ncols)));
+			ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY has %d fields, expected %d", (int) pg_ntoh16(nf), ncols)));
 
 		if (batch > 0)
 			appendStringInfoString(&sql, ", ");
@@ -1271,7 +1271,7 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 				continue;
 			}
 			if (flen < 0)
-				ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: COPY binary có độ dài trường âm")));
+				ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY has a negative field length")));
 			copy_need(&data, &pos, (size_t) flen);
 			copy_append_value(&sql, types[i], data.data + pos, flen);
 			pos += (size_t) flen;
@@ -1281,7 +1281,7 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 		total++;
 		if (batch == COPY_BATCH_ROWS && !partition)
 		{
-			exec_write(sql.data, &res, "COPY vào DuckDB", false);
+			exec_write(sql.data, &res, "COPY into DuckDB", false);
 			resetStringInfo(&sql);
 			appendStringInfoString(&sql, "INSERT INTO ");
 			copy_append_ident(&sql, relname);
@@ -1297,7 +1297,7 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 		}
 	}
 	if (batch > 0)
-		exec_write(sql.data, &res, "COPY vào DuckDB", partition);
+		exec_write(sql.data, &res, "COPY into DuckDB", partition);
 	if (qc != NULL)
 		SetQueryCompletion(qc, CMDTAG_COPY, (uint64) total);
 }
@@ -1384,7 +1384,7 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 		return;
 	}
 	if (duckdb_only_active() && !ddl && !utility_allowed(pstmt->utilityStmt) && !replica_identity_stmt(pstmt->utilityStmt))
-		ereport(ERROR, (errmsg("duck: câu lệnh này ghi dữ liệu nhưng duck.duckdb_only = on chỉ cho phép INSERT/UPDATE/DELETE và DDL")));
+		ereport(ERROR, (errmsg("duck: this statement writes data but duck.duckdb_only = on only allows INSERT/UPDATE/DELETE and DDL")));
 	char *repl_sql = NULL;
 	List *repl_seqs = NIL;
 
@@ -1398,8 +1398,8 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 		txn_begin_if_needed();
 		txn_wrote = true;
 		foreach (sc, seqs)
-			duck_exec_or_error((char *) lfirst(sc), &res, "tạo sequence trong DuckDB");
-		duck_exec_or_error(sql, &res, "áp DDL vào DuckDB");
+			duck_exec_or_error((char *) lfirst(sc), &res, "create a sequence in DuckDB");
+		duck_exec_or_error(sql, &res, "apply DDL to DuckDB");
 	}
 	if (!duckdb_only_active() && ddl_statement(pstmt->utilityStmt) && !replica_identity_stmt(pstmt->utilityStmt) && ddl_targets_replicated(pstmt->utilityStmt))
 		repl_sql = duck_ddl_text(stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len), pstmt->utilityStmt, pstmt->stmt_location, &repl_seqs);
@@ -1455,7 +1455,7 @@ static void duck_xact_cb(XactEvent event, void *arg)
 	{
 		case XACT_EVENT_PRE_PREPARE:
 			if (txn_open)
-				ereport(ERROR, (errmsg("duck: PREPARE TRANSACTION chưa được hỗ trợ khi có ghi DuckDB")));
+				ereport(ERROR, (errmsg("duck: PREPARE TRANSACTION is not supported when DuckDB writes are involved")));
 			break;
 		case XACT_EVENT_PRE_COMMIT:
 			if (!txn_open)
@@ -1466,13 +1466,13 @@ static void duck_xact_cb(XactEvent event, void *arg)
 				txn_open = false;
 				txn_wrote = false;
 				txn_poisoned = false;
-				ereport(ERROR, (errmsg("duck: ROLLBACK TO SAVEPOINT sau khi ghi DuckDB không hoàn tác được, hủy giao dịch")));
+				ereport(ERROR, (errmsg("duck: ROLLBACK TO SAVEPOINT after a DuckDB write cannot be undone; aborting the transaction")));
 			}
 			rc = endpoint_exec("COMMIT", &res, err, sizeof err);
 			txn_open = false;
 			txn_wrote = false;
 			if (rc != 0)
-				ereport(ERROR, (errmsg("duck: commit DuckDB thất bại: %s", rc == 1 ? err : "mất kết nối endpoint SQL")));
+				ereport(ERROR, (errmsg("duck: DuckDB commit failed: %s", rc == 1 ? err : "lost connection to the SQL endpoint")));
 			break;
 		case XACT_EVENT_ABORT:
 			if (txn_open)

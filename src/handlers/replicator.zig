@@ -52,7 +52,7 @@ fn pqCheck(res: *c.PGresult, want: c.ExecStatusType) Fail!void {
 }
 
 fn pqRun(conn: *c.PGconn, sql: []const u8, want: c.ExecStatusType) !void {
-    const res = c.PQexec(conn, zstr(sql).ptr) orelse return fail("PQexec trả null");
+    const res = c.PQexec(conn, zstr(sql).ptr) orelse return fail("PQexec returned null");
     defer c.PQclear(res);
     try pqCheck(res, want);
 }
@@ -111,7 +111,7 @@ pub const Repl = struct {
     fn partFor(self: *Repl, ti: usize, vals: []const pgo.Value) !?*PartSink {
         const mt = &self.main.tables[ti];
         const pi = mt.part.?;
-        const idx = keyIndex(mt.cols, self.parts[pi].key) orelse return fail("bảng partition thiếu cột khóa");
+        const idx = keyIndex(mt.cols, self.parts[pi].key) orelse return fail("partition table is missing the key column");
         var kb: [32]u8 = undefined;
         const v = try partsink.keyText(mt.kinds[idx], vals[idx], &kb);
         const ps = try self.acquirePart(pi, v);
@@ -132,7 +132,7 @@ pub const Repl = struct {
 
     fn openPart(self: *Repl, pi: usize, key: []const u8, id: []const u8) !*PartSink {
         const path = try partmanager.partPath(self.parts[pi], self.db_dir, key);
-        if (std.mem.eql(u8, path, self.main_path)) return fail("file partition trùng file DuckDB chính");
+        if (std.mem.eql(u8, path, self.main_path)) return fail("partition file is the same as the main DuckDB file");
         const ps = try partsink.openPart(.{
             .cfg = self.parts[pi],
             .pi = pi,
@@ -149,7 +149,7 @@ pub const Repl = struct {
     }
 
     pub fn sqlOpenPart(self: *Repl, pi: usize, key: []const u8) !*PartSink {
-        if (!validKey(key)) return fail("giá trị khóa partition không hợp lệ");
+        if (!validKey(key)) return fail("partition key value is not valid");
         const ps = try self.acquirePart(pi, key);
         try partsink.beginPart(ps);
         return ps;
@@ -198,7 +198,7 @@ pub const Repl = struct {
 
     fn byOid(self: *Repl, oid: u32) !usize {
         for (self.main.tables, 0..) |t, i| if (t.ready and t.oid == oid) return i;
-        return fail("thông điệp của bảng chưa được cấu hình hoặc chưa có relation");
+        return fail("table message for a table that is not configured or has no relation yet");
     }
 
     fn setupTable(self: *Repl, ti: usize, cols: []const pgo.Column) !void {
@@ -218,7 +218,7 @@ pub const Repl = struct {
 
     fn onRelation(self: *Repl, oid: u32, name: []const u8, cols: []const pgo.Column) !void {
         const ti = self.tableIndex(name) orelse {
-            std.debug.print("bảng {s} nằm trong publication nhưng không được cấu hình\n", .{name});
+            std.debug.print("table {s} is in the publication but not configured\n", .{name});
             return error.ReplFailed;
         };
         try self.setupTable(ti, cols);
@@ -324,7 +324,7 @@ pub const Repl = struct {
 
     fn tupleEnd(d: []const u8, ncols: usize) !?usize {
         if (d.len < 2) return null;
-        if (std.mem.readInt(u16, d[0..2], .big) != ncols) return fail("số trường COPY không khớp");
+        if (std.mem.readInt(u16, d[0..2], .big) != ncols) return fail("COPY field count does not match");
         var p: usize = 2;
         for (0..ncols) |_| {
             if (d.len < p + 4) return null;
@@ -366,7 +366,7 @@ pub const Repl = struct {
             try pending.appendSlice(gpa, raw[0..@intCast(n)]);
             c.PQfreemem(raw);
             if (!header and pending.items.len >= 19) {
-                if (!std.mem.eql(u8, pending.items[0..11], copy_magic)) return fail("COPY không phải định dạng binary");
+                if (!std.mem.eql(u8, pending.items[0..11], copy_magic)) return fail("COPY is not in binary format");
                 const ext: usize = std.mem.readInt(u32, pending.items[15..19], .big);
                 if (pending.items.len >= 19 + ext) {
                     pos = 19 + ext;
@@ -404,8 +404,8 @@ pub const Repl = struct {
         const now_us: i64 = @as(i64, ts.tv_sec) * 1_000_000 + @divTrunc(ts.tv_nsec, 1000);
         std.mem.writeInt(u64, msg[25..33], @bitCast(now_us - pg_epoch_us), .big);
         msg[33] = if (reply) 1 else 0;
-        if (c.PQputCopyData(self.pg, &msg, msg.len) != 1) return fail("không gửi được feedback");
-        if (c.PQflush(self.pg) != 0) return fail("không flush được feedback");
+        if (c.PQputCopyData(self.pg, &msg, msg.len) != 1) return fail("cannot send feedback");
+        if (c.PQflush(self.pg) != 0) return fail("cannot flush feedback");
     }
 
     fn handle(self: *Repl, raw: []const u8) !void {
@@ -418,9 +418,9 @@ pub const Repl = struct {
             if (advance or raw[17] == 1) try self.sendStatus(self.durable, false);
             return;
         }
-        if (raw[0] != 'w' or raw.len < 25) return fail("gói WAL không hợp lệ");
+        if (raw[0] != 'w' or raw.len < 25) return fail("invalid WAL packet");
         _ = self.arena.reset(.retain_capacity);
-        const msg = pgo.parse(self.arena.allocator(), raw[25..]) catch return fail("không giải mã được pgoutput");
+        const msg = pgo.parse(self.arena.allocator(), raw[25..]) catch return fail("cannot decode pgoutput");
         switch (msg) {
             .begin => |b| {
                 self.in_txn = true;
@@ -441,7 +441,7 @@ pub const Repl = struct {
                 if (std.mem.eql(u8, m.prefix, "duck_ddl")) try self.applyDdl(m.content);
             },
             .other => |k| {
-                std.debug.print("thông điệp {c} chưa hỗ trợ\n", .{k});
+                std.debug.print("message {c} is not supported yet\n", .{k});
                 return error.ReplFailed;
             },
         }
@@ -484,9 +484,9 @@ pub const Repl = struct {
     }
 
     fn stream(self: *Repl, cfg: Config) !void {
-        self.sqlc = c.PQconnectdb(zstr(try std.fmt.allocPrint(gpa, "{s} application_name=duck_replicator", .{cfg.conn})).ptr) orelse return fail("PQconnectdb trả null");
+        self.sqlc = c.PQconnectdb(zstr(try std.fmt.allocPrint(gpa, "{s} application_name=duck_replicator", .{cfg.conn})).ptr) orelse return fail("PQconnectdb returned null");
         if (c.PQstatus(self.sqlc) != c.CONNECTION_OK) return fail(std.mem.span(c.PQerrorMessage(self.sqlc)));
-        self.pg = c.PQconnectdb(zstr(try std.fmt.allocPrint(gpa, "{s} replication=database", .{cfg.conn})).ptr) orelse return fail("PQconnectdb trả null");
+        self.pg = c.PQconnectdb(zstr(try std.fmt.allocPrint(gpa, "{s} replication=database", .{cfg.conn})).ptr) orelse return fail("PQconnectdb returned null");
         if (c.PQstatus(self.pg) != c.CONNECTION_OK) return fail(std.mem.span(c.PQerrorMessage(self.pg)));
         self.has_conns = true;
         defer self.closeConns();
@@ -495,7 +495,7 @@ pub const Repl = struct {
         if (start_lsn == 0) {
             start_lsn = try self.snapshot(cfg);
         } else {
-            const cres = c.PQexec(self.pg, zstr(try std.fmt.allocPrint(gpa, "CREATE_REPLICATION_SLOT {s} LOGICAL pgoutput", .{cfg.slot})).ptr) orelse return fail("PQexec trả null");
+            const cres = c.PQexec(self.pg, zstr(try std.fmt.allocPrint(gpa, "CREATE_REPLICATION_SLOT {s} LOGICAL pgoutput", .{cfg.slot})).ptr) orelse return fail("PQexec returned null");
             if (c.PQresultStatus(cres) != c.PGRES_TUPLES_OK) {
                 const msg = std.mem.span(c.PQresultErrorMessage(cres));
                 if (std.mem.indexOf(u8, msg, "already exists") == null) return fail(msg);
@@ -504,13 +504,13 @@ pub const Repl = struct {
         }
 
         if (start_lsn >= cfg.endpos) {
-            std.debug.print("đã đạt endpos, không có gì để stream\n", .{});
+            std.debug.print("endpos reached, nothing to stream\n", .{});
             return;
         }
 
         var lb: [32]u8 = undefined;
         const start_sql = try std.fmt.allocPrint(gpa, "START_REPLICATION SLOT {s} LOGICAL {s} (proto_version '1', publication_names '{s}', binary 'true', messages 'true')", .{ cfg.slot, lsnText(&lb, start_lsn), cfg.pub_name });
-        const sres = c.PQexec(self.pg, zstr(start_sql).ptr) orelse return fail("PQexec trả null");
+        const sres = c.PQexec(self.pg, zstr(start_sql).ptr) orelse return fail("PQexec returned null");
         try pqCheck(sres, c.PGRES_COPY_BOTH);
         c.PQclear(sres);
         self.durable = start_lsn;
@@ -530,14 +530,14 @@ pub const Repl = struct {
                 continue;
             }
             if (n == -1) break;
-            if (n < 0) return fail("kết nối replication bị lỗi");
+            if (n < 0) return fail("replication connection failed");
             defer c.PQfreemem(buf);
             try self.handle(buf[0..@intCast(n)]);
         }
         if (self.group_open) try self.commitGroup(self.last_end);
         const streamed = self.total_rows - rows_before;
         const secs = @as(f64, @floatFromInt(nowMs() - t0)) / 1000.0;
-        std.debug.print("stream: {d} dòng, {d:.3}s, {d:.0} dòng/s, lsn bền={X}/{X}\n", .{
+        std.debug.print("stream: {d} rows, {d:.3}s, {d:.0} rows/s, durable lsn={X}/{X}\n", .{
             streamed, secs, @as(f64, @floatFromInt(streamed)) / secs, self.durable >> 32, self.durable & 0xffffffff,
         });
     }
@@ -547,7 +547,7 @@ pub const Repl = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const files = partsink.listPartFiles(self.main.db, pc, self.db_dir, self.main_path, arena.allocator()) catch |e| {
-            if (e == error.ReplFailed) return fail("không liệt kê được file partition cũ");
+            if (e == error.ReplFailed) return fail("cannot list old partition files");
             return e;
         };
         var removed: usize = 0;
@@ -560,13 +560,13 @@ pub const Repl = struct {
             unlinkPart(f.path);
             removed += 1;
         }
-        if (removed > 0 or kept > 0) std.debug.print("snapshot: xóa {d} file partition {s} cũ, giữ {d} file không có dấu partition\n", .{ removed, pc.name, kept });
+        if (removed > 0 or kept > 0) std.debug.print("snapshot: removed {d} old partition files {s}, kept {d} files without the partition mark\n", .{ removed, pc.name, kept });
     }
 
     fn readMeta(self: *Repl) !u64 {
         var meta_res: c.duckdb_result = undefined;
         defer c.duckdb_destroy_result(&meta_res);
-        if (c.duckdb_query(self.main.db, "SELECT lsn FROM _meta", &meta_res) != c.DuckDBSuccess) return fail("không đọc được _meta");
+        if (c.duckdb_query(self.main.db, "SELECT lsn FROM _meta", &meta_res) != c.DuckDBSuccess) return fail("cannot read _meta");
         return @intCast(c.duckdb_value_int64(&meta_res, 0, 0));
     }
 
@@ -577,7 +577,7 @@ pub const Repl = struct {
         self.abortParts();
         for (self.parts, 0..) |_, pi| try self.cleanStale(pi);
         try pqRun(self.sqlc, try std.fmt.allocPrint(gpa, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '{s}'", .{cfg.slot}), c.PGRES_TUPLES_OK);
-        const cres = c.PQexec(self.pg, zstr(try std.fmt.allocPrint(gpa, "CREATE_REPLICATION_SLOT {s} LOGICAL pgoutput EXPORT_SNAPSHOT", .{cfg.slot})).ptr) orelse return fail("PQexec trả null");
+        const cres = c.PQexec(self.pg, zstr(try std.fmt.allocPrint(gpa, "CREATE_REPLICATION_SLOT {s} LOGICAL pgoutput EXPORT_SNAPSHOT", .{cfg.slot})).ptr) orelse return fail("PQexec returned null");
         try pqCheck(cres, c.PGRES_TUPLES_OK);
         const consistent = try gpa.dupe(u8, cell(cres, 0, 1));
         const snap = try gpa.dupe(u8, cell(cres, 0, 2));
@@ -597,7 +597,7 @@ pub const Repl = struct {
         try pqRun(self.sqlc, try std.fmt.allocPrint(gpa, "SET TRANSACTION SNAPSHOT '{s}'", .{snap}), c.PGRES_COMMAND_OK);
         try self.openGroup();
         for (self.main.tables, 0..) |t, ti| {
-            const cp = c.PQexec(self.sqlc, zstr(try std.fmt.allocPrint(gpa, "COPY (SELECT {s} FROM \"{s}\") TO STDOUT (FORMAT binary)", .{ collist[ti], t.name })).ptr) orelse return fail("PQexec trả null");
+            const cp = c.PQexec(self.sqlc, zstr(try std.fmt.allocPrint(gpa, "COPY (SELECT {s} FROM \"{s}\") TO STDOUT (FORMAT binary)", .{ collist[ti], t.name })).ptr) orelse return fail("PQexec returned null");
             try pqCheck(cp, c.PGRES_COPY_OUT);
             c.PQclear(cp);
             try self.loadCopy(self.sqlc, ti, ncols[ti]);
@@ -607,13 +607,13 @@ pub const Repl = struct {
         try self.commitSnapshot(snap_lsn);
         try self.enforceCap(snap_lsn);
         const secs = @as(f64, @floatFromInt(nowMs() - t0)) / 1000.0;
-        std.debug.print("snapshot: {d} dòng, {d:.3}s, {d:.0} dòng/s, từ {s}\n", .{ self.total_rows, secs, @as(f64, @floatFromInt(self.total_rows)) / secs, consistent });
+        std.debug.print("snapshot: {d} rows, {d:.3}s, {d:.0} rows/s, from {s}\n", .{ self.total_rows, secs, @as(f64, @floatFromInt(self.total_rows)) / secs, consistent });
         return snap_lsn;
     }
 };
 
 pub fn parseLsn(s: []const u8) !u64 {
-    const i = std.mem.indexOfScalar(u8, s, '/') orelse return fail("lsn sai định dạng");
+    const i = std.mem.indexOfScalar(u8, s, '/') orelse return fail("invalid LSN format");
     const hi = std.fmt.parseInt(u64, s[0..i], 16) catch return fail("lsn sai");
     const lo = std.fmt.parseInt(u64, s[i + 1 ..], 16) catch return fail("lsn sai");
     return (hi << 32) | lo;
@@ -642,7 +642,7 @@ fn seqName(dflt: []const u8) !?[]const u8 {
 
 fn loadColumns(sqlc: *c.PGconn, table: []const u8) ![]pgo.Column {
     const q = try std.fmt.allocPrint(gpa, "SELECT a.attname::text, a.atttypid::int8, a.atttypmod::int4, EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND a.attnum = ANY (i.indkey::int2[]) AND (i.indisreplident OR (i.indisprimary AND NOT EXISTS (SELECT 1 FROM pg_index j WHERE j.indrelid = a.attrelid AND j.indisreplident)))), COALESCE((SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum), '') FROM pg_attribute a WHERE a.attrelid = '\"{s}\"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum", .{table});
-    const res = c.PQexec(sqlc, zstr(q).ptr) orelse return fail("PQexec trả null");
+    const res = c.PQexec(sqlc, zstr(q).ptr) orelse return fail("PQexec returned null");
     defer c.PQclear(res);
     try pqCheck(res, c.PGRES_TUPLES_OK);
     const n: usize = @intCast(c.PQntuples(res));
@@ -666,18 +666,18 @@ fn parseTables(spec: []const u8, duckdb_only: bool) ![]Table {
     var list: std.ArrayList(Table) = .empty;
     var it = std.mem.splitScalar(u8, spec, ',');
     while (it.next()) |item| {
-        const colon = std.mem.indexOfScalar(u8, item, ':') orelse return fail("tables phải có dạng tên:appender");
+        const colon = std.mem.indexOfScalar(u8, item, ':') orelse return fail("tables must have the form name:appender");
         const w = item[colon + 1 ..];
         if (std.mem.eql(u8, w, "sql") and !duckdb_only) {
-            std.debug.print("cảnh báo: bảng {s} dùng writer sql khi duck.duckdb_only tắt, coi như appender\n", .{item[0..colon]});
+            std.debug.print("warning: table {s} uses the sql writer while duck.duckdb_only is off, treated as appender\n", .{item[0..colon]});
         } else if (std.mem.eql(u8, w, "bag")) {
-            std.debug.print("cảnh báo: bảng {s} dùng writer bag đã bỏ, coi như appender\n", .{item[0..colon]});
+            std.debug.print("warning: table {s} uses the removed bag writer, treated as appender\n", .{item[0..colon]});
         } else if (!std.mem.eql(u8, w, "appender") and !std.mem.eql(u8, w, "sql")) {
-            return fail("writer của bảng phải là appender, hoặc sql khi duck.duckdb_only = on");
+            return fail("table writer must be appender, or sql when duck.duckdb_only = on");
         }
         try list.append(gpa, .{ .name = item[0..colon] });
     }
-    if (list.items.len == 0) return fail("tables trống");
+    if (list.items.len == 0) return fail("tables is empty");
     return list.items;
 }
 
@@ -685,7 +685,7 @@ fn crashAfterParts() void {
     const p = std.c.getenv("DUCK_TEST_CRASH_AFTER_PARTS") orelse return;
     if (std.c.access(p, 0) != 0) return;
     _ = std.c.unlink(p);
-    std.debug.print("duck: test hook dừng tiến trình sau commit partition\n", .{});
+    std.debug.print("duck: test hook stops the process after partition commit\n", .{});
     _ = std.c.kill(std.c.getpid(), .KILL);
 }
 
@@ -698,9 +698,9 @@ fn parseBindings(self: *Repl, spec: []const u8) !void {
         const part = f.next() orelse return fail("binding sai");
         const read = f.next() orelse return fail("binding sai");
         if (f.next() != null) return fail("binding sai");
-        const ti = self.tableIndex(table) orelse return fail("binding tham chiếu bảng không có trong tables");
-        self.main.tables[ti].part = partIndex(self.parts, part) orelse return fail("binding tham chiếu partition không tồn tại");
-        if (!std.mem.eql(u8, read, part)) return fail("partition đọc phải trùng partition ghi");
+        const ti = self.tableIndex(table) orelse return fail("binding references a table not in tables");
+        self.main.tables[ti].part = partIndex(self.parts, part) orelse return fail("binding references a partition that does not exist");
+        if (!std.mem.eql(u8, read, part)) return fail("read partition must match write partition");
         self.main.tables[ti].read_part = self.main.tables[ti].part;
     }
 }
@@ -733,9 +733,9 @@ fn sleepUnlessStopped(cfg: Config, seconds: u32) void {
 pub fn run(cfg: Config) !void {
     dblock.init();
     var db: c.duckdb_database = undefined;
-    if (c.duckdb_open(zstr(cfg.db_path).ptr, &db) != c.DuckDBSuccess) return fail("không mở được file duckdb");
+    if (c.duckdb_open(zstr(cfg.db_path).ptr, &db) != c.DuckDBSuccess) return fail("cannot open the duckdb file");
     var dbc: c.duckdb_connection = undefined;
-    if (c.duckdb_connect(db, &dbc) != c.DuckDBSuccess) return fail("không kết nối được duckdb");
+    if (c.duckdb_connect(db, &dbc) != c.DuckDBSuccess) return fail("cannot connect to duckdb");
     const db_dir = std.fs.path.dirname(cfg.db_path) orelse ".";
     var repl = Repl{
         .main = .{ .db = dbc, .tables = try parseTables(cfg.tables_spec, cfg.duckdb_only) },
@@ -761,16 +761,16 @@ pub fn run(cfg: Config) !void {
     }
     partmanager.g_ctx = &repl.ctx;
     if (cfg.sql_listen) |listen| {
-        const token = cfg.token orelse return fail("sql= cần token");
-        const colon = std.mem.lastIndexOfScalar(u8, listen, ':') orelse return fail("sql= phải có dạng host:port");
-        const port = std.fmt.parseInt(u16, listen[colon + 1 ..], 10) catch return fail("cổng sql sai");
+        const token = cfg.token orelse return fail("sql= requires a token");
+        const colon = std.mem.lastIndexOfScalar(u8, listen, ':') orelse return fail("sql= must have the form host:port");
+        const port = std.fmt.parseInt(u16, listen[colon + 1 ..], 10) catch return fail("invalid sql port");
         sqlendpoint.start(.{ .host = listen[0..colon], .port = port, .token = token, .db = db });
     }
 
     while (true) {
         if (cfg.should_stop) |stop| if (stop()) return;
         repl.stream(cfg) catch |err| {
-            std.debug.print("duck: stream dừng với lỗi {s}, thử lại sau {d} giây\n", .{ @errorName(err), retry_seconds });
+            std.debug.print("duck: stream stopped with error {s}, retrying in {d} seconds\n", .{ @errorName(err), retry_seconds });
             repl.abortAttempt();
             sleepUnlessStopped(cfg, retry_seconds);
             continue;
