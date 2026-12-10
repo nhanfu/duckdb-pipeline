@@ -140,9 +140,9 @@ pub fn hasTableOn(conn: c.duckdb_connection, name: []const u8) !bool {
     return c.duckdb_value_int64(&res, 0, 0) > 0;
 }
 
-pub fn partNoDml(table: []const u8, kind: []const u8) Fail {
-    std.debug.print("message {s} on partition table {s}: only INSERT is supported\n", .{ kind, table });
-    return error.ReplFailed;
+pub fn isBag(cat: []const pgo.Column) bool {
+    for (cat) |cc| if (cc.is_key) return false;
+    return true;
 }
 
 pub fn parsePartitions(spec: []const u8) ![]PartCfg {
@@ -755,6 +755,12 @@ pub fn insertRow(ps: *PartSink, ti: usize, main: *const Table, vals: []const pgo
     try beginPart(ps);
     if (!ps.sink.tables[ti].ready) try setupTable(&ps.sink, ti, main.cols, main.cat);
     try appendRow(&ps.sink, ti, vals);
+}
+
+pub fn deleteRow(ps: *PartSink, ti: usize, main: *const Table, vals: []const pgo.Value) !void {
+    try beginPart(ps);
+    if (!ps.sink.tables[ti].ready) try setupTable(&ps.sink, ti, main.cols, main.cat);
+    _ = try queueDelete(&ps.sink, ti, vals);
 }
 
 pub fn flushPart(ps: *PartSink) !usize {

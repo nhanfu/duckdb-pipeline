@@ -32,7 +32,6 @@ const openDuck = partmanager.openDuck;
 const unlinkPart = partsink.unlinkPart;
 const keyFromPath = partsink.keyFromPath;
 const closePartHandles = partmanager.closePartHandles;
-const partNoDml = partsink.partNoDml;
 const parsePartitions = partsink.parsePartitions;
 
 fn nowMs() i64 {
@@ -112,11 +111,29 @@ pub const Repl = struct {
         const mt = &self.main.tables[ti];
         const pi = mt.part.?;
         const idx = keyIndex(mt.cols, self.parts[pi].key) orelse return fail("partition table is missing the key column");
+        if (vals[idx] == .null) return fail("partition key is NULL in the replicated row; use REPLICA IDENTITY FULL on the table");
         var kb: [32]u8 = undefined;
         const v = try partsink.keyText(mt.kinds[idx], vals[idx], &kb);
         const ps = try self.acquirePart(pi, v);
         if (!self.snapshotting and self.txn_lsn <= ps.lsn) return null;
         return ps;
+    }
+
+    fn deletePart(self: *Repl, ti: usize, vals: []const pgo.Value) !void {
+        const ps = (try self.partFor(ti, vals)) orelse return;
+        try partsink.deleteRow(ps, ti, &self.main.tables[ti], vals);
+    }
+
+    fn updatePart(self: *Repl, ti: usize, old_key: ?[]const pgo.Value, new: []const pgo.Value) !void {
+        const mt = &self.main.tables[ti];
+        const bag = partsink.isBag(mt.cat);
+        if (old_key) |k| {
+            try self.deletePart(ti, k);
+        } else if (bag) {
+            return fail("update of a table without primary key needs REPLICA IDENTITY FULL so the old row is known");
+        }
+        if (!bag) try self.deletePart(ti, new);
+        try self.insertPart(ti, new);
     }
 
     fn insertPart(self: *Repl, ti: usize, vals: []const pgo.Value) !void {
@@ -268,7 +285,11 @@ pub const Repl = struct {
     }
 
     fn applyDelete(self: *Repl, ti: usize, key: []const pgo.Value) !void {
-        if (self.main.tables[ti].part != null) return partNoDml(self.main.tables[ti].name, "D");
+        if (self.main.tables[ti].part != null) {
+            try self.openGroup();
+            self.countChange();
+            return self.deletePart(ti, key);
+        }
         try self.openGroup();
         self.countChange();
         try self.queueDelete(ti, key);
@@ -290,7 +311,11 @@ pub const Repl = struct {
     }
 
     fn applyUpdate(self: *Repl, ti: usize, old_key: ?[]const pgo.Value, new: []const pgo.Value) !void {
-        if (self.main.tables[ti].part != null) return partNoDml(self.main.tables[ti].name, "U");
+        if (self.main.tables[ti].part != null) {
+            try self.openGroup();
+            self.countChange();
+            return self.updatePart(ti, old_key, new);
+        }
         try self.openGroup();
         self.countChange();
         if (old_key) |k| try self.queueDelete(ti, k);
