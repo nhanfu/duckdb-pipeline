@@ -23,6 +23,8 @@
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
 #include "port/pg_bswap.h"
+#include "mb/pg_wchar.h"
+#include "storage/fd.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -518,23 +520,16 @@ static bool route_read(QueryDesc *qd)
 	return true;
 }
 
-static bool insert_into_partition(QueryDesc *qd)
+static bool relation_partitioned(Oid relid)
 {
-	PlannedStmt *ps = qd->plannedstmt;
 	const DuckDbCfg *d;
-	RangeTblEntry *rte;
 	char *name;
 	bool hit;
 
-	if (ps->commandType != CMD_INSERT || list_length(ps->resultRelations) != 1)
-		return false;
 	d = current_cfg();
 	if (d == NULL)
 		return false;
-	rte = rt_fetch(linitial_int(ps->resultRelations), ps->rtable);
-	if (rte->rtekind != RTE_RELATION)
-		return false;
-	name = get_rel_name(rte->relid);
+	name = get_rel_name(relid);
 	if (name == NULL)
 		return false;
 	hit = duck_partition_table(d->name, name);
@@ -542,25 +537,45 @@ static bool insert_into_partition(QueryDesc *qd)
 	return hit;
 }
 
+static bool insert_into_partition(QueryDesc *qd)
+{
+	PlannedStmt *ps = qd->plannedstmt;
+	RangeTblEntry *rte;
+
+	if (ps->commandType != CMD_INSERT || list_length(ps->resultRelations) != 1)
+		return false;
+	rte = rt_fetch(linitial_int(ps->resultRelations), ps->rtable);
+	if (rte->rtekind != RTE_RELATION)
+		return false;
+	return relation_partitioned(rte->relid);
+}
+
+static void exec_write(const char *sql, DuckResult *res, const char *what, bool partition)
+{
+	if (partition && !txn_open && !IsTransactionBlock())
+	{
+		duck_exec_or_error(sql, res, what);
+		return;
+	}
+	txn_begin_if_needed();
+	txn_wrote = true;
+	duck_exec_or_error(sql, res, what);
+}
+
 static void route_write(QueryDesc *qd)
 {
 	DuckResult res;
 	uint64 n;
 	const char *p;
+	bool partition;
 
 	if (qd->plannedstmt->hasReturning)
 		ereport(ERROR, (errmsg("duck: RETURNING chưa được hỗ trợ khi duck.duckdb_only = on")));
 	if (qd->params != NULL && qd->params->numParams > 0)
 		ereport(ERROR, (errmsg("duck: câu lệnh có tham số bind chưa được hỗ trợ khi duck.duckdb_only = on")));
 
-	if (!txn_open && !IsTransactionBlock() && insert_into_partition(qd))
-		duck_exec_or_error(statement_text(qd), &res, "ghi vào bảng partition");
-	else
-	{
-		txn_begin_if_needed();
-		txn_wrote = true;
-		duck_exec_or_error(statement_text(qd), &res, "ghi vào DuckDB");
-	}
+	partition = !txn_open && !IsTransactionBlock() && insert_into_partition(qd);
+	exec_write(statement_text(qd), &res, partition ? "ghi vào bảng partition" : "ghi vào DuckDB", partition);
 
 	p = strrchr(res.tag, ' ');
 	n = p != NULL ? strtoull(p + 1, NULL, 10) : 0;
@@ -737,13 +752,110 @@ static bool utility_allowed(Node *stmt)
 #define COPY_BATCH_ROWS 1000
 #define PG_EPOCH_OFFSET_US INT64CONST(946684800000000)
 
-static bool copy_stmt_routable(CopyStmt *stmt)
+typedef struct CopyCsvOpts
+{
+	bool csv;
+	bool header;
+	char delimiter;
+	char quote;
+	char escape;
+	bool escape_set;
+	const char *null_str;
+} CopyCsvOpts;
+
+static bool copy_opt_char(DefElem *d, char *out)
+{
+	const char *s;
+
+	if (d->arg == NULL || !IsA(d->arg, String))
+		return false;
+	s = strVal(d->arg);
+	if (strlen(s) != 1)
+		return false;
+	*out = s[0];
+	return true;
+}
+
+static bool copy_opt_bool(DefElem *d, bool *out)
+{
+	if (d->arg == NULL)
+	{
+		*out = true;
+		return true;
+	}
+	if (IsA(d->arg, Boolean))
+	{
+		*out = boolVal(d->arg);
+		return true;
+	}
+	if (IsA(d->arg, Integer))
+	{
+		if (intVal(d->arg) != 0 && intVal(d->arg) != 1)
+			return false;
+		*out = intVal(d->arg) == 1;
+		return true;
+	}
+	if (IsA(d->arg, String))
+	{
+		const char *s = strVal(d->arg);
+
+		if (pg_strcasecmp(s, "true") == 0 || pg_strcasecmp(s, "on") == 0)
+			*out = true;
+		else if (pg_strcasecmp(s, "false") == 0 || pg_strcasecmp(s, "off") == 0)
+			*out = false;
+		else
+			return false;
+		return true;
+	}
+	return false;
+}
+
+static bool copy_csv_options(CopyStmt *stmt, CopyCsvOpts *o)
+{
+	ListCell *lc;
+	bool ok = true;
+
+	memset(o, 0, sizeof *o);
+	o->delimiter = ',';
+	o->quote = '"';
+	o->null_str = "";
+	foreach (lc, stmt->options)
+	{
+		DefElem *d = lfirst_node(DefElem, lc);
+
+		if (strcmp(d->defname, "format") == 0)
+			o->csv = d->arg != NULL && IsA(d->arg, String) && strcmp(strVal(d->arg), "csv") == 0;
+		else if (strcmp(d->defname, "delimiter") == 0)
+			ok = ok && copy_opt_char(d, &o->delimiter);
+		else if (strcmp(d->defname, "quote") == 0)
+			ok = ok && copy_opt_char(d, &o->quote);
+		else if (strcmp(d->defname, "escape") == 0)
+		{
+			ok = ok && copy_opt_char(d, &o->escape);
+			o->escape_set = true;
+		}
+		else if (strcmp(d->defname, "null") == 0)
+		{
+			if (d->arg == NULL || !IsA(d->arg, String))
+				ok = false;
+			else
+				o->null_str = strVal(d->arg);
+		}
+		else if (strcmp(d->defname, "header") == 0)
+			ok = ok && copy_opt_bool(d, &o->header);
+		else
+			ok = false;
+	}
+	if (!o->escape_set)
+		o->escape = o->quote;
+	return o->csv && ok;
+}
+
+static bool copy_stmt_binary(CopyStmt *stmt)
 {
 	ListCell *lc;
 	bool binary = false;
 
-	if (!stmt->is_from || stmt->is_program || stmt->filename != NULL || stmt->whereClause != NULL)
-		return false;
 	foreach (lc, stmt->options)
 	{
 		DefElem *d = lfirst_node(DefElem, lc);
@@ -754,21 +866,30 @@ static bool copy_stmt_routable(CopyStmt *stmt)
 	return binary;
 }
 
-static void copy_send_in_response(int ncols)
+static bool copy_stmt_routable(CopyStmt *stmt)
+{
+	CopyCsvOpts o;
+
+	if (!stmt->is_from || stmt->is_program || stmt->filename != NULL || stmt->whereClause != NULL)
+		return false;
+	return copy_stmt_binary(stmt) || copy_csv_options(stmt, &o);
+}
+
+static void copy_send_in_response(int ncols, int format)
 {
 	StringInfoData b;
 	int i;
 
 	pq_beginmessage(&b, 'G');
-	pq_sendbyte(&b, 1);
+	pq_sendbyte(&b, format);
 	pq_sendint16(&b, (uint16) ncols);
 	for (i = 0; i < ncols; i++)
-		pq_sendint16(&b, 1);
+		pq_sendint16(&b, format);
 	pq_endmessage(&b);
 	pq_flush();
 }
 
-static void copy_read_all(StringInfo data)
+static void copy_read_all(StringInfo data, FILE *out)
 {
 	StringInfoData msg;
 
@@ -783,7 +904,12 @@ static void copy_read_all(StringInfo data)
 			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: mất kết nối khi COPY vào DuckDB")));
 		if (pq_getmessage(&msg, PQ_LARGE_MESSAGE_LIMIT))
 			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: mất kết nối khi COPY vào DuckDB")));
-		if (mtype == 'd')
+		if (mtype == 'd' && out != NULL)
+		{
+			if (msg.len > 0 && fwrite(msg.data, 1, msg.len, out) != (size_t) msg.len)
+				ereport(ERROR, (errcode_for_file_access(), errmsg("duck: không ghi được file tạm cho COPY CSV: %m")));
+		}
+		else if (mtype == 'd')
 			appendBinaryStringInfo(data, msg.data, msg.len);
 		else if (mtype == 'c')
 			break;
@@ -939,6 +1065,113 @@ static void copy_append_value(StringInfo s, Oid typid, const char *p, int len)
 	ereport(ERROR, (errmsg("duck: COPY chưa hỗ trợ kiểu cột OID %u hoặc độ dài trường không hợp lệ", typid)));
 }
 
+static void copy_append_literal(StringInfo s, const char *v)
+{
+	copy_append_text(s, v, (int) strlen(v));
+}
+
+static void copy_csv_from_duckdb(CopyStmt *stmt, const CopyCsvOpts *o, QueryCompletion *qc)
+{
+	StringInfoData sql;
+	char path[MAXPGPATH];
+	char ch[2] = {0, 0};
+	Oid relid;
+	ListCell *lc;
+	int ncols = list_length(stmt->attlist);
+	FILE *volatile f;
+	DuckResult res;
+	const char *p;
+	bool partition;
+	int i;
+
+	if (ncols == 0)
+		ereport(ERROR, (errmsg("duck: COPY vào DuckDB phải liệt kê tên cột")));
+	if (GetDatabaseEncoding() != PG_UTF8 || pg_get_client_encoding() != PG_UTF8)
+		ereport(ERROR, (errmsg("duck: COPY CSV vào DuckDB cần client_encoding và encoding của database là UTF8")));
+	relid = RangeVarGetRelid(stmt->relation, AccessShareLock, false);
+	if (!relation_routable(relid))
+		ereport(ERROR, (errmsg("duck: COPY vào bảng không thuộc DuckDB")));
+	partition = relation_partitioned(relid);
+	initStringInfo(&sql);
+	appendStringInfoString(&sql, partition ? "INSERT INTO " : "COPY ");
+	copy_append_ident(&sql, get_rel_name(relid));
+	appendStringInfoString(&sql, " (");
+	foreach (lc, stmt->attlist)
+	{
+		char *cname = strVal(lfirst(lc));
+
+		if (get_attnum(relid, cname) == InvalidAttrNumber)
+			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN), errmsg("cột \"%s\" không tồn tại", cname)));
+		if (lc != list_head(stmt->attlist))
+			appendStringInfoString(&sql, ", ");
+		copy_append_ident(&sql, cname);
+	}
+	snprintf(path, sizeof path, "%s/duck_copy_%d.csv", DataDir, MyProcPid);
+	if (partition)
+	{
+		appendStringInfoString(&sql, ") SELECT * FROM read_csv(");
+		copy_append_literal(&sql, path);
+		appendStringInfoString(&sql, ", auto_detect = false, allow_quoted_nulls = false, delim = ");
+		ch[0] = o->delimiter;
+		copy_append_literal(&sql, ch);
+		appendStringInfoString(&sql, ", quote = ");
+		ch[0] = o->quote;
+		copy_append_literal(&sql, ch);
+		appendStringInfoString(&sql, ", escape = ");
+		ch[0] = o->escape;
+		copy_append_literal(&sql, ch);
+		appendStringInfoString(&sql, ", nullstr = ");
+		copy_append_literal(&sql, o->null_str);
+		appendStringInfo(&sql, ", header = %s, columns = {", o->header ? "true" : "false");
+		for (i = 0; i < ncols; i++)
+			appendStringInfo(&sql, "%s'c%d': 'VARCHAR'", i > 0 ? ", " : "", i);
+		appendStringInfoString(&sql, "})");
+	}
+	else
+	{
+		appendStringInfoString(&sql, ") FROM ");
+		copy_append_literal(&sql, path);
+		appendStringInfoString(&sql, " (FORMAT CSV, AUTO_DETECT false, ALLOW_QUOTED_NULLS false, DELIMITER ");
+		ch[0] = o->delimiter;
+		copy_append_literal(&sql, ch);
+		appendStringInfoString(&sql, ", QUOTE ");
+		ch[0] = o->quote;
+		copy_append_literal(&sql, ch);
+		appendStringInfoString(&sql, ", ESCAPE ");
+		ch[0] = o->escape;
+		copy_append_literal(&sql, ch);
+		appendStringInfoString(&sql, ", NULL ");
+		copy_append_literal(&sql, o->null_str);
+		appendStringInfo(&sql, ", HEADER %s)", o->header ? "true" : "false");
+	}
+
+	f = AllocateFile(path, PG_BINARY_W);
+	if (f == NULL)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("duck: không tạo được file tạm \"%s\" cho COPY CSV: %m", path)));
+	PG_TRY();
+	{
+		copy_send_in_response(ncols, 0);
+		copy_read_all(NULL, f);
+		if (FreeFile(f) != 0)
+		{
+			f = NULL;
+			ereport(ERROR, (errcode_for_file_access(), errmsg("duck: không đóng được file tạm \"%s\" cho COPY CSV: %m", path)));
+		}
+		f = NULL;
+		exec_write(sql.data, &res, "COPY CSV vào DuckDB", partition);
+	}
+	PG_FINALLY();
+	{
+		if (f != NULL)
+			FreeFile(f);
+		unlink(path);
+	}
+	PG_END_TRY();
+	p = strrchr(res.tag, ' ');
+	if (qc != NULL)
+		SetQueryCompletion(qc, CMDTAG_COPY, p != NULL ? strtoull(p + 1, NULL, 10) : 0);
+}
+
 static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 {
 	StringInfoData data;
@@ -954,13 +1187,21 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 	int64 total = 0;
 	int batch = 0;
 	DuckResult res;
+	CopyCsvOpts csv;
+	bool partition;
 
+	if (!copy_stmt_binary(stmt) && copy_csv_options(stmt, &csv))
+	{
+		copy_csv_from_duckdb(stmt, &csv, qc);
+		return;
+	}
 	if (ncols == 0)
 		ereport(ERROR, (errmsg("duck: COPY vào DuckDB phải liệt kê tên cột")));
 	relid = RangeVarGetRelid(stmt->relation, AccessShareLock, false);
 	if (!relation_routable(relid))
 		ereport(ERROR, (errmsg("duck: COPY vào bảng không thuộc DuckDB")));
 	relname = get_rel_name(relid);
+	partition = relation_partitioned(relid);
 	types = palloc(sizeof(Oid) * ncols);
 	initStringInfo(&sql);
 	appendStringInfoString(&sql, "INSERT INTO ");
@@ -981,9 +1222,9 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 	}
 	appendStringInfoString(&sql, ") VALUES ");
 
-	copy_send_in_response(ncols);
+	copy_send_in_response(ncols, 1);
 	initStringInfo(&data);
-	copy_read_all(&data);
+	copy_read_all(&data, NULL);
 
 	copy_need(&data, &pos, 11 + 4 + 4);
 	if (memcmp(data.data, "PGCOPY\n\377\r\n\0", 11) != 0)
@@ -998,8 +1239,6 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 	copy_need(&data, &pos, (size_t) extlen);
 	pos += (size_t) extlen;
 
-	txn_begin_if_needed();
-	txn_wrote = true;
 	for (;;)
 	{
 		uint16 nf;
@@ -1040,9 +1279,9 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 		appendStringInfoChar(&sql, ')');
 		batch++;
 		total++;
-		if (batch == COPY_BATCH_ROWS)
+		if (batch == COPY_BATCH_ROWS && !partition)
 		{
-			duck_exec_or_error(sql.data, &res, "COPY vào DuckDB");
+			exec_write(sql.data, &res, "COPY vào DuckDB", false);
 			resetStringInfo(&sql);
 			appendStringInfoString(&sql, "INSERT INTO ");
 			copy_append_ident(&sql, relname);
@@ -1058,7 +1297,7 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 		}
 	}
 	if (batch > 0)
-		duck_exec_or_error(sql.data, &res, "COPY vào DuckDB");
+		exec_write(sql.data, &res, "COPY vào DuckDB", partition);
 	if (qc != NULL)
 		SetQueryCompletion(qc, CMDTAG_COPY, (uint64) total);
 }

@@ -249,7 +249,7 @@ fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool 
     if (st != c.DuckDBSuccess) return sendFrame(fd, 'E', std.mem.span(c.duckdb_result_error(&r)));
     if (anyOf(w, &.{ "CREATE", "ALTER", "DROP" })) handlers.afterDdl(&sess.pending_ddl, sess.in_txn, sess.conn, sql);
 
-    const dml = std.ascii.eqlIgnoreCase(w, "INSERT") or std.ascii.eqlIgnoreCase(w, "UPDATE") or std.ascii.eqlIgnoreCase(w, "DELETE");
+    const dml = std.ascii.eqlIgnoreCase(w, "INSERT") or std.ascii.eqlIgnoreCase(w, "UPDATE") or std.ascii.eqlIgnoreCase(w, "DELETE") or std.ascii.eqlIgnoreCase(w, "COPY");
     const ncols = c.duckdb_column_count(&r);
     if (ncols > 0 and !dml) return sendRows(.{ .fd = fd, .a = a }, &r);
 
@@ -259,6 +259,7 @@ fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool 
         if (std.ascii.eqlIgnoreCase(w, "INSERT")) break :blk std.fmt.bufPrint(&tag_buf, "INSERT 0 {d}", .{changed}) catch "INSERT";
         if (std.ascii.eqlIgnoreCase(w, "UPDATE")) break :blk std.fmt.bufPrint(&tag_buf, "UPDATE {d}", .{changed}) catch "UPDATE";
         if (std.ascii.eqlIgnoreCase(w, "DELETE")) break :blk std.fmt.bufPrint(&tag_buf, "DELETE {d}", .{changed}) catch "DELETE";
+        if (std.ascii.eqlIgnoreCase(w, "COPY")) break :blk std.fmt.bufPrint(&tag_buf, "COPY {d}", .{changed}) catch "COPY";
         break :blk std.ascii.upperString(&tag_buf, w);
     };
     return sendFrame(fd, 'C', tag);

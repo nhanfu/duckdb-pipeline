@@ -63,6 +63,11 @@ Worker chỉ được đăng ký khi đã preload extension và có đủ `duck.
 
 - **SELECT** (`duck.route_reads = on`): chỉ áp dụng cho `SELECT` thuần trên bảng người dùng, không dùng catalog, bảng tạm, `FOR UPDATE`, hàm trả bảng. Nếu DuckDB lỗi hoặc không chuyển được kiểu, truy vấn chạy lại trên Postgres. Nếu đang trong transaction DuckDB thì lỗi được báo ngay.
 - **INSERT, UPDATE, DELETE, MERGE** (`duck.duckdb_only = on`): gửi câu lệnh gốc sang DuckDB. Không hỗ trợ `RETURNING` và tham số bind.
+- **COPY ... FROM STDIN** (`duck.duckdb_only = on`, phải liệt kê cột):
+  - `FORMAT binary`: đọc luồng PGCOPY, dựng các lô `INSERT ... VALUES` gửi sang DuckDB.
+  - `FORMAT csv`: ghi dữ liệu client vào file tạm `duck_copy_<pid>.csv` trong data directory, chạy `COPY ... FROM '<file>' (FORMAT CSV, AUTO_DETECT false, ALLOW_QUOTED_NULLS false, ...)` trên DuckDB trong transaction hiện tại, rồi xóa file kể cả khi lỗi. DuckDB tự ép kiểu theo cột. Số dòng lấy từ `duckdb_rows_changed`, endpoint trả tag `COPY n`. Hỗ trợ `DELIMITER` (1 ký tự), `NULL`, `HEADER` (true/false/on/off/1/0), `QUOTE` (1 ký tự), `ESCAPE` (1 ký tự, mặc định bằng `QUOTE`). Cần client_encoding và encoding database là UTF8. Dòng sai số trường hoặc giá trị không ép được kiểu làm COPY lỗi kèm thông báo của DuckDB và transaction bị rollback.
+  - Bảng partition (`write=partition:...`): COPY đi cùng đường với `INSERT` vào bảng partition, không vào bảng chính. Binary dựng một câu `INSERT INTO t (cột) VALUES ...` duy nhất cho cả luồng, CSV dựng `INSERT INTO t (cột) SELECT * FROM read_csv('<file>', auto_detect = false, ..., columns = {'c0': 'VARCHAR', ...})`. Câu được gửi ở chế độ autocommit, endpoint tách dòng theo khóa partition và ghi vào file của từng khóa dưới `dblock`, bảng chính DuckDB không nhận dòng nào. Với CSV (nguồn `SELECT * FROM read_csv(...)`), endpoint chạy read_csv dạng streaming, ép kiểu theo cột bảng chính và đọc từng chunk: mỗi dòng được gán vào file theo khóa rồi chuyển ngay sang appender (hoặc lô `INSERT` với `writer=insert`) của file đó, không gom cả input vào bộ nhớ. Mọi file đã mở giữ transaction tới cuối lệnh, lỗi ở bất kỳ dòng nào rollback tất cả. Giới hạn giống `INSERT`: tối đa 64 giá trị khóa mỗi lệnh COPY, khóa không được NULL, và COPY trong `BEGIN` bị endpoint từ chối (Postgres rollback). Tag vẫn là `COPY n`.
+  - Tùy chọn khác (`HEADER match`, `FORCE_QUOTE`, `FORCE_NOT_NULL`, `FORCE_NULL`, `ENCODING`, `ON_ERROR`, `DEFAULT`, `FREEZE`, ...), `FORMAT text`, `COPY ... FROM 'file'`, `PROGRAM`, `WHERE` không được định tuyến và bị từ chối như lệnh utility khác.
 - Các lệnh utility khác khi `duck.duckdb_only = on` bị từ chối, trừ transaction control, SET/SHOW, FETCH, PREPARE/EXECUTE/DEALLOCATE và EXPLAIN.
 
 ## Transaction phía Postgres
@@ -97,6 +102,9 @@ Mỗi test dựng một cluster Postgres riêng trong thư mục tạm, nạp `l
 | `duckdb_only` | INSERT, UPDATE, DELETE, DDL đi vào DuckDB, Postgres không đổi |
 | `duckdb_txn` | ROLLBACK và lỗi giữa giao dịch hủy đúng cả DML lẫn DDL |
 | `ddl_wal` | DDL qua WAL áp dụng đúng, bảng ngoài `duck.tables` bị lọc |
+| `copy_csv_duckdb_only` | COPY CSV (mặc định và HEADER, DELIMITER, NULL tùy chỉnh) vào DuckDB khi `duckdb_only` bật, giá trị khớp nguồn Postgres |
+| `copy_partition` | COPY binary và CSV vào bảng partition ghi đúng file theo `test_id`, bảng chính không có dòng, tag `COPY n`, COPY trong BEGIN bị từ chối, đọc qua Postgres khớp endpoint |
+| `copy_csv_bad_row` | COPY CSV có dòng sai bị DuckDB từ chối, số dòng không đổi, tùy chọn chưa hỗ trợ bị chặn |
 | `stream_retry` | Stream lỗi, worker thử lại, endpoint vẫn phục vụ |
 
 ## Giới hạn hiện tại
