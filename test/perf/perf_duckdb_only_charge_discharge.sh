@@ -18,9 +18,18 @@ if [ $((POINTS % PPC)) -ne 0 ]; then
   exit 2
 fi
 
+PARTITION=${PARTITION:-0}
+WRITER=${WRITER:-appender}
+MAXOPEN=${MAXOPEN:-8}
 printf '%s\n' \
   "db=$DBNAME tables=testlist_table:appender,iv_basic_table:appender only=on listen=127.0.0.1:$PORT" \
   > "$WORK/databases.conf"
+if [ "$PARTITION" = "1" ]; then
+  printf '%s\n' \
+    "partition db=$DBNAME name=tests key=test_id file=tests/test_{key}.duckdb max-open-files=$MAXOPEN writer=$WRITER" \
+    "table db=$DBNAME name=iv_basic_table write=partition:tests>appender read=partition:tests" \
+    >> "$WORK/databases.conf"
+fi
 
 cluster_init "duck.databases_file = '$WORK/databases.conf'
 duck.data_dir = '$WORK'"
@@ -86,7 +95,7 @@ FIRST_CYCLE=$((LAST_CYCLE - CHART_LAST + 1))
 STRIDE=$(( (CHART_LAST * PPC + CHART_MAX - 1) / CHART_MAX ))
 CHART_SQL() { echo "SELECT epoch_us(ts) AS test_time, voltage, current FROM iv_basic_table WHERE test_id = $1 AND cycle >= $FIRST_CYCLE AND point % $STRIDE = 0 ORDER BY point LIMIT $CHART_MAX"; }
 lo=$(( FIRST_CYCLE * PPC > 1 ? FIRST_CYCLE * PPC : 1 ))
-hi=$(( (LAST_CYCLE + 1) * PPC - 1 < POINTS ? (LAST_CYCLE + 1) * PPC - 1 : POINTS ))
+hi=$POINTS
 window=$(( hi / STRIDE - (lo - 1) / STRIDE ))
 [ "$window" -gt "$CHART_MAX" ] && want_rows=$CHART_MAX || want_rows=$window
 
@@ -113,4 +122,4 @@ done
 echo "query-charts đạt ngân sách ${CHART_BUDGET_MS}ms cho mọi test"
 
 cluster_stop
-echo "PASS: schedule charge-discharge $TESTS test × $POINTS điểm (duckdb_only) đã ghi và đọc đúng"
+echo "PASS: schedule charge-discharge $TESTS test × $POINTS điểm (duckdb_only, partition=$PARTITION writer=$WRITER) đã ghi và đọc đúng"

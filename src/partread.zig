@@ -3,7 +3,7 @@ const c = @import("c");
 const dblock = @import("dblock.zig");
 const replicator = @import("replicator.zig");
 const sqlendpoint = @import("sqlendpoint.zig");
-const partwrite = @import("partwrite.zig");
+const duckonly_writer = @import("duckonly_writer.zig");
 
 const Value = std.json.Value;
 const Repl = replicator.Repl;
@@ -371,7 +371,7 @@ fn route(out: sqlendpoint.Out, conn: c.duckdb_connection, sql: []const u8, a: st
     const repl = replicator.g_repl orelse return false;
     if (!mentions(repl, sql)) return false;
     const w = sqlendpoint.firstWord(sql);
-    if (std.ascii.eqlIgnoreCase(w, "INSERT")) return partwrite.insert(out, conn, sql, a, in_txn, repl);
+    if (std.ascii.eqlIgnoreCase(w, "INSERT")) return duckonly_writer.insert(out, conn, sql, a, in_txn, repl);
     if (sqlendpoint.anyOf(w, &.{ "UPDATE", "DELETE", "MERGE", "COPY", "TRUNCATE" }))
         return reject(out, "partition: bảng partition chỉ nhận INSERT ... VALUES hoặc INSERT ... SELECT, không hỗ trợ UPDATE/DELETE/MERGE/COPY/TRUNCATE");
     const json = serialize(conn, sql, a) orelse return reject(out, "partition: không phân tích được câu lệnh");
