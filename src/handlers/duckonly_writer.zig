@@ -528,16 +528,6 @@ const Stream = struct {
     a: std.mem.Allocator,
 };
 
-const Slot = struct {
-    key: []const u8,
-    ps: *PartSink,
-    app: c.duckdb_appender = null,
-    sel: c.duckdb_selection_vector = null,
-    n: usize = 0,
-    stmt: std.ArrayList(u8) = .empty,
-    in_batch: usize = 0,
-};
-
 fn csvSource(source: []const u8) bool {
     var lx: sqllex.Lexer = .{ .sql = source };
     for ([_][]const u8{ "SELECT", "*", "FROM", "read_csv", "(" }) |w| {
@@ -553,162 +543,125 @@ fn prepareError(p: c.duckdb_prepared_statement, a: std.mem.Allocator) []const u8
     return a.dupe(u8, std.mem.span(e)) catch "partition: lỗi DuckDB";
 }
 
-fn streamSql(s: Stream, text: bool, nsrc: usize) ![:0]const u8 {
+const bulk_total_threads: usize = 16;
+const bulk_max_threads: usize = 8;
+const bulk_workers: usize = 8;
+const stage_key = "__duck_key";
+
+fn sqlString(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    const esc = try std.mem.replaceOwned(u8, a, s, "'", "''");
+    return std.fmt.allocPrint(a, "'{s}'", .{esc});
+}
+
+fn stagePath(a: std.mem.Allocator, dir: []const u8) ![:0]const u8 {
+    return std.fmt.allocPrintSentinel(a, "{s}/duck_stage_{d}.parquet", .{ dir, std.c.getpid() }, 0);
+}
+
+fn projSql(s: Stream, nsrc: usize) ![]const u8 {
     const a = s.a;
     var q: std.ArrayList(u8) = .empty;
     try q.appendSlice(a, "SELECT ");
-    for (s.main_cols, 0..) |_, i| {
-        if (i > 0) try q.appendSlice(a, ", ");
-        if (text) try q.print(a, "CAST(__m{d} AS VARCHAR)", .{i}) else try q.print(a, "__m{d}", .{i});
-    }
-    try q.print(a, ", CAST(__m{d} AS VARCHAR) FROM (SELECT ", .{s.key_idx});
     for (s.main_cols, s.target, 0..) |mc, t, i| {
         if (i > 0) try q.appendSlice(a, ", ");
         if (t) |j|
-            try q.print(a, "CAST(__s{d} AS {s}) AS __m{d}", .{ j, mc.type_name, i })
+            try q.print(a, "CAST(__s{d} AS {s}) AS {s}", .{ j, mc.type_name, qi(a, mc.name) })
         else if (mc.default) |d|
-            try q.print(a, "CAST(({s}) AS {s}) AS __m{d}", .{ d, mc.type_name, i })
+            try q.print(a, "CAST(({s}) AS {s}) AS {s}", .{ d, mc.type_name, qi(a, mc.name) })
         else
-            try q.print(a, "NULL::{s} AS __m{d}", .{ mc.type_name, i });
+            try q.print(a, "NULL::{s} AS {s}", .{ mc.type_name, qi(a, mc.name) });
     }
     try q.print(a, " FROM ({s}) AS __duck_csv(", .{s.source});
     for (0..nsrc) |j| {
         if (j > 0) try q.appendSlice(a, ", ");
         try q.print(a, "__s{d}", .{j});
     }
-    try q.appendSlice(a, "))");
-    return q.toOwnedSliceSentinel(a, 0);
+    try q.appendSlice(a, ")");
+    return q.items;
 }
 
-fn strAt(d: [*]c.duckdb_string_t, i: usize) []const u8 {
-    const p = c.duckdb_string_t_data(&d[i]);
-    return p[0..c.duckdb_string_t_length(d[i])];
-}
-
-fn vecStrings(v: c.duckdb_vector) [*]c.duckdb_string_t {
-    return @ptrCast(@alignCast(c.duckdb_vector_get_data(v)));
-}
-
-fn findSlot(slots: []const Slot, key: []const u8, last: usize) ?usize {
-    if (last < slots.len and std.mem.eql(u8, slots[last].key, key)) return last;
-    for (slots, 0..) |sl, i| if (std.mem.eql(u8, sl.key, key)) return i;
-    return null;
-}
-
-fn addSlot(s: Stream, slots: *std.ArrayList(Slot), ddl: ?[]const u8, key: []const u8, text: bool) ?[]const u8 {
+fn singleKey(s: Stream, nsrc: usize) ?[]const u8 {
     const a = s.a;
-    const kname = s.main_cols[s.key_idx].name;
-    if (!partmanager.validKey(key)) return std.fmt.allocPrint(a, "partition: giá trị {s} = '{s}' không hợp lệ", .{ kname, key }) catch "partition: khóa không hợp lệ";
-    if (slots.items.len >= max_keys) return std.fmt.allocPrint(a, "partition: tối đa {d} giá trị {s} mỗi câu INSERT", .{ max_keys, kname }) catch "partition: quá nhiều khóa";
-    const k = a.dupe(u8, key) catch return "partition: hết bộ nhớ";
-    const ps = s.repl.openSql(s.pi, k) catch return std.fmt.allocPrint(a, "partition: không mở được file của {s} = {s}", .{ kname, k }) catch "partition: không mở được file";
-    slots.append(a, .{ .key = k, .ps = ps }) catch {
-        _ = partsink.endPart(ps, false);
-        return "partition: hết bộ nhớ";
-    };
-    const sl = &slots.items[slots.items.len - 1];
-    t_err = "";
-    _ = ensureTable(ddl, ps, s.table, s.main_cols, a) catch |e| return std.fmt.allocPrint(a, "partition: ghi file {s} = {s} lỗi: {s}", .{ kname, k, errText(e) }) catch "partition: ghi file lỗi";
-    sl.sel = c.duckdb_create_selection_vector(c.duckdb_vector_size());
-    if (sl.sel == null) return "partition: hết bộ nhớ";
-    if (text) {
-        sl.stmt.print(a, "INSERT INTO {s} (", .{qi(a, s.table)}) catch return "partition: hết bộ nhớ";
-        for (s.main_cols, 0..) |mc, i| {
-            if (i > 0) sl.stmt.appendSlice(a, ", ") catch return "partition: hết bộ nhớ";
-            sl.stmt.appendSlice(a, qi(a, mc.name)) catch return "partition: hết bộ nhớ";
-        }
-        sl.stmt.appendSlice(a, ") VALUES ") catch return "partition: hết bộ nhớ";
-        return null;
+    const t = s.target[s.key_idx] orelse return null;
+    const kt = s.main_cols[s.key_idx].type_name;
+    var q: std.ArrayList(u8) = .empty;
+    q.print(a, "SELECT DISTINCT CAST(CAST(__s{d} AS {s}) AS VARCHAR) FROM ({s}) AS __duck_csv(", .{ t, kt, s.source }) catch return null;
+    for (0..nsrc) |j| {
+        if (j > 0) q.appendSlice(a, ", ") catch return null;
+        q.print(a, "__s{d}", .{j}) catch return null;
     }
-    const zt = std.fmt.allocPrintSentinel(a, "{s}", .{s.table}, 0) catch return "partition: hết bộ nhớ";
-    if (c.duckdb_appender_create(ps.sink.db, null, zt.ptr, &sl.app) != c.DuckDBSuccess) {
-        const msg = if (sl.app != null) (a.dupe(u8, std.mem.span(c.duckdb_appender_error(sl.app))) catch "partition: không mở được appender") else "partition: không mở được appender";
-        _ = c.duckdb_appender_destroy(&sl.app);
-        sl.app = null;
-        return msg;
-    }
-    for (s.main_cols) |mc| {
-        const zc = std.fmt.allocPrintSentinel(a, "{s}", .{mc.name}, 0) catch return "partition: hết bộ nhớ";
-        if (c.duckdb_appender_add_column(sl.app, zc.ptr) != c.DuckDBSuccess) return a.dupe(u8, std.mem.span(c.duckdb_appender_error(sl.app))) catch "partition: lỗi appender";
-    }
-    return null;
+    q.appendSlice(a, ") LIMIT 2") catch return null;
+    const z = q.toOwnedSliceSentinel(a, 0) catch return null;
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_query(s.conn, z.ptr, &r) != c.DuckDBSuccess) return null;
+    if (c.duckdb_row_count(&r) != 1) return null;
+    return valueText(&r, 0, 0, a);
 }
 
-fn appendSlot(sl: *Slot, chunk: c.duckdb_data_chunk, work: c.duckdb_data_chunk, ncols: usize, a: std.mem.Allocator) ?[]const u8 {
-    c.duckdb_data_chunk_reset(work);
-    for (0..ncols) |ci| c.duckdb_vector_copy_sel(c.duckdb_data_chunk_get_vector(chunk, ci), c.duckdb_data_chunk_get_vector(work, ci), sl.sel, sl.n, 0, 0);
-    c.duckdb_data_chunk_set_size(work, sl.n);
-    if (c.duckdb_append_data_chunk(sl.app, work) != c.DuckDBSuccess) return a.dupe(u8, std.mem.span(c.duckdb_appender_error(sl.app))) catch "partition: lỗi appender";
-    return null;
-}
-
-fn insertSlot(sl: *Slot, chunk: c.duckdb_data_chunk, s: Stream) ?[]const u8 {
+fn stageSql(s: Stream, nsrc: usize, path: []const u8) ![]const u8 {
     const a = s.a;
-    const sel = c.duckdb_selection_vector_get_data_ptr(sl.sel);
-    const head = std.mem.indexOf(u8, sl.stmt.items, ") VALUES ").? + ") VALUES ".len;
-    for (0..sl.n) |i| {
-        const row: usize = sel[i];
-        if (sl.in_batch > 0) sl.stmt.appendSlice(a, ", ") catch return "partition: hết bộ nhớ";
-        sl.stmt.append(a, '(') catch return "partition: hết bộ nhớ";
-        for (s.main_cols, 0..) |mc, ci| {
-            if (ci > 0) sl.stmt.appendSlice(a, ", ") catch return "partition: hết bộ nhớ";
-            const v = c.duckdb_data_chunk_get_vector(chunk, ci);
-            const val = c.duckdb_vector_get_validity(v);
-            if (val != null and !c.duckdb_validity_row_is_valid(val, row)) {
-                sl.stmt.appendSlice(a, "NULL") catch return "partition: hết bộ nhớ";
-                continue;
-            }
-            sl.stmt.append(a, '\'') catch return "partition: hết bộ nhớ";
-            for (strAt(vecStrings(v), row)) |ch| {
-                if (ch == '\'') sl.stmt.append(a, '\'') catch return "partition: hết bộ nhớ";
-                sl.stmt.append(a, ch) catch return "partition: hết bộ nhớ";
-            }
-            sl.stmt.print(a, "'::{s}", .{mc.type_name}) catch return "partition: hết bộ nhớ";
-        }
-        sl.stmt.append(a, ')') catch return "partition: hết bộ nhớ";
-        sl.in_batch += 1;
-        if (sl.in_batch == insert_batch_rows) {
-            if (flushInsert(sl, head, a)) |e| return e;
-        }
+    const qpath = try sqlString(a, path);
+    const proj = try projSql(s, nsrc);
+    return std.fmt.allocPrint(a, "COPY (SELECT *, CAST({s} AS VARCHAR) AS {s} FROM ({s}) ORDER BY {s}) TO {s} (FORMAT parquet)", .{ qi(a, s.main_cols[s.key_idx].name), qi(a, stage_key), proj, qi(a, stage_key), qpath });
+}
+
+fn stageKeys(conn: c.duckdb_connection, src: []const u8, a: std.mem.Allocator) ?[][]const u8 {
+    const q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT {s} FROM {s} ORDER BY 1 LIMIT {d}", .{ qi(a, stage_key), src, max_keys + 1 }, 0) catch return null;
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_query(conn, q.ptr, &r) != c.DuckDBSuccess) return null;
+    const n: usize = @intCast(c.duckdb_row_count(&r));
+    const keys = a.alloc([]const u8, n) catch return null;
+    for (keys, 0..) |*k, i| k.* = valueText(&r, 0, i, a) orelse return null;
+    return keys;
+}
+
+const InsertJob = struct {
+    key: []const u8,
+    ps: *PartSink,
+    sql: []const u8,
+    err: ?[]const u8 = null,
+};
+
+const InsertWorker = struct {
+    jobs: []InsertJob,
+    start: usize,
+    step: usize,
+};
+
+fn insertWorker(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const w: *InsertWorker = @ptrCast(@alignCast(arg.?));
+    var i = w.start;
+    while (i < w.jobs.len) : (i += w.step) {
+        const j = &w.jobs[i];
+        j.err = partread.execOn(j.ps.sink.db, j.sql, std.heap.c_allocator);
     }
     return null;
 }
 
-fn flushInsert(sl: *Slot, head: usize, a: std.mem.Allocator) ?[]const u8 {
-    if (sl.in_batch == 0) return null;
-    if (partread.execOn(sl.ps.sink.db, sl.stmt.items, a)) |e| return e;
-    sl.stmt.shrinkRetainingCapacity(head);
-    sl.in_batch = 0;
-    return null;
+fn runInserts(jobs: []InsertJob) void {
+    const n = @min(jobs.len, bulk_workers);
+    if (n == 0) return;
+    var tids: [bulk_workers]c.pthread_t = undefined;
+    var ws: [bulk_workers]InsertWorker = undefined;
+    var started: usize = 0;
+    for (0..n) |w| {
+        ws[w] = .{ .jobs = jobs, .start = w, .step = n };
+        if (c.pthread_create(&tids[w], null, insertWorker, &ws[w]) != 0) break;
+        started += 1;
+    }
+    for (started..n) |w| _ = insertWorker(&ws[w]);
+    for (0..started) |w| _ = c.pthread_join(tids[w], null);
 }
 
-fn finishSlot(sl: *Slot, text: bool, a: std.mem.Allocator) ?[]const u8 {
-    if (text) {
-        const head = std.mem.indexOf(u8, sl.stmt.items, ") VALUES ").? + ") VALUES ".len;
-        return flushInsert(sl, head, a);
-    }
-    if (c.duckdb_appender_flush(sl.app) != c.DuckDBSuccess) return a.dupe(u8, std.mem.span(c.duckdb_appender_error(sl.app))) catch "partition: lỗi appender";
-    return null;
-}
-
-fn dropSlot(sl: *Slot, commit: bool) bool {
-    if (sl.app != null) {
-        if (!commit) _ = c.duckdb_appender_clear(sl.app);
-        _ = c.duckdb_appender_destroy(&sl.app);
-        sl.app = null;
-    }
-    if (sl.sel != null) {
-        c.duckdb_destroy_selection_vector(sl.sel);
-        sl.sel = null;
-    }
-    return partsink.endPart(sl.ps, commit);
+fn restoreLimits(ps: *PartSink) void {
+    _ = partread.execOn(ps.sink.db, "SET threads = " ++ partsink.part_threads ++ "; SET memory_limit = '" ++ partsink.part_memory_limit ++ "'", std.heap.c_allocator);
 }
 
 fn streamCsv(s: Stream) bool {
     const a = s.a;
     const out = s.out;
-    const text = s.repl.parts[s.pi].writer == .insert;
-    const ncols = s.main_cols.len;
+    const kname = s.main_cols[s.key_idx].name;
     const ddl = mainDdl(s.conn, s.table, a);
 
     const zsrc = std.fmt.allocPrintSentinel(a, "{s}", .{s.source}, 0) catch return reject(out, "partition: hết bộ nhớ");
@@ -718,101 +671,104 @@ fn streamCsv(s: Stream) bool {
     const nsrc: usize = @intCast(c.duckdb_prepared_statement_column_count(sp));
     if (nsrc != s.ntarget) return rejectFmt(out, "INSERT có {d} cột giá trị nhưng {d} cột đích", .{ nsrc, s.ntarget });
 
-    const zq = streamSql(s, text, nsrc) catch return reject(out, "partition: hết bộ nhớ");
-    var qp: c.duckdb_prepared_statement = null;
-    defer c.duckdb_destroy_prepare(&qp);
-    if (c.duckdb_prepare(s.conn, zq.ptr, &qp) != c.DuckDBSuccess) return reject(out, prepareError(qp, a));
-    var r: c.duckdb_result = undefined;
-    defer c.duckdb_destroy_result(&r);
-    if (c.duckdb_execute_prepared_streaming(qp, &r) != c.DuckDBSuccess) return reject(out, a.dupe(u8, std.mem.span(c.duckdb_result_error(&r))) catch "partition: lỗi DuckDB");
+    const proj = projSql(s, nsrc) catch return reject(out, "partition: hết bộ nhớ");
+    var src: []const u8 = undefined;
+    var keys: [][]const u8 = undefined;
+    var path: [:0]const u8 = "";
+    defer if (path.len > 0) {
+        _ = std.c.unlink(path.ptr);
+    };
+    var single = false;
+    if (singleKey(s, nsrc)) |one| {
+        single = true;
+        src = std.fmt.allocPrint(a, "({s}) AS __p", .{proj}) catch return reject(out, "partition: hết bộ nhớ");
+        keys = a.alloc([]const u8, 1) catch return reject(out, "partition: hết bộ nhớ");
+        keys[0] = one;
+    } else {
+        path = stagePath(a, s.repl.db_dir) catch return reject(out, "partition: hết bộ nhớ");
+        _ = std.c.unlink(path.ptr);
+        const stage_q = stageSql(s, nsrc, path) catch return reject(out, "partition: hết bộ nhớ");
+        if (partread.execOn(s.conn, stage_q, a)) |e| return reject(out, e);
+        src = std.fmt.allocPrint(a, "read_parquet({s})", .{sqlString(a, path) catch return reject(out, "partition: hết bộ nhớ")}) catch return reject(out, "partition: hết bộ nhớ");
+        const nulls = scalarText(s.conn, std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ src, qi(a, stage_key) }) catch return reject(out, "partition: hết bộ nhớ"), a) orelse return reject(out, "partition: không kiểm tra được cột khóa");
+        if (!std.mem.eql(u8, nulls, "0")) return rejectFmt(out, "partition: có dòng {s} là NULL", .{kname});
+        keys = stageKeys(s.conn, src, a) orelse return reject(out, "partition: không đọc được danh sách khóa");
+    }
+    if (keys.len > max_keys) return rejectFmt(out, "tối đa {d} giá trị {s} mỗi câu INSERT", .{ max_keys, kname });
+    for (keys) |k| if (!partmanager.validKey(k)) return rejectFmt(out, "partition: giá trị {s} = '{s}' không hợp lệ", .{ kname, k });
+    const total_text = scalarText(s.conn, std.fmt.allocPrint(a, "SELECT count(*) FROM {s}", .{src}) catch return reject(out, "partition: hết bộ nhớ"), a) orelse "0";
+    if (keys.len == 0) return out.frame('C', "INSERT 0 0");
 
-    var work: c.duckdb_data_chunk = null;
-    defer if (work != null) c.duckdb_destroy_data_chunk(&work);
-    if (!text) {
-        const types = a.alloc(c.duckdb_logical_type, ncols) catch return reject(out, "partition: hết bộ nhớ");
-        for (types, 0..) |*t, i| t.* = c.duckdb_column_logical_type(&r, i);
-        work = c.duckdb_create_data_chunk(types.ptr, ncols);
-        for (types) |*t| c.duckdb_destroy_logical_type(t);
-        if (work == null) return reject(out, "partition: hết bộ nhớ");
+    var cols: std.ArrayList(u8) = .empty;
+    for (s.main_cols, 0..) |mc, i| {
+        if (i > 0) cols.appendSlice(a, ", ") catch return reject(out, "partition: hết bộ nhớ");
+        cols.appendSlice(a, qi(a, mc.name)) catch return reject(out, "partition: hết bộ nhớ");
     }
 
-    const kname = s.main_cols[s.key_idx].name;
-    var slots: std.ArrayList(Slot) = .empty;
-    var total: u64 = 0;
+    const workers = @min(keys.len, bulk_workers);
+    const bulk_threads: usize = @min(bulk_max_threads, @max(2, bulk_total_threads / workers));
+    const bulk_memory: []const u8 = if (workers == 1) "2GB" else "1GB";
+    var opened: std.ArrayList(*PartSink) = .empty;
+    var jobs: std.ArrayList(InsertJob) = .empty;
     var failed: ?[]const u8 = null;
-    var last: usize = 0;
-    stream: while (true) {
-        var chunk = c.duckdb_fetch_chunk(r);
-        if (chunk == null) break;
-        defer c.duckdb_destroy_data_chunk(&chunk);
-        const n: usize = @intCast(c.duckdb_data_chunk_get_size(chunk));
-        const kv = c.duckdb_data_chunk_get_vector(chunk, ncols);
-        const kd = vecStrings(kv);
-        const kval = c.duckdb_vector_get_validity(kv);
-        for (0..n) |row| {
-            if (kval != null and !c.duckdb_validity_row_is_valid(kval, row)) {
-                failed = std.fmt.allocPrint(a, "partition: có dòng {s} là NULL", .{kname}) catch "partition: khóa NULL";
-                break :stream;
-            }
-            const k = strAt(kd, row);
-            const si = findSlot(slots.items, k, last) orelse blk: {
-                if (addSlot(s, &slots, ddl, k, text)) |e| {
-                    failed = e;
-                    break :stream;
-                }
-                break :blk slots.items.len - 1;
-            };
-            last = si;
-            const sl = &slots.items[si];
-            c.duckdb_selection_vector_get_data_ptr(sl.sel)[sl.n] = @intCast(row);
-            sl.n += 1;
-        }
-        for (slots.items) |*sl| {
-            if (sl.n == 0) continue;
-            const err = if (text) insertSlot(sl, chunk, s) else appendSlot(sl, chunk, work, ncols, a);
-            sl.n = 0;
-            if (err) |e| {
-                failed = std.fmt.allocPrint(a, "partition: ghi file {s} = {s} lỗi: {s}", .{ kname, sl.key, e }) catch "partition: ghi file lỗi";
-                break :stream;
-            }
-        }
-        total += n;
+    for (keys) |k| {
+        const ps = s.repl.openSql(s.pi, k) catch {
+            failed = std.fmt.allocPrint(a, "partition: không mở được file của {s} = {s}", .{ kname, k }) catch "partition: không mở được file";
+            break;
+        };
+        opened.append(a, ps) catch {
+            _ = partsink.endPart(ps, false);
+            failed = "partition: hết bộ nhớ";
+            break;
+        };
+        t_err = "";
+        _ = ensureTable(ddl, ps, s.table, s.main_cols, a) catch |e| {
+            failed = std.fmt.allocPrint(a, "partition: ghi file {s} = {s} lỗi: {s}", .{ kname, k, errText(e) }) catch "partition: ghi file lỗi";
+            break;
+        };
+        const where = if (single) "" else std.fmt.allocPrint(a, " WHERE {s} = {s}", .{ qi(a, stage_key), sqlString(a, k) catch "''" }) catch "";
+        const ins = std.fmt.allocPrint(a, "SET threads = {d}; SET memory_limit = '{s}'; INSERT INTO {s} ({s}) SELECT {s} FROM {s}{s}", .{ bulk_threads, bulk_memory, qi(a, s.table), cols.items, cols.items, src, where }) catch {
+            failed = "partition: hết bộ nhớ";
+            break;
+        };
+        jobs.append(a, .{ .key = k, .ps = ps, .sql = ins }) catch {
+            failed = "partition: hết bộ nhớ";
+            break;
+        };
     }
-    if (failed == null) {
-        const e = c.duckdb_result_error(&r);
-        if (e != null) failed = a.dupe(u8, std.mem.span(e)) catch "partition: lỗi DuckDB";
-    }
-    if (failed == null) for (slots.items) |*sl| {
-        if (finishSlot(sl, text, a)) |e| {
-            failed = std.fmt.allocPrint(a, "partition: ghi file {s} = {s} lỗi: {s}", .{ kname, sl.key, e }) catch "partition: ghi file lỗi";
+
+    if (failed == null) runInserts(jobs.items);
+    if (failed == null) for (jobs.items) |j| {
+        if (j.err) |e| {
+            failed = std.fmt.allocPrint(a, "partition: ghi file {s} = {s} lỗi: {s}", .{ kname, j.key, e }) catch "partition: ghi file lỗi";
             break;
         }
     };
+
     if (failed) |msg| {
-        for (slots.items) |*sl| {
-            _ = dropSlot(sl, false);
-            partmanager.releaseTables(sl.ps);
+        for (opened.items) |ps| {
+            _ = partsink.endPart(ps, false);
+            restoreLimits(ps);
+            partmanager.releaseTables(ps);
         }
         partsink.capParts(s.repl.open_parts, s.repl.parts, s.pi);
         return reject(out, msg);
     }
     var done: std.ArrayList(u8) = .empty;
-    for (slots.items) |*sl| {
-        if (failed != null) {
-            _ = dropSlot(sl, false);
-            continue;
-        }
-        if (!dropSlot(sl, true)) {
-            failed = std.fmt.allocPrint(a, "partition: commit file {s} = {s} lỗi; các file đã commit: [{s}]", .{ kname, sl.key, done.items }) catch "partition: commit lỗi";
-            continue;
+    for (opened.items, keys) |ps, k| {
+        const committed = partsink.endPart(ps, true);
+        restoreLimits(ps);
+        if (!committed) {
+            failed = std.fmt.allocPrint(a, "partition: commit file {s} = {s} lỗi; các file đã commit: [{s}]", .{ kname, k, done.items }) catch "partition: commit lỗi";
+            break;
         }
         if (done.items.len > 0) done.appendSlice(a, ", ") catch {};
-        done.appendSlice(a, sl.key) catch {};
+        done.appendSlice(a, k) catch {};
     }
     partsink.capParts(s.repl.open_parts, s.repl.parts, s.pi);
     if (failed) |msg| return reject(out, msg);
     var tag_buf: [64]u8 = undefined;
-    const tag = std.fmt.bufPrint(&tag_buf, "INSERT 0 {d}", .{total}) catch "INSERT";
+    const tag = std.fmt.bufPrint(&tag_buf, "INSERT 0 {s}", .{total_text}) catch "INSERT";
     return out.frame('C', tag);
 }
 
