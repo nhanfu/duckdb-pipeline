@@ -7,10 +7,10 @@ test "perf: charge/discharge schedule written and read under duckdb_only" {
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "duckdb_only_charge_discharge");
+    c.ep = try c.dbSock(c.db_name);
     var failed = true;
     defer c.deinit(failed);
 
-    const port = @as(u16, @intCast(sup.envInt("EPORT", 9608)));
     const tests = sup.envInt("TESTS", 8);
     const points = sup.envInt("POINTS", 500_000);
     const ppc = sup.envInt("PPC", 2000);
@@ -24,9 +24,8 @@ test "perf: charge/discharge schedule written and read under duckdb_only" {
     const max_open = sup.envInt("MAXOPEN", 8);
     if (points % ppc != 0) return cl.fail("POINTS must be a multiple of PPC", .{});
     const db = c.db_name;
-    c.ep_port = port;
 
-    const head = try std.fmt.allocPrint(a, "db={s} tables=testlist_table:appender,iv_basic_table:appender only=on listen=127.0.0.1:{d}\n", .{ db, port });
+    const head = try std.fmt.allocPrint(a, "db={s} tables=testlist_table:appender,iv_basic_table:appender only=on\n", .{db});
     const part_lines = if (partition) try std.fmt.allocPrint(a, "partition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb max-open-files={d} writer={s}\ntable db={s} name=iv_basic_table write=partition:tests>appender read=partition:tests\n", .{ db, max_open, writer, db }) else "";
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "{s}{s}", .{ head, part_lines }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));

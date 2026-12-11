@@ -14,7 +14,7 @@ duck is a PostgreSQL extension. It replicates data from Postgres into a local Du
 | Parquet sink | `src/sink/parquet_sink.zig` | Streams COPY data into one temporary encrypted Parquet file, in bounded chunks |
 | Row feed | `src/sink/row_feed.zig` | Table function that feeds rows from the COPY stream into DuckDB |
 | pgoutput decoder | `src/common/pgoutput.zig` | Parses Begin, Commit, Relation, Insert, Update, Delete and Logical messages |
-| SQL endpoint | `src/common/sqlendpoint.zig` | TCP server, token authentication, one DuckDB connection per client, rejection of forbidden statements |
+| SQL endpoint | `src/common/sqlendpoint.zig` | Unix socket server (`<database_file>.sock`, mode 0600, peer uid must equal the server uid via SO_PEERCRED), one DuckDB connection per client, rejection of forbidden statements |
 | Entry and routing | `src/handlers/handlers.zig` | Shared entry point: `run` starts the replicator, `serve` picks a handler from the config (`duck.duckdb_only`) and the statement kind (read, duckonly write, reject) |
 | Partition reads | `src/handlers/partread.zig` | Analyses SELECT on partition tables and runs the query on the right files |
 | DuckDB-only writes | `src/handlers/duckonly_writer.zig` | Writes INSERT, UPDATE and DELETE on partition tables through the SQL endpoint when duckdb_only is on |
@@ -36,8 +36,6 @@ All settings are GUCs, set in `postgresql.conf`. A full example is in `duck.exam
 | `duck.tables` | postmaster | `name:appender,...`; the only writer is `appender` |
 | `duck.database_file` | postmaster | Path of the DuckDB file |
 | `duck.group_rows` | postmaster | Maximum number of changes in one DuckDB transaction while streaming |
-| `duck.sql_listen` | postmaster | `host:port` of the SQL endpoint; empty disables it |
-| `duck.token_file` | postmaster | File containing the SQL endpoint token |
 | `duck.route_reads` | user | `on`: SELECT goes through DuckDB, falls back to Postgres on error |
 | `duck.duckdb_only` | sighup | `on`: Postgres accepts INSERT/UPDATE/DELETE/COPY from clients and forwards them to DuckDB; the rows are not stored in Postgres |
 
@@ -88,11 +86,11 @@ The worker is only registered when the extension is preloaded and `duck.conninfo
 ## SQL endpoint (`src/common/`)
 
 - Frame protocol: `kind (1 byte) + length u32 big-endian + payload`.
-- The client sends `A` (token) and receives `O` or `E`. It then sends `Q` (statement) and receives `H` (column names), `R` (each row), then `C` (tag) or `E` (error). COPY uses the `P`, `D` and `F` frames described above.
+- The server closes connections from other users. Otherwise it sends `O` on connect. The client then sends `Q` (statement) and receives `H` (column names), `R` (each row), then `C` (tag) or `E` (error). COPY uses the `P`, `D` and `F` frames described above.
 - Each client has its own `duckdb_connection`. The mutex is held only while a command runs, not across requests.
 - Only one statement per request. `BEGIN`, `COMMIT` and `ROLLBACK` are handled per session. If a client disconnects in the middle of a transaction, the server rolls it back.
 - Statements that could change encryption or attach state are rejected from clients: ATTACH, DETACH, USE, `PRAGMA add_parquet_key`, and SET/RESET of `temp_file_encryption` and `temp_directory`.
-- The server binds to `127.0.0.1` when configured correctly and requires a token from a file. There is no TLS yet.
+- The socket is not reachable over the network. Access is limited by file mode 0600 and the same-uid check. There is no TLS because there is no TCP.
 
 ## Encryption at rest
 
@@ -115,7 +113,7 @@ Each test creates its own Postgres cluster in a temporary directory, loads `libd
 | `appender_update_delete` | The `appender` writer applies UPDATE and DELETE, and DuckDB matches Postgres |
 | `grant_under_duckdb_only` | GRANT, REVOKE and role commands run on Postgres when `duckdb_only` is on, and do not reach DuckDB |
 | `kill_resume` | Killing the worker during writes: Postgres recovers and DuckDB matches again |
-| `endpoint_guards` | Wrong token, multiple statements, transactions do not leak between sessions |
+| `endpoint_guards` | Socket mode 0600, multiple statements, transactions do not leak between sessions |
 | `read_routing` | SELECT goes through DuckDB; catalog tables and tables not replicated are read from Postgres |
 | `duckdb_only` | INSERT, UPDATE, DELETE and DDL are forwarded to DuckDB; the Postgres heap stays empty |
 | `duckdb_txn` | ROLLBACK and errors inside a transaction undo both DML and DDL |

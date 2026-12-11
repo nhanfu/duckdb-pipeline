@@ -746,8 +746,6 @@ pub const Config = struct {
     db_path: []const u8,
     group_max: u64,
     endpos: u64,
-    sql_listen: ?[]const u8,
-    token: ?[]const u8,
     should_stop: ?*const fn () bool = null,
     duckdb_only: bool = false,
     enc_key: []const u8 = "",
@@ -795,12 +793,9 @@ pub fn run(cfg: Config) !void {
         dblock.unlock();
     }
     partmanager.g_ctx = &repl.ctx;
-    if (cfg.sql_listen) |listen| {
-        const token = cfg.token orelse return fail("sql= requires a token");
-        const colon = std.mem.lastIndexOfScalar(u8, listen, ':') orelse return fail("sql= must have the form host:port");
-        const port = std.fmt.parseInt(u16, listen[colon + 1 ..], 10) catch return fail("invalid sql port");
-        sqlendpoint.start(.{ .host = listen[0..colon], .port = port, .token = token, .db = db, .dir = db_dir });
-    }
+    const sock_path = std.fmt.allocPrint(gpa, "{s}.sock", .{cfg.db_path}) catch return fail("out of memory");
+    _ = sqlendpoint.start(.{ .path = sock_path, .db = db, .dir = db_dir });
+    defer sqlendpoint.stop();
 
     if (cfg.delay_stream) sleepUnlessStopped(cfg, retry_seconds);
     while (true) {

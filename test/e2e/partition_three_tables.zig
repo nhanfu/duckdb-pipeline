@@ -19,21 +19,21 @@ test "three tables bound to one partition write into one DuckDB file per shard_i
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "partition_three_tables");
+    const port = try c.dbSock(c.db_name);
+    c.ep = port;
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
-    const port: u16 = 9631;
-    c.ep_port = port;
 
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=alpha_t:appender,beta_t:appender,gamma_t:appender listen=127.0.0.1:{d}
+        \\db={s} tables=alpha_t:appender,beta_t:appender,gamma_t:appender
         \\partition db={s} name={s} key={s} file={s}/{s}_{{key}}.duckdb
         \\table db={s} name=alpha_t write=partition:{s}>appender read=partition:{s}
         \\table db={s} name=beta_t write=partition:{s}>appender read=partition:{s}
         \\table db={s} name=gamma_t write=partition:{s}>appender read=partition:{s}
         \\
-    , .{ db, port, db, part_name, key_col, part_name, file_stem, db, part_name, part_name, db, part_name, part_name, db, part_name, part_name }));
+    , .{ db, db, part_name, key_col, part_name, file_stem, db, part_name, part_name, db, part_name, part_name, db, part_name, part_name }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);

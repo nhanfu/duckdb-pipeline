@@ -11,7 +11,8 @@ const gpa = std.heap.c_allocator;
 const max_frame: u32 = 256 * 1024 * 1024;
 
 var g_db: c.duckdb_database = null;
-var g_token: []const u8 = "";
+var g_lfd: c_int = -1;
+var g_path: ?[:0]u8 = null;
 
 const Session = struct {
     conn: c.duckdb_connection,
@@ -27,9 +28,7 @@ const Session = struct {
 };
 
 pub const Config = struct {
-    host: []const u8,
-    port: u16,
-    token: []const u8,
+    path: []const u8,
     db: c.duckdb_database,
     dir: []const u8,
 };
@@ -43,29 +42,73 @@ fn prepareCopy(cfg: Config) void {
     if (!row_feed.register(conn)) std.debug.print("duck: cannot register the COPY stream table function; COPY into DuckDB tables will fail\n", .{});
 }
 
-pub fn start(cfg: Config) void {
+pub fn start(cfg: Config) bool {
     g_db = cfg.db;
-    g_token = cfg.token;
     prepareCopy(cfg);
-    const lfd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
-    if (lfd < 0) fatal("cannot create socket");
-    var yes: c_int = 1;
-    _ = c.setsockopt(lfd, c.SOL_SOCKET, c.SO_REUSEADDR, &yes, @sizeOf(c_int));
-    var addr = std.mem.zeroes(c.struct_sockaddr_in);
-    addr.sin_family = c.AF_INET;
-    addr.sin_port = std.mem.nativeToBig(u16, cfg.port);
-    const host = std.fmt.allocPrintSentinel(gpa, "{s}", .{cfg.host}, 0) catch fatal("out of memory");
-    if (c.inet_pton(c.AF_INET, host.ptr, &addr.sin_addr) != 1) fatal("invalid host");
-    if (c.bind(lfd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_in)) != 0) fatal("cannot bind the SQL port");
-    if (c.listen(lfd, c.SOMAXCONN) != 0) fatal("cannot listen");
+    const lfd = c.socket(c.AF_UNIX, c.SOCK_STREAM, 0);
+    if (lfd < 0) return refuse("cannot create socket");
+    var addr = std.mem.zeroes(std.c.sockaddr.un);
+    addr.family = std.c.AF.UNIX;
+    if (cfg.path.len >= addr.path.len) {
+        _ = c.close(lfd);
+        return refuse("socket path is too long");
+    }
+    @memcpy(addr.path[0..cfg.path.len], cfg.path);
+    const path = std.fmt.allocPrintSentinel(gpa, "{s}", .{cfg.path}, 0) catch {
+        _ = c.close(lfd);
+        return refuse("out of memory");
+    };
+    var st: c.struct_stat = undefined;
+    if (c.lstat(path.ptr, &st) == 0) {
+        if ((st.st_mode & c.S_IFMT) != c.S_IFSOCK) {
+            _ = c.close(lfd);
+            gpa.free(path);
+            return refuse("a file that is not a socket is at the socket path");
+        }
+        _ = c.unlink(path.ptr);
+    }
+    if (std.c.bind(lfd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) != 0) {
+        _ = c.close(lfd);
+        gpa.free(path);
+        return refuse("cannot bind the socket");
+    }
+    g_lfd = lfd;
+    g_path = path;
+    if (c.chmod(path.ptr, 0o600) != 0) {
+        stop();
+        return refuse("cannot restrict the socket");
+    }
+    if (c.listen(lfd, c.SOMAXCONN) != 0) {
+        stop();
+        return refuse("cannot listen");
+    }
     var all: c.sigset_t = undefined;
     var old: c.sigset_t = undefined;
     _ = c.sigfillset(&all);
     _ = c.pthread_sigmask(c.SIG_BLOCK, &all, &old);
     defer _ = c.pthread_sigmask(c.SIG_SETMASK, &old, null);
     var tid: c.pthread_t = undefined;
-    if (c.pthread_create(&tid, null, acceptLoop, @ptrFromInt(@as(usize, @intCast(lfd)))) != 0) fatal("cannot create listener thread");
+    if (c.pthread_create(&tid, null, acceptLoop, @ptrFromInt(@as(usize, @intCast(lfd)))) != 0) {
+        stop();
+        return refuse("cannot create the listener thread");
+    }
     _ = c.pthread_detach(tid);
+    return true;
+}
+
+pub fn stop() void {
+    if (g_lfd >= 0) _ = c.close(g_lfd);
+    g_lfd = -1;
+    if (g_path) |p| {
+        _ = c.unlink(p.ptr);
+        gpa.free(p);
+    }
+    g_path = null;
+}
+
+fn refuse(msg: []const u8) bool {
+    std.debug.print("duck: SQL endpoint not started: {s}; replication continues without it\n", .{msg});
+    return false;
 }
 
 fn interrupted() bool {
@@ -85,12 +128,18 @@ fn fatal(msg: []const u8) noreturn {
 fn acceptLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     const lfd: c_int = @intCast(@intFromPtr(arg));
     while (true) {
-        const cfd = c.accept(lfd, null, null);
+        const cfd = std.c.accept(lfd, null, null);
         if (cfd < 0) {
             if (!interrupted()) {
                 std.debug.print("duck: SQL endpoint accept failed (errno {d}), retrying\n", .{std.c._errno().*});
                 pause(100);
             }
+            continue;
+        }
+        const uid = peerUid(cfd);
+        if (uid == null or uid.? != c.geteuid()) {
+            std.debug.print("duck: SQL endpoint refused a connection from uid {?d}\n", .{uid});
+            _ = c.close(cfd);
             continue;
         }
         var tid: c.pthread_t = undefined;
@@ -175,7 +224,6 @@ fn clientMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     defer _ = c.close(fd);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    if (!authenticate(fd, arena.allocator())) return null;
     var sess: Session = .{ .conn = undefined };
     if (!partmanager.connectFile(g_db, &sess.conn)) {
         _ = sendFrame(fd, 'E', "cannot open a DuckDB connection");
@@ -198,11 +246,11 @@ fn clientMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     return null;
 }
 
-fn authenticate(fd: c_int, a: std.mem.Allocator) bool {
-    const auth = recvFrame(fd, a) catch return false;
-    if (auth.kind == 'A' and std.mem.eql(u8, auth.payload, g_token)) return true;
-    _ = sendFrame(fd, 'E', "authentication failed");
-    return false;
+fn peerUid(fd: c_int) ?c.uid_t {
+    var cred: c.struct_ucred = undefined;
+    var len: c.socklen_t = @sizeOf(c.struct_ucred);
+    if (c.getsockopt(fd, c.SOL_SOCKET, c.SO_PEERCRED, &cred, &len) != 0) return null;
+    return cred.uid;
 }
 
 fn serve(fd: c_int, arena: *std.heap.ArenaAllocator, sess: *Session) !void {

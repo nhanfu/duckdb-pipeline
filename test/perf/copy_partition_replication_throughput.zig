@@ -7,6 +7,7 @@ test "perf: COPY into Postgres replicated into partition files (only=off)" {
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "copy_partition_replication_throughput");
+    c.ep = try c.dbSock(c.db_name);
     var failed = true;
     defer c.deinit(failed);
 
@@ -14,18 +15,16 @@ test "perf: COPY into Postgres replicated into partition files (only=off)" {
     const keys = sup.envInt("KEYS", 20);
     const max_open = sup.envInt("MAX_OPEN", keys);
     const wait_s = sup.envInt("WAIT_S", 600);
-    const port = @as(u16, @intCast(sup.envInt("P1", 9622)));
     if (keys < 1 or keys > 64) return cl.fail("KEYS must be in 1..64", .{});
     if (stream < keys) return cl.fail("STREAM must be at least KEYS", .{});
     const db = c.db_name;
-    c.ep_port = port;
 
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=readings:appender only=off listen=127.0.0.1:{d}
+        \\db={s} tables=readings:appender only=off
         \\partition db={s} name=tests1 key=test_id file=tests/test_{{key}}.duckdb max-open-files={d}
         \\table db={s} name=readings write=partition:tests1>appender read=partition:tests1
         \\
-    , .{ db, port, db, max_open, db }));
+    , .{ db, db, max_open, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);

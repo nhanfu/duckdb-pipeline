@@ -1,7 +1,6 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-const port: u16 = 9641;
 const sessions = 64;
 const pgbench_tx = 20;
 const copy_rows = 50;
@@ -64,15 +63,16 @@ test "64 concurrent Postgres sessions writing INSERT and COPY into a duckdb_only
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "endpoint_concurrent_sessions");
+    const port = try c.dbSock(c.db_name);
+    c.ep = port;
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
-    c.ep_port = port;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=load_t:appender only=on listen=127.0.0.1:{d}
+        \\db={s} tables=load_t:appender only=on
         \\
-    , .{ db, port }));
+    , .{db}));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'\nmax_connections = 300", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);

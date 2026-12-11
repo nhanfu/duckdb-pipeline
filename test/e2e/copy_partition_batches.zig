@@ -1,19 +1,18 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-const p1: u16 = 9650;
-
 test "binary COPY of 25000 rows into a partition table spans several batches and every file holds exactly its own rows" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "copy_partition_batches");
+    const p1 = try c.dbSock(c.db_name);
+    c.ep = p1;
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
-    c.ep_port = p1;
-    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender only=on listen=127.0.0.1:{d}\npartition db={s} name=tests2 key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender\ntable db={s} name=readings write=partition:tests2>appender read=partition:tests2\n", .{ db, p1, db, db }));
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender only=on\npartition db={s} name=tests2 key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender\ntable db={s} name=readings write=partition:tests2>appender read=partition:tests2\n", .{ db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);

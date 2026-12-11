@@ -6,12 +6,13 @@ test "invalid per-table only= options are skipped with a clear warning, and only
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "duckonly_table_config");
+    c.ep = try c.dbSock(c.db_name);
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=orders:appender,events:appender,logs:appender,readings:appender only=off listen=127.0.0.1:{d}
+        \\db={s} tables=orders:appender,events:appender,logs:appender,readings:appender only=off
         \\partition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb
         \\table db={s} name=events only=maybe
         \\table db={s} name=ghost only=on
@@ -19,10 +20,10 @@ test "invalid per-table only= options are skipped with a clear warning, and only
         \\table db={s} name=logs only=on mode=fast
         \\table db={s} name=readings write=partition:tests>appender read=partition:tests only=on
         \\
-    , .{ db, c.ep_port, db, db, db, db, db, db }));
+    , .{ db, db, db, db, db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
-    c.waitListening(c.ep_port, 100);
+    try c.waitListening(c.ep, 100);
 
     const log = try c.readLog();
     try expectLog(log, "line 3 of duck.databases_file (table) is invalid: only= must be on or off; skipping");

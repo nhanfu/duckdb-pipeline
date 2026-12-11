@@ -1,4 +1,5 @@
 #include "postgres.h"
+#include <sys/un.h>
 #include "access/xact.h"
 #include "commands/dbcommands.h"
 #include "nodes/pg_list.h"
@@ -152,41 +153,28 @@ static const DuckDbCfg *current_cfg(void)
 	return d;
 }
 
-static const char *listen_addr(void)
-{
-	const DuckDbCfg *d;
-
-	if (!duck_multi_db())
-		return duck_sql_listen;
-	d = current_cfg();
-	return d != NULL ? d->listen : NULL;
-}
-
 static int endpoint_connect(void)
 {
-	struct sockaddr_in sa;
+	struct sockaddr_un sa;
 	struct timeval tv = {300, 0};
-	char host[64];
-	const char *listen = listen_addr();
-	const char *colon;
+	const DuckDbCfg *d = duck_multi_db() ? current_cfg() : NULL;
+	const char *db_file = duck_multi_db() ? (d != NULL ? d->db_file : NULL) : duck_database_file;
 	int fd;
 
-	if (listen == NULL || *listen == '\0')
+	if (db_file == NULL || *db_file == '\0')
 	{
-		snprintf(endpoint_fail, sizeof endpoint_fail, "no listen address is configured");
+		snprintf(endpoint_fail, sizeof endpoint_fail, "no database file is configured for this database");
 		return -1;
 	}
-	colon = strrchr(listen, ':');
-	if (colon == NULL || colon - listen >= (long) sizeof host)
+	if (strlen(db_file) + 5 >= sizeof sa.sun_path)
+	{
+		snprintf(endpoint_fail, sizeof endpoint_fail, "the endpoint socket path is too long");
 		return -1;
-	memcpy(host, listen, colon - listen);
-	host[colon - listen] = '\0';
+	}
 	memset(&sa, 0, sizeof sa);
-	sa.sin_family = AF_INET;
-	sa.sin_port = htons((uint16) atoi(colon + 1));
-	if (inet_pton(AF_INET, host, &sa.sin_addr) != 1)
-		return -1;
-	fd = socket(AF_INET, SOCK_STREAM, 0);
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof sa.sun_path, "%s.sock", db_file);
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
 		return -1;
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -209,7 +197,6 @@ static void session_close(void)
 
 static int session_open(void)
 {
-	char *token;
 	char kind = 0;
 	char *pl = NULL;
 	uint32 len;
@@ -218,16 +205,10 @@ static int session_open(void)
 
 	if (sess_fd >= 0)
 		return 0;
-	token = duck_read_token(duck_token_file != NULL ? duck_token_file : "");
-	if (token == NULL)
-	{
-		snprintf(endpoint_fail, sizeof endpoint_fail, "cannot read the token file");
-		return -1;
-	}
 	fd = endpoint_connect();
 	if (fd < 0)
 		return -1;
-	got = send_frame(fd, 'A', token, (uint32) strlen(token)) && recv_frame(fd, &kind, &pl, &len);
+	got = recv_frame(fd, &kind, &pl, &len);
 	if (!got || kind != 'O')
 	{
 		if (got && kind == 'E')

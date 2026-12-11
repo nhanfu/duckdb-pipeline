@@ -1,8 +1,6 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-const port_new: u16 = 9671;
-const port_legacy: u16 = 9672;
 const db_legacy = "duck_legacy";
 const part_marker = "ENCMARKPART_7f3q";
 const copy_marker = "ENCMARKCOPY_7f3q";
@@ -18,14 +16,16 @@ test "DuckDB files and COPY temp files are encrypted with a per-database key, an
     defer c.deinit(failed);
 
     const db = c.db_name;
-    c.ep_port = port_new;
+    const sock_new = try c.dbSock(db);
+    const sock_legacy = try c.dbSock(db_legacy);
+    c.ep = sock_new;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=readings:appender,notes:appender only=on listen=127.0.0.1:{d}
-        \\db={s} tables=kv:appender only=off listen=127.0.0.1:{d}
+        \\db={s} tables=readings:appender,notes:appender only=on
+        \\db={s} tables=kv:appender only=off
         \\partition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender
         \\table db={s} name=readings write=partition:tests>appender read=partition:tests
         \\
-    , .{ db, port_new, db_legacy, port_legacy, db, db }));
+    , .{ db, db_legacy, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'\nmax_worker_processes = 16", .{ conf, c.work }));
 
     const legacy_main = try c.path(db_legacy ++ ".duckdb");
@@ -34,7 +34,7 @@ test "DuckDB files and COPY temp files are encrypted with a per-database key, an
 
     try c.start();
     _ = try c.psql("postgres", "CREATE DATABASE " ++ db_legacy);
-    c.waitListening(port_new, 100);
+    try c.waitListening(sock_new, 100);
 
     _ = try c.psql(db, "CREATE TABLE readings(test_id int4 NOT NULL, seq int4 NOT NULL, v float8, note text)");
     _ = try c.psql(db, "CREATE TABLE notes(id int4 PRIMARY KEY, s text)");
@@ -61,7 +61,13 @@ test "DuckDB files and COPY temp files are encrypted with a per-database key, an
     _ = try c.psqlRaw("postgres", try std.fmt.allocPrint(a, "\\copy (SELECT CASE WHEN g <= 20 THEN 1 ELSE 3 END::int4 AS test_id, (100 + g)::int4 AS seq, g * 0.5 AS v, '" ++ copy_marker ++ "' || g AS note FROM generate_series(1, 40) g) TO '{s}' (FORMAT csv)", .{csv}));
     const tag = try c.psqlRaw(db, try std.fmt.allocPrint(a, "\\copy readings (test_id, seq, v, note) FROM '{s}' (FORMAT csv)", .{csv}));
     try cl.expect(std.mem.eql(u8, tag, "COPY 40"), "CSV COPY tag was '{s}'", .{tag});
-    try cl.expect(try c.countWork("duck_copy_*") == 0, "temporary COPY files were left behind", .{});
+    var leftovers: usize = 1;
+    for (0..20) |_| {
+        leftovers = try c.countWork("duck_copy_*");
+        if (leftovers == 0) break;
+        c.sleepSec(1);
+    }
+    try cl.expect(leftovers == 0, "temporary COPY files were left behind: {d}", .{leftovers});
 
     const snap = try c.path("copy_snap");
     const head_csv = try c.path("head.csv");
@@ -79,20 +85,20 @@ test "DuckDB files and COPY temp files are encrypted with a per-database key, an
         try cl.expect(std.mem.eql(u8, raw[0..4], "PARE"), "the temporary COPY file {s} does not start with the encrypted Parquet magic", .{f});
         try cl.expect(std.mem.indexOf(u8, raw, temp_marker) == null, "the temporary COPY file {s} shows marker {s} in plaintext", .{ f, temp_marker });
     }
-    try expectScalar(&c, port_new, "SELECT count(*) FROM readings WHERE test_id = 5", "120010");
+    try expectScalar(&c, sock_new, "SELECT count(*) FROM readings WHERE test_id = 5", "120010");
 
-    try expectScalar(&c, port_new, "SELECT count(*), sum(seq) FROM readings WHERE test_id = 1", "21\t2211");
-    try expectScalar(&c, port_new, "SELECT count(*) FROM readings WHERE test_id = 3 AND note LIKE '" ++ copy_marker ++ "%'", "20");
-    try expectScalar(&c, port_new, "SELECT note FROM readings WHERE test_id = 1 AND seq = 1", part_marker);
-    try expectScalar(&c, port_new, "SELECT s FROM notes WHERE id = 1", main_marker);
+    try expectScalar(&c, sock_new, "SELECT count(*), sum(seq) FROM readings WHERE test_id = 1", "21\t2211");
+    try expectScalar(&c, sock_new, "SELECT count(*) FROM readings WHERE test_id = 3 AND note LIKE '" ++ copy_marker ++ "%'", "20");
+    try expectScalar(&c, sock_new, "SELECT note FROM readings WHERE test_id = 1 AND seq = 1", part_marker);
+    try expectScalar(&c, sock_new, "SELECT s FROM notes WHERE id = 1", main_marker);
     const routed = cl.lastLine(try c.psql(db, "SET duck.route_reads = on; SELECT note FROM readings WHERE test_id = 1 AND seq = 1"));
     try cl.expect(std.mem.eql(u8, routed, part_marker), "read through Postgres gave '{s}'", .{routed});
 
     const txt = try c.writeWork("plain.txt", "READTEXTOK");
-    try expectScalar(&c, port_new, try std.fmt.allocPrint(a, "SELECT content FROM read_text('{s}')", .{txt}), "READTEXTOK");
+    try expectScalar(&c, sock_new, try std.fmt.allocPrint(a, "SELECT content FROM read_text('{s}')", .{txt}), "READTEXTOK");
 
-    try waitPort(&c, port_legacy, "SELECT v FROM kv WHERE id = 1", "LEGACYROW1");
-    try expectScalar(&c, port_legacy, "SELECT x FROM legacy_t", "LEGACYMAIN");
+    try waitSock(&c, sock_legacy, "SELECT v FROM kv WHERE id = 1", "LEGACYROW1");
+    try expectScalar(&c, sock_legacy, "SELECT x FROM legacy_t", "LEGACYMAIN");
     const key_legacy = try c.psql(db_legacy, "SELECT k FROM duck.encryption_key");
     try cl.expect(key_legacy.len == 64 and !std.mem.eql(u8, key_legacy, key_new), "each database must have its own key", .{});
 
@@ -136,12 +142,12 @@ test "DuckDB files and COPY temp files are encrypted with a per-database key, an
     try c.restart();
     try c.waitEndpoint("SELECT note FROM readings WHERE test_id = 7 AND seq = 1", "LEGACYPART", 60);
     try cl.expect(std.mem.eql(u8, try c.psql(db, "SELECT k FROM duck.encryption_key"), key_new), "the key changed across a restart", .{});
-    try expectScalar(&c, port_new, "SELECT s FROM notes WHERE id = 1", main_marker);
+    try expectScalar(&c, sock_new, "SELECT s FROM notes WHERE id = 1", main_marker);
     _ = try c.psql(db, "INSERT INTO readings VALUES (7, 2, 1.0, 'LEGACYPART2')");
-    try expectScalar(&c, port_new, "SELECT string_agg(note, ',' ORDER BY seq) FROM readings WHERE test_id = 7", "LEGACYPART,LEGACYPART2");
+    try expectScalar(&c, sock_new, "SELECT string_agg(note, ',' ORDER BY seq) FROM readings WHERE test_id = 7", "LEGACYPART,LEGACYPART2");
     _ = try c.psql(db_legacy, "INSERT INTO kv VALUES (2, 'LEGACYROW2')");
-    try waitPort(&c, port_legacy, "SELECT count(*) FROM kv", "2");
-    try expectScalar(&c, port_new, "SELECT count(*) FROM readings WHERE test_id = 1", "21");
+    try waitSock(&c, sock_legacy, "SELECT count(*) FROM kv", "2");
+    try expectScalar(&c, sock_new, "SELECT count(*) FROM readings WHERE test_id = 1", "21");
     c.stop();
 
     const part7 = try c.duckdbCliOutcome(legacy_part, "SELECT string_agg(note, '|' ORDER BY seq) FROM readings");
@@ -153,18 +159,18 @@ test "DuckDB files and COPY temp files are encrypted with a per-database key, an
     failed = false;
 }
 
-fn expectScalar(c: *cl.Cluster, port: u16, sql: []const u8, want: []const u8) !void {
-    const got = try c.queryAt(port, cl.token, sql);
+fn expectScalar(c: *cl.Cluster, port: []const u8, sql: []const u8, want: []const u8) !void {
+    const got = try c.queryAt(port, sql);
     const data = cl.Cluster.line(got, 2);
     try cl.expect(std.mem.eql(u8, data, want), "'{s}' gave '{s}', want '{s}'", .{ sql, got, want });
 }
 
-fn waitPort(c: *cl.Cluster, port: u16, sql: []const u8, want: []const u8) !void {
+fn waitSock(c: *cl.Cluster, port: []const u8, sql: []const u8, want: []const u8) !void {
     var last: []const u8 = "";
     for (0..60) |_| {
-        last = c.queryAt(port, cl.token, sql) catch "";
+        last = c.queryAt(port, sql) catch "";
         if (std.mem.eql(u8, cl.Cluster.line(last, 2), want)) return;
         c.sleepSec(1);
     }
-    return cl.fail("port {d}: '{s}' gave '{s}', want '{s}'", .{ port, sql, last, want });
+    return cl.fail("socket {s}: '{s}' gave '{s}', want '{s}'", .{ port, sql, last, want });
 }

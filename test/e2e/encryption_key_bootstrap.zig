@@ -1,8 +1,6 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-const port_logged: u16 = 9681;
-const port_squat: u16 = 9682;
 const db_logged = "duck_keylog";
 const db_squat = "duck_squat";
 const refusal = "is not owned by the replicator role";
@@ -12,14 +10,16 @@ test "the encryption key never reaches the Postgres log and a squatted duck sche
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "encryption_key_bootstrap");
+    const sock_logged = try c.dbSock(db_logged);
+    const sock_squat = try c.dbSock(db_squat);
     var failed = true;
     defer c.deinit(failed);
 
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=kv:appender only=off listen=127.0.0.1:{d}
-        \\db={s} tables=kv:appender only=off listen=127.0.0.1:{d}
+        \\db={s} tables=kv:appender only=off
+        \\db={s} tables=kv:appender only=off
         \\
-    , .{ db_logged, port_logged, db_squat, port_squat }));
+    , .{ db_logged, db_squat }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'\nmax_worker_processes = 16", .{ conf, c.work }));
     try c.start();
 
@@ -43,7 +43,7 @@ test "the encryption key never reaches the Postgres log and a squatted duck sche
     _ = try c.psql(db_logged, "INSERT INTO kv VALUES (1, 'one')");
     var got: []const u8 = "";
     for (0..60) |_| {
-        got = cl.Cluster.line(c.queryAt(port_logged, cl.token, "SELECT v FROM kv WHERE id = 1") catch "", 2);
+        got = cl.Cluster.line(c.queryAt(sock_logged, "SELECT v FROM kv WHERE id = 1") catch "", 2);
         if (std.mem.eql(u8, got, "one")) break;
         c.sleepSec(1);
     }
@@ -68,7 +68,7 @@ test "the encryption key never reaches the Postgres log and a squatted duck sche
     c.sleepSec(2);
     const rows = try c.psql(db_squat, "SET ROLE squatter; SELECT count(*) FROM duck.encryption_key");
     try cl.expect(std.mem.eql(u8, cl.lastLine(rows), "0"), "the squatter's table received {s} key rows", .{rows});
-    const squat_ep = c.queryAt(port_squat, cl.token, "SELECT 1") catch "unreachable";
+    const squat_ep = c.queryAt(sock_squat, "SELECT 1") catch "unreachable";
     try cl.expect(std.mem.eql(u8, squat_ep, "unreachable"), "the endpoint of {s} started: {s}", .{ db_squat, squat_ep });
     try cl.expect(!c.fileExists(try c.path(db_squat ++ ".duckdb")), "a DuckDB file was created for {s}", .{db_squat});
 

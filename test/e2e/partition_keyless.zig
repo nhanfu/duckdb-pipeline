@@ -6,19 +6,19 @@ test "partition by a plain column works on a table with no primary key" {
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "partition_keyless");
+    const port = try c.dbSock(c.db_name);
+    c.ep = port;
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
-    const port: u16 = 9632;
-    c.ep_port = port;
 
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=channel_t:appender listen=127.0.0.1:{d}
+        \\db={s} tables=channel_t:appender
         \\partition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb
         \\table db={s} name=channel_t write=partition:tests>appender read=partition:tests
         \\
-    , .{ db, port, db, db }));
+    , .{ db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);

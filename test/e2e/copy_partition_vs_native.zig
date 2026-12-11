@@ -1,7 +1,6 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-const p1: u16 = 9623;
 const n_rows = 200000;
 
 test "COPY CSV into a partition file gives the same result as DuckDB's own COPY on the same data" {
@@ -9,12 +8,13 @@ test "COPY CSV into a partition file gives the same result as DuckDB's own COPY 
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "copy_partition_vs_native");
+    const p1 = try c.dbSock(c.db_name);
+    c.ep = p1;
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
-    c.ep_port = p1;
-    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender only=on listen=127.0.0.1:{d}\npartition db={s} name=tests1 key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender\ntable db={s} name=readings write=partition:tests1>appender read=partition:tests1\n", .{ db, p1, db, db }));
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender only=on\npartition db={s} name=tests1 key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender\ntable db={s} name=readings write=partition:tests1>appender read=partition:tests1\n", .{ db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);

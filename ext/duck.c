@@ -22,14 +22,28 @@ static char *duck_conninfo = NULL;
 static char *duck_slot = NULL;
 static char *duck_publication = NULL;
 char *duck_tables = NULL;
-static char *duck_database_file = NULL;
-char *duck_sql_listen = NULL;
-char *duck_token_file = NULL;
+char *duck_database_file = NULL;
 bool duck_route_reads = true;
 bool duck_duckdb_only = false;
 char *duck_database = NULL;
 static int duck_group_rows = 1000000;
 static char *duck_databases_file = NULL;
+static char *duck_removed_sql_listen = NULL;
+static char *duck_removed_token_file = NULL;
+
+static bool check_removed_sql_listen(char **newval, void **extra, GucSource source)
+{
+	if (*newval != NULL && **newval != '\0')
+		ereport(WARNING, (errmsg("duck.sql_listen was removed and is ignored; the SQL endpoint listens on the Unix socket <database file>.sock")));
+	return true;
+}
+
+static bool check_removed_token_file(char **newval, void **extra, GucSource source)
+{
+	if (*newval != NULL && **newval != '\0')
+		ereport(WARNING, (errmsg("duck.token_file was removed and is ignored; the SQL endpoint no longer uses a token")));
+	return true;
+}
 static char *duck_data_dir = NULL;
 
 static DuckDbCfg duck_dbs[DUCK_MAX_DBS];
@@ -41,7 +55,7 @@ static int duck_nbindings = 0;
 
 static volatile sig_atomic_t duck_stop = 0;
 
-extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *partitions, const char *bindings, const char *db_path, const char *sql_listen, const char *token, int group_rows, int duckdb_only, const char *enc_key, int delay_stream);
+extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *partitions, const char *bindings, const char *db_path, int group_rows, int duckdb_only, const char *enc_key, int delay_stream);
 
 static char *duck_partition_spec(const char *db)
 {
@@ -87,23 +101,6 @@ static void duck_on_term(SIGNAL_ARGS)
 	errno = save_errno;
 }
 
-char *duck_read_token(const char *path)
-{
-	FILE *f = fopen(path, "r");
-	char *buf;
-	size_t n;
-
-	if (f == NULL)
-		return NULL;
-	buf = palloc(4096);
-	n = fread(buf, 1, 4095, f);
-	fclose(f);
-	buf[n] = '\0';
-	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
-		buf[--n] = '\0';
-	return buf;
-}
-
 bool duck_multi_db(void)
 {
 	return duck_ndbs > 0;
@@ -138,7 +135,6 @@ static bool parse_db_line(char *line, DuckDbCfg *d)
 	char *save = NULL;
 	char *name = NULL;
 	char *tables = NULL;
-	char *listen = NULL;
 	char *only = NULL;
 	char *slot = NULL;
 	char *pub = NULL;
@@ -152,7 +148,7 @@ static bool parse_db_line(char *line, DuckDbCfg *d)
 		else if (strncmp(tok, "tables=", 7) == 0)
 			tables = tok + 7;
 		else if (strncmp(tok, "listen=", 7) == 0)
-			listen = tok + 7;
+			ereport(WARNING, (errmsg("duck: listen= in duck.databases_file is no longer used; the SQL endpoint listens on the socket <database file>.sock")));
 		else if (strncmp(tok, "only=", 5) == 0)
 			only = tok + 5;
 		else if (strncmp(tok, "slot=", 5) == 0)
@@ -162,13 +158,12 @@ static bool parse_db_line(char *line, DuckDbCfg *d)
 		else
 			return false;
 	}
-	if (name == NULL || *name == '\0' || strlen(name) >= NAMEDATALEN || tables == NULL || *tables == '\0' || listen == NULL || *listen == '\0')
+	if (name == NULL || *name == '\0' || strlen(name) >= NAMEDATALEN || tables == NULL || *tables == '\0')
 		return false;
 	if (only != NULL && strcmp(only, "on") != 0 && strcmp(only, "off") != 0)
 		return false;
 	strlcpy(d->name, name, sizeof d->name);
 	d->tables = strdup(tables);
-	d->listen = strdup(listen);
 	d->only = only != NULL && strcmp(only, "on") == 0;
 	make_slug(slug, name, sizeof slug);
 	snprintf(buf, sizeof buf, "duck_%s", slug);
@@ -688,8 +683,6 @@ void duck_worker_main(Datum arg)
 	const char *publication = d != NULL ? d->publication : duck_publication;
 	const char *tables = d != NULL ? d->tables : duck_tables;
 	const char *db_file = d != NULL ? d->db_file : duck_database_file;
-	const char *listen = d != NULL ? d->listen : ((duck_sql_listen != NULL && *duck_sql_listen != '\0') ? duck_sql_listen : NULL);
-	char *token = NULL;
 	char *enc_key;
 	bool unreachable;
 	int tries;
@@ -698,13 +691,6 @@ void duck_worker_main(Datum arg)
 	BackgroundWorkerUnblockSignals();
 	pqsignal(SIGTERM, duck_on_term);
 
-	if (listen != NULL) {
-		token = duck_read_token(duck_token_file ? duck_token_file : "");
-		if (token == NULL) {
-			elog(LOG, "duck: cannot read duck.token_file; SQL endpoint disabled");
-			listen = NULL;
-		}
-	}
 
 	for (tries = 0;; tries++)
 	{
@@ -725,7 +711,7 @@ void duck_worker_main(Datum arg)
 	}
 
 	elog(LOG, "duck: replicator starting");
-	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, listen, token, duck_group_rows, (d != NULL ? d->only : (duck_duckdb_only && duck_conninfo_in_scope(conninfo))) ? 1 : 0, enc_key, tries > 0 ? 1 : 0);
+	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, duck_group_rows, (d != NULL ? d->only : (duck_duckdb_only && duck_conninfo_in_scope(conninfo))) ? 1 : 0, enc_key, tries > 0 ? 1 : 0);
 	elog(LOG, "duck: replicator stopped, code %d", rc);
 	proc_exit(rc == 0 ? 0 : 1);
 }
@@ -750,15 +736,15 @@ void _PG_init(void)
 {
 	int i;
 
+	DefineCustomStringVariable("duck.sql_listen", "Removed; ignored with a warning", NULL, &duck_removed_sql_listen, "", PGC_POSTMASTER, GUC_NO_SHOW_ALL, check_removed_sql_listen, NULL, NULL);
+	DefineCustomStringVariable("duck.token_file", "Removed; ignored with a warning", NULL, &duck_removed_token_file, "", PGC_POSTMASTER, GUC_NO_SHOW_ALL, check_removed_token_file, NULL, NULL);
 	DefineCustomStringVariable("duck.conninfo", "libpq connection string to the source database", NULL, &duck_conninfo, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.slot", "Replication slot name", NULL, &duck_slot, "duck_slot", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.publication", "Publication name", NULL, &duck_publication, "duck_pub", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.tables", "Tables and writers, as name:writer,... (writer: appender; sql when duck.duckdb_only = on)", NULL, &duck_tables, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.database_file", "Local DuckDB file (absolute path)", NULL, &duck_database_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.sql_listen", "host:port of the SQL endpoint; empty disables it", NULL, &duck_sql_listen, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.token_file", "File containing the SQL endpoint token", NULL, &duck_token_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.group_rows", "Maximum changes per DuckDB transaction while streaming", NULL, &duck_group_rows, 1000000, 1, INT_MAX, PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.databases_file", "Configuration file for several databases, one per line: db=<name> tables=<table:writer,...> only=on|off listen=host:port; table db=<name> name=<table> only=on makes one table DuckDB-only", NULL, &duck_databases_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.databases_file", "Configuration file for several databases, one per line: db=<name> tables=<table:writer,...> only=on|off; table db=<name> name=<table> only=on makes one table DuckDB-only", NULL, &duck_databases_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.data_dir", "Directory holding the DuckDB file of each database (duck.databases_file)", NULL, &duck_data_dir, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("duck.route_reads", "Read through DuckDB; fall back to Postgres only when DuckDB cannot handle the query", NULL, &duck_route_reads, true, PGC_USERSET, 0, NULL, NULL, NULL);

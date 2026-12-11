@@ -16,10 +16,19 @@ pub fn sleepMs(io: std.Io, ms: i64) void {
     std.Io.sleep(io, .fromMilliseconds(ms), .awake) catch {};
 }
 
+pub fn hasSnapshotDone(log: []const u8) bool {
+    var it = std.mem.splitScalar(u8, log, '\n');
+    while (it.next()) |ln| {
+        if (!std.mem.startsWith(u8, ln, "snapshot: ")) continue;
+        if (std.mem.indexOf(u8, ln, " rows, ") != null) return true;
+    }
+    return false;
+}
+
 pub fn waitSnapshot(c: *cl.Cluster, timeout_s: usize) !void {
     for (0..timeout_s) |_| {
         const log = try c.readLog();
-        if (std.mem.indexOf(u8, log, "snapshot: ") != null) return;
+        if (hasSnapshotDone(log)) return;
         c.sleepSec(1);
     }
     return cl.fail("no snapshot line in the server log after {d}s", .{timeout_s});

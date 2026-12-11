@@ -1,7 +1,6 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-const p1: u16 = 9661;
 const lock_ex: c_int = 2;
 const lock_nb: c_int = 4;
 
@@ -12,12 +11,13 @@ test "the endpoint removes leftover COPY files at start, keeps files still in us
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "copy_leftover_cleanup");
+    const p1 = try c.dbSock(c.db_name);
+    c.ep = p1;
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
-    c.ep_port = p1;
-    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender only=on listen=127.0.0.1:{d}\npartition db={s} name=tests1 key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender\ntable db={s} name=readings write=partition:tests1>appender read=partition:tests1\n", .{ db, p1, db, db }));
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender only=on\npartition db={s} name=tests1 key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender\ntable db={s} name=readings write=partition:tests1>appender read=partition:tests1\n", .{ db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
 
     const stale_parquet = try c.writeWork("duck_copy_99999999_0.parquet", "PAR1 leftover");

@@ -9,7 +9,7 @@ For the architecture, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The full
 - **Replication:** Postgres keeps accepting writes, and duck syncs the changes into a DuckDB file through logical replication.
 - **DuckDB-only:** Postgres accepts INSERT/UPDATE/DELETE/COPY from clients but forwards them all to DuckDB, which does the work. Postgres does not store the rows. DDL runs on DuckDB first and then on Postgres, in the same transaction.
 - **Partitioned tables:** one DuckDB file per partition key (for example `test_id`). Several tables can write into the same file.
-- **SQL endpoint:** a token-protected TCP port for reading and writing DuckDB directly.
+- **SQL endpoint:** a Unix socket (`<database_file>.sock`) for reading and writing DuckDB directly. Only the server's own OS user can connect.
 - **Encryption at rest:** new DuckDB files and temporary Parquet files are AES-encrypted. Each database has its own random key.
 - **Multiple databases:** one cluster can serve several databases, configured through a `databases.conf` file.
 
@@ -50,15 +50,13 @@ duck.slot = 'duck_slot'
 duck.publication = 'duck_pub'
 duck.database_file = '/var/lib/duck/replica.duckdb'
 duck.tables = 'readings:appender,orders:appender'
-duck.sql_listen = '127.0.0.1:9602'
-duck.token_file = '/etc/duck/token'
 ```
 
 For several databases, set `duck.databases_file` to a file with one database per line:
 
 ```conf
-db=app tables=readings:appender,orders:appender only=off listen=127.0.0.1:9602
-db=ledger tables=entries:sql,accounts:appender only=on listen=127.0.0.1:9603
+db=app tables=readings:appender,orders:appender only=off
+db=ledger tables=entries:sql,accounts:appender only=on
 ```
 
 Main settings:
@@ -68,7 +66,7 @@ Main settings:
 | `duck.tables` | List of `table:writer`. Writers are `appender` and `sql`. |
 | `duck.duckdb_only` | `off`: Postgres accepts writes and duck syncs them. `on`: Postgres forwards every write to DuckDB and does not store the rows. |
 | `duck.route_reads` | `on`: SELECT goes through DuckDB; on error or unsupported query it falls back to Postgres. |
-| `duck.sql_listen` | Address of the SQL endpoint. `duck.token_file` is required with it. |
+| `duck.database_file` | DuckDB file. The SQL endpoint listens on `<database_file>.sock` (per database: `<data_dir>/<name>.duckdb.sock`). |
 | `duck.group_rows` | Number of rows grouped into one write. |
 
 Partitioned tables do not need a primary key. UPDATE and DELETE on a table without a key need `REPLICA IDENTITY FULL` to know the old row.

@@ -6,11 +6,12 @@ test "partition and table lines of databases_file are parsed and bad lines are s
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "partition_config");
+    c.ep = try c.dbSock(c.db_name);
     var failed = true;
     defer c.deinit(failed);
 
     const conf_text = try std.mem.join(a, "\n", &.{
-        "db=duck_test tables=iv_basic_table:appender,aux_basic_table:appender,version_table:appender only=on listen=127.0.0.1:9604",
+        "db=duck_test tables=iv_basic_table:appender,aux_basic_table:appender,version_table:appender only=on",
         "partition db=duck_test name=tests key=test_id file=tests/test_{key}.duckdb",
         "partition db=duck_test name=bad key=test_id file=no_placeholder.duckdb",
         "partition db=duck_test name=zero key=test_id file=zero/{key}.duckdb max-open-files=0",

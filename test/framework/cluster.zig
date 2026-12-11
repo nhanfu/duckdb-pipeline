@@ -3,11 +3,8 @@ const Io = std.Io;
 const Dir = Io.Dir;
 const net = Io.net;
 
-pub const token = "ext-secret-token";
-
 const default_pg_bin = "/usr/lib/postgresql/18/bin";
 const default_pg_port: u16 = 5439;
-const default_ep_port: u16 = 9602;
 
 pub const Cluster = struct {
     gpa: std.mem.Allocator,
@@ -19,8 +16,8 @@ pub const Cluster = struct {
     pg_log: []const u8,
     pg_bin: []const u8,
     pg_port: u16,
-    ep_port: u16,
     user: []const u8,
+    ep: []const u8 = "",
     db_name: []const u8,
     started: bool = false,
     keys: std.ArrayList([]const u8) = .empty,
@@ -35,8 +32,6 @@ pub const Cluster = struct {
         const lib = try std.fmt.allocPrint(gpa, "{s}/zig-out/lib/libduck.so", .{root});
         try Dir.cwd().access(io, lib, .{});
         try Dir.cwd().symLink(io, lib, try std.fmt.allocPrint(gpa, "{s}/extlib/duck.so", .{work}), .{});
-        const tok = try std.fmt.allocPrint(gpa, "{s}/token", .{work});
-        try writeFile(io, tok, token ++ "\n");
         return .{
             .gpa = gpa,
             .io = io,
@@ -47,7 +42,6 @@ pub const Cluster = struct {
             .pg_log = try std.fmt.allocPrint(gpa, "{s}/pg.log", .{work}),
             .pg_bin = envOr("PG_BIN", default_pg_bin),
             .pg_port = envPort("PGPORT", default_pg_port),
-            .ep_port = envPort("EPORT", default_ep_port),
             .user = envOr("USER", "postgres"),
             .db_name = "duck_test",
         };
@@ -86,13 +80,11 @@ pub const Cluster = struct {
             \\duck.slot = 'duck_ext_slot'
             \\duck.publication = 'duck_ext_pub'
             \\duck.database_file = '{s}/replica.duckdb'
-            \\duck.sql_listen = '127.0.0.1:{d}'
-            \\duck.token_file = '{s}/token'
             \\duck.group_rows = 50000
             \\duck.route_reads = off
             \\{s}
             \\
-        , .{ self.pg_port, self.sock, self.extlib, self.sock, self.pg_port, self.db_name, self.work, self.ep_port, self.work, extra });
+        , .{ self.pg_port, self.sock, self.extlib, self.sock, self.pg_port, self.db_name, self.work, extra });
         const conf_path = try join(self.gpa, self.pgdata, "postgresql.conf");
         var file = try Dir.cwd().openFile(self.io, conf_path, .{ .mode = .read_write });
         defer file.close(self.io);
@@ -119,10 +111,10 @@ pub const Cluster = struct {
         _ = try self.psql("postgres", try std.fmt.allocPrint(self.gpa, "CREATE DATABASE {s}", .{self.db_name}));
     }
 
-    pub fn waitListening(self: *Cluster, port: u16, tries: usize) void {
-        const addr = net.IpAddress.parse("127.0.0.1", port) catch return;
+    pub fn waitListening(self: *Cluster, sock_path: []const u8, tries: usize) !void {
+        const ua = try net.UnixAddress.init(sock_path);
         for (0..tries) |_| {
-            if (addr.connect(self.io, .{ .mode = .stream })) |stream| {
+            if (ua.connect(self.io)) |stream| {
                 stream.close(self.io);
                 return;
             } else |_| {}
@@ -163,28 +155,29 @@ pub const Cluster = struct {
         return std.mem.trim(u8, r.stdout, " \r\n\t");
     }
 
-    /// Sends one statement to the duck SQL endpoint and returns the response lines joined by '\n'.
+    pub fn mainSock(self: *Cluster) ![]const u8 {
+        return std.fmt.allocPrint(self.gpa, "{s}/replica.duckdb.sock", .{self.work});
+    }
+
+    pub fn dbSock(self: *Cluster, name: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.gpa, "{s}/{s}.duckdb.sock", .{ self.work, name });
+    }
+
     /// Header rows are prefixed by nothing, data rows are tab-separated, and the final line is
     /// "C <tag>" or "E <message>".
     pub fn query(self: *Cluster, sql: []const u8) ![]const u8 {
-        return self.queryAs(token, sql);
+        const sock = if (self.ep.len > 0) self.ep else try self.mainSock();
+        return self.queryAt(sock, sql);
     }
 
-    /// Same as `query` but authenticates with `tok` instead of the configured token.
-    pub fn queryAs(self: *Cluster, tok: []const u8, sql: []const u8) ![]const u8 {
-        return self.queryAt(self.ep_port, tok, sql);
-    }
-
-    /// Sends `sql` to the endpoint listening on `port` with token `tok`.
-    pub fn queryAt(self: *Cluster, port: u16, tok: []const u8, sql: []const u8) ![]const u8 {
-        const addr = try net.IpAddress.parse("127.0.0.1", port);
-        const stream = try addr.connect(self.io, .{ .mode = .stream });
+    pub fn queryAt(self: *Cluster, sock_path: []const u8, sql: []const u8) ![]const u8 {
+        const ua = try net.UnixAddress.init(sock_path);
+        const stream = try ua.connect(self.io);
         defer stream.close(self.io);
         var rbuf: [1 << 16]u8 = undefined;
         var wbuf: [1 << 16]u8 = undefined;
         var reader = stream.reader(self.io, &rbuf);
         var writer = stream.writer(self.io, &wbuf);
-        try sendFrame(&writer.interface, 'A', tok);
         const first = try recvFrame(self.gpa, &reader.interface);
         if (first.kind == 'E') return try std.fmt.allocPrint(self.gpa, "E {s}", .{first.payload});
         try sendFrame(&writer.interface, 'Q', sql);

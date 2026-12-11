@@ -1,7 +1,6 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-const port: u16 = 9606;
 const tests = 6;
 const points = 3000;
 const batch = 250;
@@ -37,17 +36,18 @@ test "DAS-style flow: parallel writers into partition files, endpoint reads matc
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "das_flow");
+    const port = try c.dbSock(c.db_name);
+    c.ep = port;
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
-    c.ep_port = port;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=testlist_table:appender,iv_basic_table:appender listen=127.0.0.1:{d}
+        \\db={s} tables=testlist_table:appender,iv_basic_table:appender
         \\partition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb max-open-files=4
         \\table db={s} name=iv_basic_table write=partition:tests>appender read=partition:tests
         \\
-    , .{ db, port, db, db }));
+    , .{ db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);

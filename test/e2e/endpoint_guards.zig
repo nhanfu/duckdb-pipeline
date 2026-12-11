@@ -3,7 +3,7 @@ const cl = @import("../framework/cluster.zig");
 
 const base = 1000;
 
-test "endpoint reads the snapshot, writes, rejects a wrong token and multiple statements, and keeps transactions per session" {
+test "endpoint reads the snapshot, writes, restricts the socket to its owner and rejects multiple statements, and keeps transactions per session" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -26,8 +26,9 @@ test "endpoint reads the snapshot, writes, rejects a wrong token and multiple st
     const row = try c.query("SELECT id, customer, amount, paid FROM orders WHERE id = 9000001");
     try cl.expect(std.mem.eql(u8, cl.Cluster.line(row, 2), "9000001\tapi\t42.5\ttrue"), "written row not readable: {s}", .{row});
 
-    const bad = try c.queryAs("wrong-token", "SELECT 1");
-    try cl.expect(std.mem.eql(u8, bad, "E authentication failed"), "wrong token returned '{s}'", .{bad});
+    const sock = try c.mainSock();
+    const stat = try std.process.run(a, std.testing.io, .{ .argv = &.{ "stat", "-c", "%a", sock } });
+    try cl.expect(std.mem.eql(u8, std.mem.trim(u8, stat.stdout, " \r\n\t"), "600"), "socket mode is {s}, want 600", .{stat.stdout});
 
     const multi = try c.query("SELECT 1; SELECT 2");
     try cl.expect(std.mem.startsWith(u8, multi, "E only one statement"), "multiple statements returned '{s}'", .{multi});

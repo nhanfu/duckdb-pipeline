@@ -1,18 +1,17 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-const port: u16 = 9607;
-
 test "kill -9 between the partition commit and the main-file commit leaves no duplicate rows after restart" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "partition_crash");
+    const port = try c.dbSock(c.db_name);
+    c.ep = port;
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
-    c.ep_port = port;
 
     // Build a copy of the extension with the crash hook and load it instead of the default one.
     const include_out = try std.process.run(a, std.testing.io, .{ .argv = &.{ try cl.join(a, c.pg_bin, "pg_config"), "--includedir-server" } });
@@ -30,7 +29,7 @@ test "kill -9 between the partition commit and the main-file commit leaves no du
 
     const crash = try c.path("crash");
 
-    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender listen=127.0.0.1:{d}\npartition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb\ntable db={s} name=readings write=partition:tests>appender read=partition:tests\n", .{ db, port, db, db }));
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender\npartition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb\ntable db={s} name=readings write=partition:tests>appender read=partition:tests\n", .{ db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.startWithEnv(try std.fmt.allocPrint(a, "DUCK_TEST_CRASH_AFTER_PARTS={s}", .{crash}));
     c.sleepSec(3);

@@ -6,18 +6,19 @@ test "a table with only=on writes to DuckDB only while the other tables of the d
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "duckonly_table");
+    c.ep = try c.dbSock(c.db_name);
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=orders:appender,events:appender only=off listen=127.0.0.1:{d}
+        \\db={s} tables=orders:appender,events:appender only=off
         \\table db={s} name=events only=on
         \\
-    , .{ db, c.ep_port, db }));
+    , .{ db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
-    c.waitListening(c.ep_port, 100);
+    try c.waitListening(c.ep, 100);
     try cl.expect(std.mem.indexOf(u8, try c.readLog(), "table events of db duck_test is DuckDB-only (only=on)") != null, "log does not report events as DuckDB-only", .{});
     try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "off"), "duck.duckdb_only must stay off", .{});
 

@@ -6,15 +6,16 @@ test "INSERT, UPDATE and DELETE with RETURNING on a DuckDB-only table return the
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "duckonly_returning");
+    c.ep = try c.dbSock(c.db_name);
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=orders:appender,events:appender only=off listen=127.0.0.1:{d}
+        \\db={s} tables=orders:appender,events:appender only=off
         \\table db={s} name=events only=on
         \\
-    , .{ db, c.ep_port, db }));
+    , .{ db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);

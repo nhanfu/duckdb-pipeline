@@ -1,25 +1,24 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-const port: u16 = 9651;
-
 test "partition tables inside BEGIN/COMMIT write to their partition files, ROLLBACK undoes them, and UPDATE/DELETE pinned to the key work on keyed and keyless tables" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "partition_txn_dml");
+    const port = try c.dbSock(c.db_name);
+    c.ep = port;
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
-    c.ep_port = port;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=readings:appender,samples:appender only=on listen=127.0.0.1:{d}
+        \\db={s} tables=readings:appender,samples:appender only=on
         \\partition db={s} name=shards key=test_id file=shards/test_{{key}}.duckdb max-open-files=2
         \\table db={s} name=readings write=partition:shards>appender read=partition:shards
         \\table db={s} name=samples write=partition:shards>appender read=partition:shards
         \\
-    , .{ db, port, db, db, db }));
+    , .{ db, db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);

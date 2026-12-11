@@ -6,12 +6,13 @@ test "snapshot removes stale partition files, rebuilds from the snapshot and kee
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "partition_snapshot");
+    const port = try c.dbSock(c.db_name);
+    c.ep = port;
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
-    const port: u16 = 9608;
-    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender listen=127.0.0.1:{d}\npartition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb\ntable db={s} name=readings write=partition:tests>appender read=partition:tests\n", .{ db, port, db, db }));
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender\npartition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb\ntable db={s} name=readings write=partition:tests>appender read=partition:tests\n", .{ db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);

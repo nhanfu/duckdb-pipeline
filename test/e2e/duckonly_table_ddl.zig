@@ -6,18 +6,19 @@ test "DDL on a DuckDB-only table runs on DuckDB then Postgres, other tables repl
     defer arena.deinit();
     const a = arena.allocator();
     var c = try cl.Cluster.init(a, std.testing.io, "duckonly_table_ddl");
+    c.ep = try c.dbSock(c.db_name);
     var failed = true;
     defer c.deinit(failed);
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=orders:appender,events:appender only=off listen=127.0.0.1:{d}
+        \\db={s} tables=orders:appender,events:appender only=off
         \\table db={s} name=events only=on
         \\
-    , .{ db, c.ep_port, db }));
+    , .{ db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
-    c.waitListening(c.ep_port, 100);
+    try c.waitListening(c.ep, 100);
 
     _ = try c.psql(db, "CREATE TABLE orders(id bigint PRIMARY KEY, amount float8)");
     _ = try c.psql(db, "CREATE TABLE events(id bigint PRIMARY KEY, kind text)");
