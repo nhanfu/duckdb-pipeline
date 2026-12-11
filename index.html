@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>brot duck — PostgreSQL to DuckDB</title>
+<meta name="description" content="brot duck: a PostgreSQL 16 extension that syncs data into DuckDB through logical replication, or writes straight into DuckDB.">
+<style>
+  :root {
+    --bg: #0b0f0c;
+    --panel: #111712;
+    --line: #1f2b22;
+    --fg: #c9d6cc;
+    --dim: #6b7d70;
+    --green: #7ee787;
+    --amber: #ffb454;
+    --cyan: #7dd3fc;
+    --red: #ff7b72;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
+  body {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    font-size: 15px;
+    line-height: 1.6;
+    min-height: 100vh;
+  }
+  body::before {
+    content: "";
+    position: fixed; inset: 0;
+    background: repeating-linear-gradient(to bottom, rgba(255,255,255,0.015) 0 1px, transparent 1px 3px);
+    pointer-events: none;
+  }
+  a { color: var(--cyan); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 24px 20px 64px; }
+
+  .window {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--panel);
+    overflow: hidden;
+    margin-bottom: 24px;
+    box-shadow: 0 0 0 1px rgba(126,231,135,0.04), 0 20px 60px rgba(0,0,0,0.5);
+  }
+  .titlebar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 14px;
+    background: #0d130f;
+    border-bottom: 1px solid var(--line);
+    color: var(--dim);
+    font-size: 13px;
+  }
+  .dot { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+  .titlebar .title { margin-left: auto; margin-right: auto; }
+  .term { padding: 18px 20px; }
+
+  .banner {
+    color: var(--green);
+    font-size: 13px;
+    line-height: 1.15;
+    white-space: pre;
+    margin: 0 0 14px;
+    overflow-x: auto;
+  }
+  .prompt { color: var(--green); }
+  .prompt .host { color: var(--amber); }
+  .cmd { color: var(--fg); }
+  .out { color: var(--dim); }
+  .ok { color: var(--green); }
+  .warn { color: var(--amber); }
+  .caret {
+    display: inline-block; width: 0.6em; height: 1em;
+    background: var(--green); vertical-align: text-bottom;
+    animation: blink 1s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  h2 {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--amber);
+    margin: 0 0 12px;
+    letter-spacing: 0.02em;
+  }
+  h2::before { content: "# "; color: var(--dim); }
+  section.window .term p { margin: 0 0 12px; }
+  ul.list { list-style: none; padding: 0; margin: 0; }
+  ul.list li { padding: 6px 0; border-bottom: 1px dashed var(--line); }
+  ul.list li:last-child { border-bottom: none; }
+  ul.list li::before { content: "› "; color: var(--green); }
+  ul.list b { color: var(--fg); font-weight: 600; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--amber); font-weight: 600; }
+  td code, code { color: var(--cyan); }
+
+  .codeblock {
+    position: relative;
+    background: #080b09;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 14px 16px;
+    margin: 0 0 14px;
+    overflow-x: auto;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--fg);
+  }
+  .codeblock .c { color: var(--dim); }
+  .codeblock .k { color: var(--cyan); }
+  .codeblock .v { color: var(--amber); }
+  .copy {
+    position: absolute; top: 8px; right: 8px;
+    background: transparent; color: var(--dim);
+    border: 1px solid var(--line); border-radius: 4px;
+    font: inherit; font-size: 12px; padding: 2px 8px; cursor: pointer;
+  }
+  .copy:hover { color: var(--green); border-color: var(--green); }
+
+  .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+  .card { border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; background: #0d130f; }
+  .card h3 { margin: 0 0 6px; font-size: 14px; color: var(--green); font-weight: 700; }
+  .card p { margin: 0; color: var(--dim); font-size: 14px; }
+
+  .links { display: flex; flex-wrap: wrap; gap: 10px 18px; }
+  .links a { border: 1px solid var(--line); padding: 6px 12px; border-radius: 4px; }
+  .links a:hover { border-color: var(--cyan); text-decoration: none; }
+
+  footer { color: var(--dim); font-size: 13px; text-align: center; margin-top: 32px; }
+  footer .brand { color: var(--amber); }
+
+  @media (max-width: 680px) {
+    .grid { grid-template-columns: 1fr; }
+    .banner { font-size: 10px; }
+    body { font-size: 14px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="window">
+    <div class="titlebar">
+      <span class="dot" style="background:#ff5f56"></span>
+      <span class="dot" style="background:#ffbd2e"></span>
+      <span class="dot" style="background:#27c93f"></span>
+      <span class="title">brot-duck — ~/postgres — zsh</span>
+    </div>
+    <div class="term">
+<pre class="banner">
++--------------------------------------------+
+|  brot duck                                 |
+|  postgres  -&gt;  duckdb                      |
++--------------------------------------------+
+</pre>
+      <div><span class="prompt"><span class="host">brot-duck</span> $</span> <span class="cmd">cat about.txt</span></div>
+      <p class="out" style="margin:8px 0 0">A PostgreSQL 16 extension that syncs your data into DuckDB.<br>
+      Replicate through logical replication, or write straight into DuckDB.<br>
+      Files are encrypted at rest. One cluster, many databases.</p>
+      <div style="margin-top:14px"><span class="prompt"><span class="host">brot-duck</span> $</span> <span class="caret"></span></div>
+    </div>
+  </div>
+
+  <section class="window">
+    <div class="titlebar"><span class="title">features</span></div>
+    <div class="term">
+      <h2>what it does</h2>
+      <ul class="list">
+        <li><b>Replication.</b> Postgres keeps accepting writes; duck syncs the changes into a DuckDB file through logical replication.</li>
+        <li><b>DuckDB-only.</b> Postgres accepts INSERT / UPDATE / DELETE / COPY and forwards them all to DuckDB. Postgres does not store the rows.</li>
+        <li><b>Partitioned tables.</b> One DuckDB file per partition key (for example <code>test_id</code>). Several tables can write into the same file.</li>
+        <li><b>SQL endpoint.</b> A Unix socket at <code>&lt;database_file&gt;.sock</code> to read and write DuckDB directly. Only the server's own OS user can connect.</li>
+        <li><b>Encryption at rest.</b> New DuckDB and temporary Parquet files are AES-encrypted. Each database has its own random key.</li>
+        <li><b>Multiple databases.</b> One cluster serves several databases through a <code>databases.conf</code> file.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="window">
+    <div class="titlebar"><span class="title">configure.sh</span></div>
+    <div class="term">
+      <h2>configure postgresql.conf</h2>
+      <div class="codeblock"><button class="copy" data-copy="conf">copy</button><pre id="conf" style="margin:0;font:inherit;white-space:pre">shared_preload_libraries = 'duck'
+wal_level = logical
+max_replication_slots = 10
+max_wal_senders = 10
+
+<span class="c"># replicate from Postgres into a local DuckDB file</span>
+duck.conninfo      = 'host=/var/run/postgresql dbname=app'
+duck.slot          = 'duck_slot'
+duck.publication   = 'duck_pub'
+duck.database_file = '/var/lib/duck/replica.duckdb'
+duck.tables        = 'readings:appender,orders:appender'</pre></div>
+      <p class="out">Build with <code>zig build ext -Dpg_include=/usr/include/postgresql/16/server</code>, then install <code>zig-out/lib/libduck.so</code> as <code>duck.so</code> into your PostgreSQL lib directory.</p>
+    </div>
+  </section>
+
+  <section class="window">
+    <div class="titlebar"><span class="title">modes</span></div>
+    <div class="term">
+      <h2>pick a mode</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>replication</h3>
+          <p><code>duck.duckdb_only = off</code>. Postgres stores the rows and duck syncs them through WAL. Every table uses the <code>appender</code> writer.</p>
+        </div>
+        <div class="card">
+          <h3>duckdb-only</h3>
+          <p><code>duck.duckdb_only = on</code>. Postgres forwards every write to DuckDB and keeps no rows. Tables can use the <code>sql</code> or <code>appender</code> writer.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="window">
+    <div class="titlebar"><span class="title">reads</span></div>
+    <div class="term">
+      <h2>settings at a glance</h2>
+      <table>
+        <tr><th>setting</th><th>meaning</th></tr>
+        <tr><td><code>duck.tables</code></td><td><code>table:writer</code> list. Writers: <code>appender</code>, <code>sql</code>.</td></tr>
+        <tr><td><code>duck.route_reads</code></td><td><code>on</code>: SELECT runs through DuckDB; on error or unsupported query it falls back to Postgres.</td></tr>
+        <tr><td><code>duck.database_file</code></td><td>DuckDB file. The SQL endpoint listens on <code>&lt;database_file&gt;.sock</code>.</td></tr>
+        <tr><td><code>duck.group_rows</code></td><td>Number of rows grouped into one write.</td></tr>
+      </table>
+    </div>
+  </section>
+
+  <section class="window">
+    <div class="titlebar"><span class="title">license</span></div>
+    <div class="term">
+      <h2>license</h2>
+      <p class="out">Dual-licensed. Non-commercial research and education use is <span class="ok">free</span>. Commercial use needs a <span class="warn">paid license</span>.</p>
+      <p class="out">Copyright (c) 2026 Nhan Nguyen. All rights reserved.</p>
+    </div>
+  </section>
+
+  <section class="window">
+    <div class="titlebar"><span class="title">links</span></div>
+    <div class="term">
+      <h2>source</h2>
+      <div class="links">
+        <a href="https://github.com/nhanfu/duckdb-pipeline">github repo</a>
+        <a href="https://github.com/nhanfu/duckdb-pipeline/blob/main/README.md">readme</a>
+        <a href="https://github.com/nhanfu/duckdb-pipeline/blob/main/docs/ARCHITECTURE.md">architecture</a>
+        <a href="https://github.com/nhanfu/duckdb-pipeline/blob/main/duck.example.conf">example config</a>
+        <a href="https://github.com/nhanfu/duckdb-pipeline/blob/main/LICENSE">license</a>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span class="brand">brot duck</span> · part of the brot family of projects<br>
+    <span class="out">exit 0</span>
+  </footer>
+</div>
+<script>
+  document.querySelectorAll('.copy').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var el = document.getElementById(btn.dataset.copy);
+      if (!el || !navigator.clipboard) return;
+      navigator.clipboard.writeText(el.innerText).then(function () {
+        btn.textContent = 'copied';
+        setTimeout(function () { btn.textContent = 'copy'; }, 1500);
+      });
+    });
+  });
+</script>
+</body>
+</html>
