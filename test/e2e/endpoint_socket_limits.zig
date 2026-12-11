@@ -206,3 +206,82 @@ test "reloading the configuration does not repeat the removed-setting warning" {
     try cl.expect(after == before, "reload repeated the warning: {d} lines before, {d} after", .{ before, after });
     failed = false;
 }
+
+const probe_script =
+    \\import socket, sys
+    \\s = socket.socket(socket.AF_UNIX)
+    \\s.settimeout(5)
+    \\s.connect(sys.argv[1])
+    \\try:
+    \\    d = s.recv(1)
+    \\except OSError:
+    \\    d = b""
+    \\print("closed" if d == b"" else "got " + repr(d))
+;
+
+test "a connection from another OS user is refused by the endpoint" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id_run = std.process.run(a, std.testing.io, .{ .argv = &.{ "id", "-u", "duckprobe" } }) catch null;
+    const probe_uid = if (id_run) |r| std.mem.trim(u8, r.stdout, " \r\n\t") else "";
+    if (probe_uid.len == 0) {
+        std.debug.print("skipped: create the OS user duckprobe to run this test\n", .{});
+        return error.SkipZigTest;
+    }
+
+    var c = try cl.Cluster.init(a, std.testing.io, "endpoint_peer_uid");
+    var failed = true;
+    defer c.deinit(failed);
+    const sock_dir = try shortSockDir(&c, a);
+    defer std.Io.Dir.cwd().deleteTree(c.io, sock_dir) catch {};
+
+    const db = c.db_name;
+    const sock = try std.fmt.allocPrint(a, "{s}/{s}.duckdb.sock", .{ sock_dir, db });
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=orders:appender only=on\n", .{db}));
+    try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, sock_dir }));
+    try c.start();
+    try c.waitListening(sock, 100);
+    _ = try c.runOut(&.{ "chmod", "666", sock });
+
+    const owner = try c.runOut(&.{ "python3", "-c", probe_script, sock });
+    try cl.expect(std.mem.startsWith(u8, owner, "got "), "the server user could not get the greeting: '{s}'", .{owner});
+
+    const other = try c.runOut(&.{ "sudo", "-n", "-u", "duckprobe", "python3", "-c", probe_script, sock });
+    try cl.expect(std.mem.eql(u8, other, "closed"), "a connection from uid {s} got through: '{s}'", .{ probe_uid, other });
+    const needle = try std.fmt.allocPrint(a, "refused a connection from uid {s}", .{probe_uid});
+    try cl.expect(try waitLog(&c, needle), "the refusal was not logged", .{});
+    failed = false;
+}
+
+test "a database missing from databases.conf is served by Postgres and never reaches the configured DuckDB" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try cl.Cluster.init(a, std.testing.io, "endpoint_stray_db");
+    var failed = true;
+    defer c.deinit(failed);
+
+    const db = c.db_name;
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=orders:appender only=on\n", .{db}));
+    try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'\nduck.database_file = '{s}/{s}.duckdb'", .{ conf, c.work, c.work, db }));
+    try c.start();
+    const main_sock = try c.dbSock(db);
+    try c.waitListening(main_sock, 100);
+    c.ep = main_sock;
+    _ = try c.psql(db, "CREATE TABLE orders(id int4 PRIMARY KEY, note text)");
+    _ = try c.psql(db, "CREATE PUBLICATION duck_duck_test_pub FOR TABLE orders");
+    try waitSlot(&c, try std.fmt.allocPrint(a, "duck_{s}", .{db}));
+
+    _ = try c.psql("postgres", "CREATE DATABASE duck_stray");
+    _ = try c.psql("duck_stray", "CREATE TABLE orders(id int4 PRIMARY KEY, note text)");
+    const ins = try c.psqlOutcome("duck_stray", "INSERT INTO orders VALUES (1, 'stray row')");
+    try cl.expect(ins.ok, "INSERT into the database missing from databases.conf failed: {s}", .{ins.err});
+    try cl.expect(std.mem.eql(u8, try c.psql("duck_stray", "SELECT count(*) FROM orders"), "1"), "Postgres does not hold the row written to the stray database", .{});
+
+    const got_count = try c.scalar("SELECT count(*) FROM orders");
+    try cl.expect(std.mem.eql(u8, got_count, "0"), "the configured DuckDB holds {s} rows of orders, want 0", .{got_count});
+    const stray_sock = try std.fmt.allocPrint(a, "{s}/duck_stray.duckdb.sock", .{c.work});
+    try cl.expect(!c.fileExists(stray_sock), "an endpoint socket was created for the database that is not configured", .{});
+    failed = false;
+}

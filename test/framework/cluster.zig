@@ -164,6 +164,11 @@ pub const Cluster = struct {
         return std.fmt.allocPrint(self.gpa, "{s}/{s}.duckdb.sock", .{ self.work, name });
     }
 
+    pub fn runOut(self: *Cluster, argv: []const []const u8) ![]const u8 {
+        const r = try run(self, argv);
+        return std.mem.trim(u8, r.stdout, " \r\n\t");
+    }
+
     /// Header rows are prefixed by nothing, data rows are tab-separated, and the final line is
     /// "C <tag>" or "E <message>".
     pub fn query(self: *Cluster, sql: []const u8) ![]const u8 {
