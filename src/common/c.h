@@ -8,3 +8,6 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <dirent.h>

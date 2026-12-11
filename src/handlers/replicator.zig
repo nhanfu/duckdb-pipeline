@@ -795,7 +795,7 @@ pub fn run(cfg: Config) !void {
         const token = cfg.token orelse return fail("sql= requires a token");
         const colon = std.mem.lastIndexOfScalar(u8, listen, ':') orelse return fail("sql= must have the form host:port");
         const port = std.fmt.parseInt(u16, listen[colon + 1 ..], 10) catch return fail("invalid sql port");
-        sqlendpoint.start(.{ .host = listen[0..colon], .port = port, .token = token, .db = db });
+        sqlendpoint.start(.{ .host = listen[0..colon], .port = port, .token = token, .db = db, .dir = db_dir });
     }
 
     while (true) {

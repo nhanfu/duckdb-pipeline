@@ -7,6 +7,7 @@ const replicator = @import("replicator.zig");
 const partread = @import("partread.zig");
 const duckonly_writer = @import("duckonly_writer.zig");
 const partition_dml = @import("partition_dml.zig");
+const copy_in = @import("copy_in.zig");
 
 pub const Config = replicator.Config;
 pub const Pending = duckonly_writer.Pending;
@@ -16,6 +17,18 @@ pub const PartTxns = duckonly_writer.PartTxns;
 pub const partTxnError = duckonly_writer.partTxnError;
 pub const finishPartTxns = duckonly_writer.finishPartTxns;
 pub const afterDdl = duckonly_writer.afterDdl;
+
+pub const CopyIn = copy_in.CopyIn;
+pub const copyData = copy_in.data;
+pub const copyAbort = copy_in.abort;
+
+pub fn copyBegin(fd: c_int, conn: c.duckdb_connection, payload: []const u8, a: std.mem.Allocator) ?*CopyIn {
+    return copy_in.begin(.{ .fd = fd, .a = a }, conn, payload);
+}
+
+pub fn copyEnd(fd: c_int, conn: c.duckdb_connection, cp: *CopyIn, a: std.mem.Allocator, in_txn: bool, parts: *PartTxns) bool {
+    return copy_in.end(.{ .fd = fd, .a = a }, conn, cp, a, if (in_txn) parts else null);
+}
 
 pub fn run(cfg: Config) !void {
     return replicator.run(cfg);

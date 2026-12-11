@@ -199,7 +199,7 @@ pub fn sqlType(k: Kind) []const u8 {
     };
 }
 
-fn duckId(k: Kind) c.duckdb_type {
+pub fn duckId(k: Kind) c.duckdb_type {
     return switch (k) {
         .i16v => c.DUCKDB_TYPE_SMALLINT,
         .i32v => c.DUCKDB_TYPE_INTEGER,
@@ -466,7 +466,7 @@ pub fn leaveAppender(s: *Sink) !void {
     s.app_table = null;
 }
 
-fn writeCell(vec: c.duckdb_vector, kind: Kind, row: usize, v: pgo.Value) void {
+pub fn writeCell(vec: c.duckdb_vector, kind: Kind, row: usize, v: pgo.Value) void {
     const validity = c.duckdb_vector_get_validity(vec);
     switch (v) {
         .null => c.duckdb_validity_set_row_invalid(validity, @intCast(row)),

@@ -277,6 +277,17 @@ pub const Cluster = struct {
         return n;
     }
 
+    /// Counts entries directly under the work directory whose name matches `pattern`.
+    pub fn countWork(self: *Cluster, pattern: []const u8) !usize {
+        const r = try run(self, &.{ "find", self.work, "-maxdepth", "1", "-name", pattern });
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, r.stdout, '\n');
+        while (it.next()) |ln| {
+            if (ln.len > 0) n += 1;
+        }
+        return n;
+    }
+
     /// True when `sql` makes psql fail (the statement must be rejected).
     pub fn psqlFails(self: *Cluster, db: []const u8, sql: []const u8) bool {
         const port = std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port}) catch return true;

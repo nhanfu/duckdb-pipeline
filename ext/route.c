@@ -241,7 +241,7 @@ static int session_open(void)
 	return 0;
 }
 
-static int endpoint_exec(const char *sql, DuckResult *res, char *err, size_t errlen)
+static int endpoint_request(char request, const char *payload, uint32 plen, DuckResult *res, char *err, size_t errlen)
 {
 	char kind;
 	char *pl;
@@ -251,7 +251,7 @@ static int endpoint_exec(const char *sql, DuckResult *res, char *err, size_t err
 	memset(res, 0, sizeof *res);
 	if (session_open() < 0)
 		return -1;
-	if (!send_frame(sess_fd, 'Q', sql, (uint32) strlen(sql)))
+	if (!send_frame(sess_fd, request, payload, plen))
 	{
 		note_io_failure("send");
 		goto broken;
@@ -330,6 +330,11 @@ static int endpoint_exec(const char *sql, DuckResult *res, char *err, size_t err
 broken:
 	session_close();
 	return -1;
+}
+
+static int endpoint_exec(const char *sql, DuckResult *res, char *err, size_t errlen)
+{
+	return endpoint_request('Q', sql, (uint32) strlen(sql), res, err, errlen);
 }
 
 static void duck_exec_or_error(const char *sql, DuckResult *res, const char *what)
@@ -1048,7 +1053,7 @@ static bool utility_allowed(Node *stmt)
 }
 
 #define COPY_BATCH_ROWS 1000
-#define COPY_PARTITION_BATCH_ROWS 10000
+#define COPY_STREAM_CHUNK_BYTES (1024 * 1024)
 #define PG_EPOCH_OFFSET_US INT64CONST(946684800000000)
 
 typedef struct CopyCsvOpts
@@ -1188,41 +1193,66 @@ static void copy_send_in_response(int ncols, int format)
 	pq_flush();
 }
 
-static void copy_read_all(StringInfo data, FILE *out)
+static int copy_next_message(StringInfo msg)
 {
+	int mtype;
+
+	pq_startmsgread();
+	mtype = pq_getbyte();
+	if (mtype == EOF)
+		ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: lost connection during COPY into DuckDB")));
+	if (pq_getmessage(msg, PQ_LARGE_MESSAGE_LIMIT))
+		ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: lost connection during COPY into DuckDB")));
+	if (mtype == 'f')
+		ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("duck: COPY was cancelled by the client: %s", msg->data)));
+	if (mtype != 'd' && mtype != 'c')
+		ereport(ERROR, (errcode(ERRCODE_PROTOCOL_VIOLATION), errmsg("duck: invalid message in COPY: '%c'", mtype)));
+	return mtype;
+}
+
+typedef struct CopyBinIn
+{
+	StringInfoData buf;
 	StringInfoData msg;
+	size_t pos;
+	bool done;
+} CopyBinIn;
 
-	initStringInfo(&msg);
-	for (;;)
+static void copy_need(CopyBinIn *in, size_t n)
+{
+	while ((size_t) in->buf.len - in->pos < n)
 	{
-		int mtype;
-
-		pq_startmsgread();
-		mtype = pq_getbyte();
-		if (mtype == EOF)
-			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: lost connection during COPY into DuckDB")));
-		if (pq_getmessage(&msg, PQ_LARGE_MESSAGE_LIMIT))
-			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE), errmsg("duck: lost connection during COPY into DuckDB")));
-		if (mtype == 'd' && out != NULL)
+		if (in->done || copy_next_message(&in->msg) != 'd')
 		{
-			if (msg.len > 0 && fwrite(msg.data, 1, msg.len, out) != (size_t) msg.len)
-				ereport(ERROR, (errcode_for_file_access(), errmsg("duck: cannot write the temporary file for COPY CSV: %m")));
+			in->done = true;
+			ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY data is truncated")));
 		}
-		else if (mtype == 'd')
-			appendBinaryStringInfo(data, msg.data, msg.len);
-		else if (mtype == 'c')
-			break;
-		else if (mtype == 'f')
-			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("duck: COPY was cancelled by the client: %s", msg.data)));
-		else
-			ereport(ERROR, (errcode(ERRCODE_PROTOCOL_VIOLATION), errmsg("duck: invalid message in COPY: '%c'", mtype)));
+		if (in->pos > 0)
+		{
+			memmove(in->buf.data, in->buf.data + in->pos, in->buf.len - in->pos);
+			in->buf.len -= (int) in->pos;
+			in->buf.data[in->buf.len] = '\0';
+			in->pos = 0;
+		}
+		appendBinaryStringInfo(&in->buf, in->msg.data, in->msg.len);
 	}
 }
 
-static void copy_need(StringInfo data, size_t *pos, size_t n)
+static const char *copy_take(CopyBinIn *in, size_t n)
 {
-	if (*pos + n > (size_t) data->len)
-		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY data is truncated")));
+	const char *p;
+
+	copy_need(in, n);
+	p = in->buf.data + in->pos;
+	in->pos += n;
+	return p;
+}
+
+static void copy_drain(CopyBinIn *in)
+{
+	while (!in->done && copy_next_message(&in->msg) == 'd')
+		;
+	in->done = true;
 }
 
 static void copy_append_ident(StringInfo s, const char *name)
@@ -1364,267 +1394,55 @@ static void copy_append_value(StringInfo s, Oid typid, const char *p, int len)
 	ereport(ERROR, (errmsg("duck: COPY does not support column type OID %u or the field length is invalid", typid)));
 }
 
-static void copy_append_literal(StringInfo s, const char *v)
+static void copy_put_u16(StringInfo s, uint16 v)
 {
-	copy_append_text(s, v, (int) strlen(v));
+	uint16 be = pg_hton16(v);
+
+	appendBinaryStringInfo(s, (const char *) &be, 2);
 }
 
-static void copy_csv_double(StringInfo s, double d)
+static void copy_put_u32(StringInfo s, uint32 v)
 {
-	if (isnan(d))
-		appendStringInfoString(s, "nan");
-	else if (isinf(d))
-		appendStringInfoString(s, d > 0 ? "inf" : "-inf");
-	else
-		appendStringInfo(s, "%.17g", d);
+	uint32 be = pg_hton32(v);
+
+	appendBinaryStringInfo(s, (const char *) &be, 4);
 }
 
-static void copy_csv_field(StringInfo s, Oid typid, const char *p, int len)
+static void copy_stream_send(StringInfo chunk)
 {
-	int i;
-
-	switch (typid)
+	if (chunk->len > 0 && !send_frame(sess_fd, 'D', chunk->data, (uint32) chunk->len))
 	{
-		case TEXTOID:
-		case VARCHAROID:
-		case BPCHAROID:
-		case NAMEOID:
-			appendStringInfoChar(s, '"');
-			for (i = 0; i < len; i++)
-			{
-				if (p[i] == '"')
-					appendStringInfoChar(s, '"');
-				appendStringInfoChar(s, p[i]);
-			}
-			appendStringInfoChar(s, '"');
-			return;
-		case TIMESTAMPOID:
-		case TIMESTAMPTZOID:
-		{
-			uint64 v;
-			int64 us;
-			int64 secs;
-			int64 rem;
-			struct tm g;
-			time_t t;
-
-			if (len != 8)
-				break;
-			memcpy(&v, p, 8);
-			us = (int64) pg_ntoh64(v);
-			if (us == PG_INT64_MAX || us == PG_INT64_MIN)
-				ereport(ERROR, (errmsg("duck: COPY does not support infinite timestamp values yet")));
-			us += PG_EPOCH_OFFSET_US;
-			secs = us >= 0 ? us / 1000000 : (us - 999999) / 1000000;
-			rem = us - secs * 1000000;
-			t = (time_t) secs;
-			gmtime_r(&t, &g);
-			appendStringInfo(s, "\"%04d-%02d-%02d %02d:%02d:%02d.%06lld\"", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour, g.tm_min, g.tm_sec, (long long) rem);
-			return;
-		}
-		case FLOAT4OID:
-		{
-			uint32 v;
-			float f;
-
-			if (len != 4)
-				break;
-			memcpy(&v, p, 4);
-			v = pg_ntoh32(v);
-			memcpy(&f, &v, 4);
-			copy_csv_double(s, (double) f);
-			return;
-		}
-		case FLOAT8OID:
-		{
-			uint64 v;
-			double d;
-
-			if (len != 8)
-				break;
-			memcpy(&v, p, 8);
-			v = pg_ntoh64(v);
-			memcpy(&d, &v, 8);
-			copy_csv_double(s, d);
-			return;
-		}
-		default:
-			copy_append_value(s, typid, p, len);
-			return;
+		note_io_failure("send");
+		ereport(ERROR, (errmsg("duck: cannot send COPY data to the SQL endpoint (%s)", endpoint_fail)));
 	}
-	copy_append_value(s, typid, p, len);
+	resetStringInfo(chunk);
 }
 
-static void copy_csv_flush(DuckResult *res, const char *prefix, int prefix_len, int ncols, StringInfo csv, int nbatch)
+static void copy_check(int rc, const char *err, const char *what)
 {
-	char path[MAXPGPATH];
-	StringInfoData q;
-	FILE *f;
-	int i;
-
-	snprintf(path, sizeof path, "%s/duck_copy_%d_%d.csv", DataDir, MyProcPid, nbatch);
-	f = AllocateFile(path, PG_BINARY_W);
-	if (f == NULL)
-		ereport(ERROR, (errcode_for_file_access(), errmsg("duck: cannot create temporary file \"%s\" for COPY: %m", path)));
-	if (fwrite(csv->data, 1, csv->len, f) != (size_t) csv->len)
-	{
-		FreeFile(f);
-		unlink(path);
-		ereport(ERROR, (errcode_for_file_access(), errmsg("duck: cannot write the temporary file for COPY: %m")));
-	}
-	FreeFile(f);
-	resetStringInfo(csv);
-
-	initStringInfo(&q);
-	appendBinaryStringInfo(&q, prefix, prefix_len);
-	appendStringInfoString(&q, " SELECT * FROM read_csv(");
-	copy_append_literal(&q, path);
-	appendStringInfoString(&q, ", auto_detect = false, header = false, delim = ',', quote = '\"', escape = '\"', allow_quoted_nulls = false, nullstr = '', columns = {");
-	for (i = 0; i < ncols; i++)
-		appendStringInfo(&q, "%s'c%d': 'VARCHAR'", i > 0 ? ", " : "", i);
-	appendStringInfoString(&q, "})");
-	exec_write(q.data, res, "COPY into DuckDB", true);
-	unlink(path);
-	pfree(q.data);
+	if (rc == -1)
+		ereport(ERROR, (errmsg("duck: cannot connect to the SQL endpoint while running %s (%s)", what, endpoint_fail)));
+	if (rc == 1)
+		ereport(ERROR, (errmsg("duck: %s was rejected by DuckDB: %s", what, err)));
 }
 
-static void copy_csv_from_duckdb(CopyStmt *stmt, const CopyCsvOpts *o, QueryCompletion *qc)
+static void copy_stream(CopyStmt *stmt, Oid relid, const CopyCsvOpts *csv, bool partition, QueryCompletion *qc)
 {
-	StringInfoData sql;
-	char path[MAXPGPATH];
-	char ch[2] = {0, 0};
-	Oid relid;
+	StringInfoData req;
+	StringInfoData chunk;
+	StringInfoData msg;
+	char *relname = get_rel_name(relid);
+	const char *what = partition ? "COPY into a partition table" : (csv != NULL ? "COPY CSV into DuckDB" : "COPY into DuckDB");
 	ListCell *lc;
-	int ncols = list_length(stmt->attlist);
-	FILE *volatile f;
 	DuckResult res;
+	char err[512] = "";
+	volatile int rc = -1;
 	const char *p;
-	bool partition;
-	int i;
 
-	if (ncols == 0)
-		ereport(ERROR, (errmsg("duck: COPY into DuckDB must list the column names")));
-	if (GetDatabaseEncoding() != PG_UTF8 || pg_get_client_encoding() != PG_UTF8)
-		ereport(ERROR, (errmsg("duck: COPY CSV into DuckDB requires client_encoding and the database encoding to be UTF8")));
-	relid = RangeVarGetRelid(stmt->relation, AccessShareLock, false);
-	if (!relation_routable(relid))
-		ereport(ERROR, (errmsg("duck: COPY into a table that is not in DuckDB")));
-	partition = relation_partitioned(relid);
-	initStringInfo(&sql);
-	appendStringInfoString(&sql, partition ? "INSERT INTO " : "COPY ");
-	copy_append_ident(&sql, get_rel_name(relid));
-	appendStringInfoString(&sql, " (");
-	foreach (lc, stmt->attlist)
-	{
-		char *cname = strVal(lfirst(lc));
-
-		if (get_attnum(relid, cname) == InvalidAttrNumber)
-			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN), errmsg("column \"%s\" does not exist", cname)));
-		if (lc != list_head(stmt->attlist))
-			appendStringInfoString(&sql, ", ");
-		copy_append_ident(&sql, cname);
-	}
-	snprintf(path, sizeof path, "%s/duck_copy_%d.csv", DataDir, MyProcPid);
-	if (partition)
-	{
-		appendStringInfoString(&sql, ") SELECT * FROM read_csv(");
-		copy_append_literal(&sql, path);
-		appendStringInfoString(&sql, ", auto_detect = false, allow_quoted_nulls = false, delim = ");
-		ch[0] = o->delimiter;
-		copy_append_literal(&sql, ch);
-		appendStringInfoString(&sql, ", quote = ");
-		ch[0] = o->quote;
-		copy_append_literal(&sql, ch);
-		appendStringInfoString(&sql, ", escape = ");
-		ch[0] = o->escape;
-		copy_append_literal(&sql, ch);
-		appendStringInfoString(&sql, ", nullstr = ");
-		copy_append_literal(&sql, o->null_str);
-		appendStringInfo(&sql, ", header = %s, columns = {", o->header ? "true" : "false");
-		for (i = 0; i < ncols; i++)
-			appendStringInfo(&sql, "%s'c%d': 'VARCHAR'", i > 0 ? ", " : "", i);
-		appendStringInfoString(&sql, "})");
-	}
-	else
-	{
-		appendStringInfoString(&sql, ") FROM ");
-		copy_append_literal(&sql, path);
-		appendStringInfoString(&sql, " (FORMAT CSV, AUTO_DETECT false, ALLOW_QUOTED_NULLS false, DELIMITER ");
-		ch[0] = o->delimiter;
-		copy_append_literal(&sql, ch);
-		appendStringInfoString(&sql, ", QUOTE ");
-		ch[0] = o->quote;
-		copy_append_literal(&sql, ch);
-		appendStringInfoString(&sql, ", ESCAPE ");
-		ch[0] = o->escape;
-		copy_append_literal(&sql, ch);
-		appendStringInfoString(&sql, ", NULL ");
-		copy_append_literal(&sql, o->null_str);
-		appendStringInfo(&sql, ", HEADER %s)", o->header ? "true" : "false");
-	}
-
-	f = AllocateFile(path, PG_BINARY_W);
-	if (f == NULL)
-		ereport(ERROR, (errcode_for_file_access(), errmsg("duck: cannot create temporary file \"%s\" for COPY CSV: %m", path)));
-	PG_TRY();
-	{
-		copy_send_in_response(ncols, 0);
-		copy_read_all(NULL, f);
-		if (FreeFile(f) != 0)
-		{
-			f = NULL;
-			ereport(ERROR, (errcode_for_file_access(), errmsg("duck: cannot close temporary file \"%s\" for COPY CSV: %m", path)));
-		}
-		f = NULL;
-		exec_write(sql.data, &res, "COPY CSV into DuckDB", partition);
-	}
-	PG_FINALLY();
-	{
-		if (f != NULL)
-			FreeFile(f);
-		unlink(path);
-	}
-	PG_END_TRY();
-	p = strrchr(res.tag, ' ');
-	if (qc != NULL)
-		SetQueryCompletion(qc, CMDTAG_COPY, p != NULL ? strtoull(p + 1, NULL, 10) : 0);
-}
-
-static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
-{
-	StringInfoData data;
-	StringInfoData sql;
-	Oid relid;
-	char *relname;
-	ListCell *lc;
-	Oid *types;
-	int ncols = list_length(stmt->attlist);
-	int col = 0;
-	size_t pos = 0;
-	int32 extlen;
-	int64 total = 0;
-	int batch = 0;
-	DuckResult res;
-	CopyCsvOpts csv;
-	bool partition;
-
-	if (!copy_stmt_binary(stmt) && copy_csv_options(stmt, &csv))
-	{
-		copy_csv_from_duckdb(stmt, &csv, qc);
-		return;
-	}
-	if (ncols == 0)
-		ereport(ERROR, (errmsg("duck: COPY into DuckDB must list the column names")));
-	relid = RangeVarGetRelid(stmt->relation, AccessShareLock, false);
-	if (!relation_routable(relid))
-		ereport(ERROR, (errmsg("duck: COPY into a table that is not in DuckDB")));
-	relname = get_rel_name(relid);
-	partition = relation_partitioned(relid);
-	types = palloc(sizeof(Oid) * ncols);
-	initStringInfo(&sql);
-	appendStringInfoString(&sql, "INSERT INTO ");
-	copy_append_ident(&sql, relname);
-	appendStringInfoString(&sql, " (");
+	initStringInfo(&req);
+	copy_put_u16(&req, (uint16) strlen(relname));
+	appendStringInfoString(&req, relname);
+	copy_put_u16(&req, (uint16) list_length(stmt->attlist));
 	foreach (lc, stmt->attlist)
 	{
 		char *cname = strVal(lfirst(lc));
@@ -1632,135 +1450,174 @@ static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
 
 		if (attnum == InvalidAttrNumber)
 			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN), errmsg("column \"%s\" does not exist", cname)));
-		types[col] = get_atttype(relid, attnum);
-		if (col > 0)
-			appendStringInfoString(&sql, ", ");
-		copy_append_ident(&sql, cname);
-		col++;
+		copy_put_u16(&req, (uint16) strlen(cname));
+		appendStringInfoString(&req, cname);
+		copy_put_u32(&req, (uint32) get_atttype(relid, attnum));
 	}
-	appendStringInfoString(&sql, ") VALUES ");
+	appendStringInfoChar(&req, partition ? 'p' : 't');
+	appendStringInfoChar(&req, csv != NULL ? 'c' : 'b');
+	if (csv != NULL)
+	{
+		appendStringInfoChar(&req, csv->delimiter);
+		appendStringInfoChar(&req, csv->quote);
+		appendStringInfoChar(&req, csv->escape);
+		appendStringInfoChar(&req, csv->header ? 1 : 0);
+		copy_put_u16(&req, (uint16) strlen(csv->null_str));
+		appendStringInfoString(&req, csv->null_str);
+	}
+	if (!partition || txn_open || IsTransactionBlock())
+	{
+		txn_begin_if_needed();
+		txn_wrote = true;
+	}
+	copy_check(endpoint_request('P', req.data, (uint32) req.len, &res, err, sizeof err), err, what);
+
+	copy_send_in_response(list_length(stmt->attlist), csv != NULL ? 0 : 1);
+	initStringInfo(&chunk);
+	initStringInfo(&msg);
+	PG_TRY();
+	{
+		while (copy_next_message(&msg) == 'd')
+		{
+			appendBinaryStringInfo(&chunk, msg.data, msg.len);
+			if (chunk.len >= COPY_STREAM_CHUNK_BYTES)
+				copy_stream_send(&chunk);
+		}
+		copy_stream_send(&chunk);
+		rc = endpoint_request('F', NULL, 0, &res, err, sizeof err);
+	}
+	PG_CATCH();
+	{
+		session_close();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	copy_check(rc, err, what);
+	p = strrchr(res.tag, ' ');
+	if (qc != NULL)
+		SetQueryCompletion(qc, CMDTAG_COPY, p != NULL ? strtoull(p + 1, NULL, 10) : 0);
+}
+
+static void copy_values_start(StringInfo sql, const char *relname, List *attlist)
+{
+	ListCell *lc;
+
+	resetStringInfo(sql);
+	appendStringInfoString(sql, "INSERT INTO ");
+	copy_append_ident(sql, relname);
+	appendStringInfoString(sql, " (");
+	foreach (lc, attlist)
+	{
+		if (lc != list_head(attlist))
+			appendStringInfoString(sql, ", ");
+		copy_append_ident(sql, strVal(lfirst(lc)));
+	}
+	appendStringInfoString(sql, ") VALUES ");
+}
+
+static void copy_from_duckdb(CopyStmt *stmt, QueryCompletion *qc)
+{
+	StringInfoData sql;
+	CopyBinIn in;
+	Oid relid;
+	char *relname;
+	ListCell *lc;
+	Oid *types;
+	int ncols = list_length(stmt->attlist);
+	int col = 0;
+	int32 extlen;
+	int64 total = 0;
+	int batch = 0;
+	DuckResult res;
+	CopyCsvOpts csv;
+	bool is_csv;
+	const char *hdr;
+
+	if (ncols == 0)
+		ereport(ERROR, (errmsg("duck: COPY into DuckDB must list the column names")));
+	is_csv = !copy_stmt_binary(stmt) && copy_csv_options(stmt, &csv);
+	if (is_csv && (GetDatabaseEncoding() != PG_UTF8 || pg_get_client_encoding() != PG_UTF8))
+		ereport(ERROR, (errmsg("duck: COPY CSV into DuckDB requires client_encoding and the database encoding to be UTF8")));
+	relid = RangeVarGetRelid(stmt->relation, AccessShareLock, false);
+	if (!relation_routable(relid))
+		ereport(ERROR, (errmsg("duck: COPY into a table that is not in DuckDB")));
+	if (is_csv || relation_partitioned(relid))
+	{
+		copy_stream(stmt, relid, is_csv ? &csv : NULL, relation_partitioned(relid), qc);
+		return;
+	}
+	relname = get_rel_name(relid);
+	types = palloc(sizeof(Oid) * ncols);
+	foreach (lc, stmt->attlist)
+	{
+		char *cname = strVal(lfirst(lc));
+		AttrNumber attnum = get_attnum(relid, cname);
+
+		if (attnum == InvalidAttrNumber)
+			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN), errmsg("column \"%s\" does not exist", cname)));
+		types[col++] = get_atttype(relid, attnum);
+	}
+	initStringInfo(&sql);
+	copy_values_start(&sql, relname, stmt->attlist);
 
 	copy_send_in_response(ncols, 1);
-	initStringInfo(&data);
-	copy_read_all(&data, NULL);
+	memset(&in, 0, sizeof in);
+	initStringInfo(&in.buf);
+	initStringInfo(&in.msg);
 
-	copy_need(&data, &pos, 11 + 4 + 4);
-	if (memcmp(data.data, "PGCOPY\n\377\r\n\0", 11) != 0)
+	hdr = copy_take(&in, 11 + 4 + 4);
+	if (memcmp(hdr, "PGCOPY\n\377\r\n\0", 11) != 0)
 		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY is missing the PGCOPY header")));
-	pos = 11;
-	pos += 4;
-	memcpy(&extlen, data.data + pos, 4);
-	pos += 4;
+	memcpy(&extlen, hdr + 15, 4);
 	extlen = (int32) pg_ntoh32((uint32) extlen);
 	if (extlen < 0)
 		ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY has a negative header extension length")));
-	copy_need(&data, &pos, (size_t) extlen);
-	pos += (size_t) extlen;
+	copy_take(&in, (size_t) extlen);
 
-	{
-		const char *prefix = sql.data;
-		int prefix_len = sql.len - 8;
-		StringInfoData csv;
-		int nbatch = 0;
-
-		initStringInfo(&csv);
 	for (;;)
 	{
 		uint16 nf;
 		int i;
 
-		copy_need(&data, &pos, 2);
-		memcpy(&nf, data.data + pos, 2);
-		pos += 2;
+		memcpy(&nf, copy_take(&in, 2), 2);
 		if ((int16) pg_ntoh16(nf) == -1)
 			break;
 		if ((int) pg_ntoh16(nf) != ncols)
 			ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY has %d fields, expected %d", (int) pg_ntoh16(nf), ncols)));
 
-		if (partition)
+		if (batch > 0)
+			appendStringInfoString(&sql, ", ");
+		appendStringInfoChar(&sql, '(');
+		for (i = 0; i < ncols; i++)
 		{
-			for (i = 0; i < ncols; i++)
-			{
-				int32 flen;
+			int32 flen;
 
-				copy_need(&data, &pos, 4);
-				memcpy(&flen, data.data + pos, 4);
-				pos += 4;
-				flen = (int32) pg_ntoh32((uint32) flen);
-				if (i > 0)
-					appendStringInfoChar(&csv, ',');
-				if (flen == -1)
-					continue;
-				if (flen < 0)
-					ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY has a negative field length")));
-				copy_need(&data, &pos, (size_t) flen);
-				copy_csv_field(&csv, types[i], data.data + pos, flen);
-				pos += (size_t) flen;
-			}
-			appendStringInfoChar(&csv, '\n');
-		}
-		else
-		{
-			if (batch > 0)
+			memcpy(&flen, copy_take(&in, 4), 4);
+			flen = (int32) pg_ntoh32((uint32) flen);
+			if (i > 0)
 				appendStringInfoString(&sql, ", ");
-			appendStringInfoChar(&sql, '(');
-			for (i = 0; i < ncols; i++)
+			if (flen == -1)
 			{
-				int32 flen;
-
-				copy_need(&data, &pos, 4);
-				memcpy(&flen, data.data + pos, 4);
-				pos += 4;
-				flen = (int32) pg_ntoh32((uint32) flen);
-				if (i > 0)
-					appendStringInfoString(&sql, ", ");
-				if (flen == -1)
-				{
-					appendStringInfoString(&sql, "NULL");
-					continue;
-				}
-				if (flen < 0)
-					ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY has a negative field length")));
-				copy_need(&data, &pos, (size_t) flen);
-				copy_append_value(&sql, types[i], data.data + pos, flen);
-				pos += (size_t) flen;
+				appendStringInfoString(&sql, "NULL");
+				continue;
 			}
-			appendStringInfoChar(&sql, ')');
+			if (flen < 0)
+				ereport(ERROR, (errcode(ERRCODE_BAD_COPY_FILE_FORMAT), errmsg("duck: binary COPY has a negative field length")));
+			copy_append_value(&sql, types[i], copy_take(&in, (size_t) flen), flen);
 		}
+		appendStringInfoChar(&sql, ')');
 		batch++;
 		total++;
-		if (batch == (partition ? COPY_PARTITION_BATCH_ROWS : COPY_BATCH_ROWS))
+		if (batch == COPY_BATCH_ROWS)
 		{
-			if (partition)
-			{
-				copy_csv_flush(&res, prefix, prefix_len, ncols, &csv, nbatch++);
-			}
-			else
-			{
-				exec_write(sql.data, &res, "COPY into DuckDB", false);
-				resetStringInfo(&sql);
-				appendStringInfoString(&sql, "INSERT INTO ");
-				copy_append_ident(&sql, relname);
-				appendStringInfoString(&sql, " (");
-				foreach (lc, stmt->attlist)
-				{
-					if (lc != list_head(stmt->attlist))
-						appendStringInfoString(&sql, ", ");
-					copy_append_ident(&sql, strVal(lfirst(lc)));
-				}
-				appendStringInfoString(&sql, ") VALUES ");
-			}
+			exec_write(sql.data, &res, "COPY into DuckDB", false);
+			copy_values_start(&sql, relname, stmt->attlist);
 			batch = 0;
 		}
 	}
+	copy_drain(&in);
 	if (batch > 0)
-	{
-		if (partition)
-			copy_csv_flush(&res, prefix, prefix_len, ncols, &csv, nbatch++);
-		else
-			exec_write(sql.data, &res, "COPY into DuckDB", false);
-	}
-	}
+		exec_write(sql.data, &res, "COPY into DuckDB", false);
 	if (qc != NULL)
 		SetQueryCompletion(qc, CMDTAG_COPY, (uint64) total);
 }

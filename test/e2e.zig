@@ -41,6 +41,8 @@ test {
     _ = @import("e2e/copy_binary_duckdb_only.zig");
     _ = @import("e2e/copy_csv_bad_row.zig");
     _ = @import("e2e/copy_partition_vs_native.zig");
+    _ = @import("e2e/copy_leftover_cleanup.zig");
+    _ = @import("e2e/copy_csv_dialects.zig");
     _ = @import("e2e/das_flow.zig");
     _ = @import("e2e/kill_resume.zig");
     _ = @import("e2e/partition_crash.zig");

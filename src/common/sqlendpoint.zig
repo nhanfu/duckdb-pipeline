@@ -3,6 +3,8 @@ const c = @import("c");
 const partmanager = @import("partmanager.zig");
 const sqllex = @import("sqllex.zig");
 const handlers = @import("../handlers/handlers.zig");
+const parquet_sink = @import("../sink/parquet_sink.zig");
+const row_feed = @import("../sink/row_feed.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -16,6 +18,12 @@ const Session = struct {
     in_txn: bool = false,
     pending_ddl: handlers.Pending = .empty,
     parts: handlers.PartTxns = .{},
+    copy: ?*handlers.CopyIn = null,
+
+    fn dropCopy(self: *Session) void {
+        if (self.copy) |cp| handlers.copyAbort(cp);
+        self.copy = null;
+    }
 };
 
 pub const Config = struct {
@@ -23,11 +31,22 @@ pub const Config = struct {
     port: u16,
     token: []const u8,
     db: c.duckdb_database,
+    dir: []const u8,
 };
+
+fn prepareCopy(cfg: Config) void {
+    const removed = parquet_sink.removeLeftovers(cfg.dir);
+    if (removed > 0) std.debug.print("duck: removed {d} leftover COPY files from {s}\n", .{ removed, cfg.dir });
+    var conn: c.duckdb_connection = null;
+    if (c.duckdb_connect(cfg.db, &conn) != c.DuckDBSuccess) fatal("cannot open a DuckDB connection for the COPY stream");
+    defer c.duckdb_disconnect(&conn);
+    if (!row_feed.register(conn)) std.debug.print("duck: cannot register the COPY stream table function; COPY into DuckDB tables will fail\n", .{});
+}
 
 pub fn start(cfg: Config) void {
     g_db = cfg.db;
     g_token = cfg.token;
+    prepareCopy(cfg);
     const lfd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
     if (lfd < 0) fatal("cannot create socket");
     var yes: c_int = 1;
@@ -163,6 +182,7 @@ fn clientMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         return null;
     }
     defer {
+        sess.dropCopy();
         handlers.finishPartTxns(&sess.parts, false);
         if (sess.in_txn) {
             var r: c.duckdb_result = undefined;
@@ -191,7 +211,23 @@ fn serve(fd: c_int, arena: *std.heap.ArenaAllocator, sess: *Session) !void {
         _ = arena.reset(.retain_capacity);
         const req = try recvFrame(fd, a);
         switch (req.kind) {
-            'Q' => if (!query(fd, sess, req.payload, a)) return,
+            'D' => if (sess.copy) |cp| handlers.copyData(cp, req.payload),
+            'F' => {
+                const cp = sess.copy orelse {
+                    if (!sendFrame(fd, 'E', "no COPY is in progress")) return;
+                    continue;
+                };
+                sess.copy = null;
+                if (!handlers.copyEnd(fd, sess.conn, cp, a, sess.in_txn, &sess.parts)) return;
+            },
+            'P' => {
+                sess.dropCopy();
+                sess.copy = handlers.copyBegin(fd, sess.conn, req.payload, a);
+            },
+            'Q' => {
+                sess.dropCopy();
+                if (!query(fd, sess, req.payload, a)) return;
+            },
             'X' => return,
             else => {
                 _ = sendFrame(fd, 'E', "unknown command");

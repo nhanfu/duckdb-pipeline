@@ -191,7 +191,7 @@ pub fn mainColumns(conn: c.duckdb_connection, table: []const u8, a: std.mem.Allo
     return cols;
 }
 
-fn valueText(r: *c.duckdb_result, col: usize, row: usize, a: std.mem.Allocator) ?[]const u8 {
+pub fn valueText(r: *c.duckdb_result, col: usize, row: usize, a: std.mem.Allocator) ?[]const u8 {
     const v = c.duckdb_value_varchar(r, col, row);
     if (v == null) return null;
     defer c.duckdb_free(v);
@@ -212,7 +212,7 @@ pub fn qi(a: std.mem.Allocator, name: []const u8) []const u8 {
     return std.fmt.allocPrint(a, "\"{s}\"", .{esc}) catch name;
 }
 
-fn findMain(cols: []const MainCol, name: []const u8) ?usize {
+pub fn findMain(cols: []const MainCol, name: []const u8) ?usize {
     for (cols, 0..) |col, i| if (std.ascii.eqlIgnoreCase(col.name, name)) return i;
     return null;
 }
@@ -227,7 +227,7 @@ fn dropStaging(conn: c.duckdb_connection, a: std.mem.Allocator) void {
     _ = partread.execOn(conn, "DROP TABLE IF EXISTS " ++ stage_table, a);
 }
 
-fn snapshotDone(conn: c.duckdb_connection, a: std.mem.Allocator) bool {
+pub fn snapshotDone(conn: c.duckdb_connection, a: std.mem.Allocator) bool {
     const v = scalarText(conn, "SELECT lsn FROM main._meta", a) orelse return false;
     return !std.mem.eql(u8, v, "0");
 }
@@ -457,6 +457,10 @@ pub fn errText(e: anyerror) []const u8 {
     return @errorName(e);
 }
 
+pub fn clearErr() void {
+    t_err = "";
+}
+
 fn setErr(a: std.mem.Allocator, msg: []const u8) error{PartWrite} {
     t_err = a.dupe(u8, msg) catch "error";
     return error.PartWrite;
@@ -646,9 +650,9 @@ fn prepareError(p: c.duckdb_prepared_statement, a: std.mem.Allocator) []const u8
     return a.dupe(u8, std.mem.span(e)) catch "partition: DuckDB error";
 }
 
-const bulk_total_threads: usize = 16;
-const bulk_max_threads: usize = 8;
-const bulk_workers: usize = 8;
+pub const bulk_total_threads: usize = 16;
+pub const bulk_max_threads: usize = 8;
+pub const bulk_workers: usize = 8;
 const stage_key = "__duck_key";
 
 pub fn sqlString(a: std.mem.Allocator, s: []const u8) ![]const u8 {
@@ -719,9 +723,10 @@ fn stageKeys(conn: c.duckdb_connection, src: []const u8, a: std.mem.Allocator) ?
     return keys;
 }
 
-const InsertJob = struct {
+pub const InsertJob = struct {
     key: []const u8,
     ps: *PartSink,
+    conn: c.duckdb_connection,
     sql: []const u8,
     err: ?[]const u8 = null,
 };
@@ -737,12 +742,12 @@ fn insertWorker(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     var i = w.start;
     while (i < w.jobs.len) : (i += w.step) {
         const j = &w.jobs[i];
-        j.err = partread.execOn(j.ps.sink.db, j.sql, std.heap.c_allocator);
+        j.err = partread.execOn(j.conn, j.sql, std.heap.c_allocator);
     }
     return null;
 }
 
-fn runInserts(jobs: []InsertJob) void {
+pub fn runInserts(jobs: []InsertJob) void {
     const n = @min(jobs.len, bulk_workers);
     if (n == 0) return;
     var tids: [bulk_workers]c.pthread_t = undefined;
@@ -757,7 +762,7 @@ fn runInserts(jobs: []InsertJob) void {
     for (0..started) |w| _ = c.pthread_join(tids[w], null);
 }
 
-fn restoreLimits(ps: *PartSink) void {
+pub fn restoreLimits(ps: *PartSink) void {
     _ = partread.execOn(ps.sink.db, "SET threads = " ++ partsink.part_threads ++ "; SET memory_limit = '" ++ partsink.part_memory_limit ++ "'", std.heap.c_allocator);
 }
 
@@ -834,7 +839,7 @@ fn streamCsv(s: Stream) bool {
             failed = "partition: out of memory";
             break;
         };
-        jobs.append(a, .{ .key = k, .ps = ps, .sql = ins }) catch {
+        jobs.append(a, .{ .key = k, .ps = ps, .conn = ps.sink.db, .sql = ins }) catch {
             failed = "partition: out of memory";
             break;
         };
