@@ -66,8 +66,10 @@ Main settings:
 | `duck.tables` | List of `table:writer`. Writers are `appender` and `sql`. |
 | `duck.duckdb_only` | `off`: Postgres accepts writes and duck syncs them. `on`: Postgres forwards every write to DuckDB and does not store the rows. |
 | `duck.route_reads` | `on`: SELECT goes through DuckDB; on error or unsupported query it falls back to Postgres. |
-| `duck.database_file` | DuckDB file. The SQL endpoint listens on `<database_file>.sock` (per database: `<data_dir>/<name>.duckdb.sock`). |
+| `duck.database_file` | DuckDB file. The SQL endpoint listens on `<database_file>.sock` (per database: `<data_dir>/<name>.duckdb.sock`). The path must be at most 102 bytes; a longer path disables the endpoint but replication continues. |
 | `duck.group_rows` | Number of rows grouped into one write. |
+
+`duck.sql_listen`, `duck.token_file` and `listen=` in `duck.databases_file` were removed. Setting them only logs a WARNING at server start.
 
 Partitioned tables do not need a primary key. UPDATE and DELETE on a table without a key need `REPLICA IDENTITY FULL` to know the old row.
 

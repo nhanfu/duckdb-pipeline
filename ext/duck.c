@@ -31,19 +31,6 @@ static char *duck_databases_file = NULL;
 static char *duck_removed_sql_listen = NULL;
 static char *duck_removed_token_file = NULL;
 
-static bool check_removed_sql_listen(char **newval, void **extra, GucSource source)
-{
-	if (*newval != NULL && **newval != '\0')
-		ereport(WARNING, (errmsg("duck.sql_listen was removed and is ignored; the SQL endpoint listens on the Unix socket <database file>.sock")));
-	return true;
-}
-
-static bool check_removed_token_file(char **newval, void **extra, GucSource source)
-{
-	if (*newval != NULL && **newval != '\0')
-		ereport(WARNING, (errmsg("duck.token_file was removed and is ignored; the SQL endpoint no longer uses a token")));
-	return true;
-}
 static char *duck_data_dir = NULL;
 
 static DuckDbCfg duck_dbs[DUCK_MAX_DBS];
@@ -736,8 +723,15 @@ void _PG_init(void)
 {
 	int i;
 
-	DefineCustomStringVariable("duck.sql_listen", "Removed; ignored with a warning", NULL, &duck_removed_sql_listen, "", PGC_POSTMASTER, GUC_NO_SHOW_ALL, check_removed_sql_listen, NULL, NULL);
-	DefineCustomStringVariable("duck.token_file", "Removed; ignored with a warning", NULL, &duck_removed_token_file, "", PGC_POSTMASTER, GUC_NO_SHOW_ALL, check_removed_token_file, NULL, NULL);
+	DefineCustomStringVariable("duck.sql_listen", "Removed; ignored with a warning", NULL, &duck_removed_sql_listen, "", PGC_POSTMASTER, GUC_NO_SHOW_ALL, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.token_file", "Removed; ignored with a warning", NULL, &duck_removed_token_file, "", PGC_POSTMASTER, GUC_NO_SHOW_ALL, NULL, NULL, NULL);
+	if (process_shared_preload_libraries_in_progress)
+	{
+		if (duck_removed_sql_listen != NULL && *duck_removed_sql_listen != '\0')
+			ereport(WARNING, (errmsg("duck.sql_listen was removed and is ignored; the SQL endpoint listens on the Unix socket <database file>.sock")));
+		if (duck_removed_token_file != NULL && *duck_removed_token_file != '\0')
+			ereport(WARNING, (errmsg("duck.token_file was removed and is ignored; the SQL endpoint no longer uses a token")));
+	}
 	DefineCustomStringVariable("duck.conninfo", "libpq connection string to the source database", NULL, &duck_conninfo, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.slot", "Replication slot name", NULL, &duck_slot, "duck_slot", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.publication", "Publication name", NULL, &duck_publication, "duck_pub", PGC_POSTMASTER, 0, NULL, NULL, NULL);

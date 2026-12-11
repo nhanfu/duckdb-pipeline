@@ -1,19 +1,19 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-/// Name length that makes the work directory exactly `target` bytes long.
-/// Cluster.init builds the work directory as "<TMPDIR>/duck-e2e-<name>-<pid>".
 fn nameForWorkLen(a: std.mem.Allocator, target: usize) ![]const u8 {
     const tmp = cl.envOr("TMPDIR", "/tmp");
     const pid_digits = (try std.fmt.allocPrint(a, "{d}", .{std.c.getpid()})).len;
     const fixed = tmp.len + "/duck-e2e-".len + "-".len + pid_digits;
-    if (target <= fixed) return error.TargetTooShort;
+    if (target <= fixed) {
+        std.debug.print("skipped: TMPDIR is too long for a work directory of {d} bytes\n", .{target});
+        return error.SkipZigTest;
+    }
     const name = try a.alloc(u8, target - fixed);
     @memset(name, 'n');
     return name;
 }
 
-/// A short PostgreSQL socket directory, so a long work directory does not break Postgres itself.
 fn shortSockDir(c: *cl.Cluster, a: std.mem.Allocator) ![]const u8 {
     const dir = try std.fmt.allocPrint(a, "/tmp/duck-sock-{d}", .{std.c.getpid()});
     try std.Io.Dir.cwd().createDirPath(c.io, dir);
@@ -28,6 +28,14 @@ fn hasWarningAbout(log: []const u8, name: []const u8) bool {
     return false;
 }
 
+fn waitLog(c: *cl.Cluster, needle: []const u8) !bool {
+    for (0..30) |_| {
+        if (std.mem.indexOf(u8, try c.readLog(), needle) != null) return true;
+        c.sleepSec(1);
+    }
+    return false;
+}
+
 fn waitSlot(c: *cl.Cluster, slot: []const u8) !void {
     const sql = try std.fmt.allocPrint(c.gpa, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = '{s}'", .{slot});
     for (0..60) |_| {
@@ -35,6 +43,7 @@ fn waitSlot(c: *cl.Cluster, slot: []const u8) !void {
         if (std.mem.eql(u8, n, "1")) return;
         c.sleepSec(1);
     }
+    return cl.fail("replication slot {s} never appeared", .{slot});
 }
 
 test "endpoint still works when the database file path is exactly 102 bytes, the largest size the server accepts" {
@@ -90,6 +99,7 @@ test "replication keeps running when the endpoint socket path is too long for th
     try waitSlot(&c, "duck_duck_test");
     _ = try c.psql(db, "INSERT INTO readings SELECT g, 'row' FROM generate_series(1, 10) g");
     try c.waitFlush();
+    try cl.expect(try waitLog(&c, "SQL endpoint not started: socket path is too long"), "the log does not say why the endpoint was not started", .{});
 
     failed = false;
 }
@@ -105,14 +115,14 @@ test "a regular file already at the socket path is not deleted" {
     const sock_file = try c.writeWork("replica.duckdb.sock", "keep-me");
     try c.init_db("duck.tables = 'readings:appender'");
     try c.start();
-    c.sleepSec(3);
+    try cl.expect(try waitLog(&c, "a file that is not a socket is at the socket path"), "the endpoint did not report the regular file at the socket path", .{});
 
     const data = c.readFileAt(sock_file) catch "";
     try cl.expect(std.mem.eql(u8, data, "keep-me"), "the file at the socket path was replaced, its content is now '{s}'", .{data});
     failed = false;
 }
 
-test "a removed duck.sql_listen setting is reported in the server log" {
+test "removed duck.sql_listen and duck.token_file settings are reported in the server log" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -126,5 +136,73 @@ test "a removed duck.sql_listen setting is reported in the server log" {
 
     const log = try c.readLog();
     try cl.expect(hasWarningAbout(log, "duck.sql_listen"), "no WARNING in the log about the removed duck.sql_listen setting", .{});
+    try cl.expect(hasWarningAbout(log, "duck.token_file"), "no WARNING in the log about the removed duck.token_file setting", .{});
+    failed = false;
+}
+
+test "waitListening fails when no socket ever appears" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try cl.Cluster.init(a, std.testing.io, "endpoint_wait_timeout");
+    var failed = true;
+    defer c.deinit(failed);
+
+    const missing = try c.path("never-created.duckdb.sock");
+    var timed_out = false;
+    c.waitListening(missing, 2) catch {
+        timed_out = true;
+    };
+    try cl.expect(timed_out, "waitListening returned success although nothing listens on {s}", .{missing});
+    failed = false;
+}
+
+test "waitSlot fails when the replication slot never appears" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try cl.Cluster.init(a, std.testing.io, "endpoint_wait_slot");
+    var failed = true;
+    defer c.deinit(failed);
+
+    try c.init_db("duck.tables = 'readings:appender'");
+    try c.start();
+    var timed_out = false;
+    waitSlot(&c, "no_such_slot") catch {
+        timed_out = true;
+    };
+    try cl.expect(timed_out, "waitSlot returned success although the slot does not exist", .{});
+    failed = false;
+}
+
+fn countLines(log: []const u8, needle: []const u8) usize {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, log, '\n');
+    while (it.next()) |ln| {
+        if (std.mem.indexOf(u8, ln, needle) != null) n += 1;
+    }
+    return n;
+}
+
+test "reloading the configuration does not repeat the removed-setting warning" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try cl.Cluster.init(a, std.testing.io, "endpoint_guc_reload");
+    var failed = true;
+    defer c.deinit(failed);
+
+    try c.init_db("duck.tables = 'readings:appender'\nduck.sql_listen = '127.0.0.1:9999'");
+    try c.start();
+    c.sleepSec(3);
+    const before = countLines(try c.readLog(), "duck.sql_listen was removed");
+    try cl.expect(before >= 1, "no warning at start for the removed duck.sql_listen setting", .{});
+
+    _ = try c.psql("postgres", "SELECT pg_reload_conf()");
+    c.sleepSec(3);
+    _ = try c.psql(c.db_name, "SELECT 1");
+    c.sleepSec(2);
+    const after = countLines(try c.readLog(), "duck.sql_listen was removed");
+    try cl.expect(after == before, "reload repeated the warning: {d} lines before, {d} after", .{ before, after });
     failed = false;
 }

@@ -120,6 +120,7 @@ pub const Cluster = struct {
             } else |_| {}
             Io.sleep(self.io, .fromMilliseconds(100), .awake) catch {};
         }
+        return fail("nothing listens on {s} after {d} tries", .{ sock_path, tries });
     }
 
     pub fn restart(self: *Cluster) !void {

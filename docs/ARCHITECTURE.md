@@ -91,6 +91,9 @@ The worker is only registered when the extension is preloaded and `duck.conninfo
 - Only one statement per request. `BEGIN`, `COMMIT` and `ROLLBACK` are handled per session. If a client disconnects in the middle of a transaction, the server rolls it back.
 - Statements that could change encryption or attach state are rejected from clients: ATTACH, DETACH, USE, `PRAGMA add_parquet_key`, and SET/RESET of `temp_file_encryption` and `temp_directory`.
 - The socket is not reachable over the network. Access is limited by file mode 0600 and the same-uid check. There is no TLS because there is no TCP.
+- The socket path is `<database file>.sock`. The database file path must be at most 102 bytes, because the server accepts at most 107 bytes of socket path. A longer path disables the endpoint only; replication keeps running and the log says so.
+- The socket is created when the replicator starts and removed when it stops. A stale socket left by a crash is replaced at start. A regular file at the socket path is never deleted: the endpoint is not started and the log says so.
+- `duck.sql_listen`, `duck.token_file` and `listen=` in `duck.databases_file` are removed. Setting them only logs a WARNING at server start; nothing listens on TCP.
 
 ## Encryption at rest
 
@@ -128,6 +131,8 @@ Each test creates its own Postgres cluster in a temporary directory, loads `libd
 | `copy_encryption_at_rest` | New files are not readable as plaintext and need the key; legacy plaintext files still work; the key row is protected |
 | `encryption_key_bootstrap` | The key never reaches the Postgres log; a squatted `duck` schema or table is refused |
 | `endpoint_forbidden_statements` | ATTACH, DETACH, USE and `PRAGMA add_parquet_key` are rejected from clients; normal statements still work |
+| `endpoint_socket_limits` | A 102-byte database path works; a too-long socket path keeps replication running; a regular file at the socket path is kept; removed settings warn once at start and not on reload; `waitListening` and `waitSlot` fail on timeout |
+| `partition_multi_key_read` | Queries that need rows from several partition keys (IN, GROUP BY, ORDER BY LIMIT, UNION, self-join, subqueries) match Postgres; queries that cannot be routed are rejected with a partition error |
 | `stream_retry` | A stream error is retried by the worker and the endpoint keeps serving |
 
 ## Current limitations
