@@ -114,7 +114,7 @@ pub fn connRead(fd: c_int, buf: []u8) isize {
 
 pub fn connWrite(fd: c_int, buf: []const u8) isize {
     if (windows) return @intCast(c._write(fd, buf.ptr, @intCast(@min(buf.len, 32768))));
-    return c.send(fd, @ptrCast(buf.ptr), buf.len, c.MSG_NOSIGNAL);
+    return c.send(fd, @ptrCast(buf.ptr), buf.len, if (@hasDecl(c, "MSG_NOSIGNAL")) c.MSG_NOSIGNAL else 0);
 }
 
 pub fn pipeName(a: std.mem.Allocator, path: []const u8) ![:0]u8 {
@@ -174,4 +174,11 @@ pub fn handleToFd(h: c.HANDLE) c_int {
 
 pub fn closeHandle(h: c.HANDLE) void {
     _ = c.CloseHandle(h);
+}
+
+pub fn suppressSigpipe(fd: c_int) void {
+    if (comptime builtin.os.tag.isDarwin()) {
+        var one: c_int = 1;
+        _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &one, @sizeOf(c_int));
+    }
 }

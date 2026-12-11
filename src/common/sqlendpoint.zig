@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c");
 const partmanager = @import("partmanager.zig");
 const sqllex = @import("sqllex.zig");
@@ -128,6 +129,7 @@ pub fn start(cfg: Config) bool {
     if (lfd < 0) return refuse("cannot create socket");
     var addr = std.mem.zeroes(std.c.sockaddr.un);
     addr.family = std.c.AF.UNIX;
+    if (builtin.os.tag.isDarwin()) addr.len = @sizeOf(std.c.sockaddr.un);
     if (cfg.path.len >= addr.path.len) {
         _ = c.close(lfd);
         return refuse("socket path is too long");
@@ -208,6 +210,7 @@ fn acceptLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     const lfd: c_int = @intCast(@intFromPtr(arg));
     while (true) {
         const cfd = std.c.accept(lfd, null, null);
+        if (cfd >= 0) os.suppressSigpipe(cfd);
         if (cfd < 0) {
             if (!interrupted()) {
                 std.debug.print("duck: SQL endpoint accept failed (errno {d}), retrying\n", .{std.c._errno().*});
@@ -326,6 +329,12 @@ fn clientMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
 }
 
 fn peerUid(fd: c_int) ?c.uid_t {
+    if (comptime builtin.os.tag.isDarwin()) {
+        var uid: c.uid_t = undefined;
+        var gid: c.gid_t = undefined;
+        if (c.getpeereid(fd, &uid, &gid) != 0) return null;
+        return uid;
+    }
     var cred: c.struct_ucred = undefined;
     var len: c.socklen_t = @sizeOf(c.struct_ucred);
     if (c.getsockopt(fd, c.SOL_SOCKET, c.SO_PEERCRED, &cred, &len) != 0) return null;

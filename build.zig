@@ -68,6 +68,7 @@ pub fn build(b: *std.Build) void {
         ext_mod.addCSourceFile(.{ .file = b.path("ext/duck.c"), .flags = c_flags });
         ext_mod.addCSourceFile(.{ .file = b.path("ext/route.c"), .flags = c_flags });
         const lib = b.addLibrary(.{ .name = "duck", .linkage = .dynamic, .root_module = ext_mod });
+        if (target.result.os.tag == .macos) lib.linker_allow_shlib_undefined = true;
         const ext_step = b.step("ext", "Build the duck library for Postgres (libduck.so, or duck.dll on Windows)");
         ext_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
         ext_install = ext_step;
