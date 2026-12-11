@@ -196,8 +196,7 @@ fn interrupted() bool {
 }
 
 fn pause(ms: c_long) void {
-    var ts = c.struct_timespec{ .tv_sec = 0, .tv_nsec = ms * 1_000_000 };
-    _ = c.nanosleep(&ts, null);
+    os.sleepMs(@intCast(ms));
 }
 
 fn fatal(msg: []const u8) noreturn {

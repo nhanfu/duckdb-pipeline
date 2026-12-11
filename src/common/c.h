@@ -7,6 +7,23 @@
 #include <libpq-fe.h>
 #include <time.h>
 #include <pthread.h>
+#ifdef _MSC_VER
+typedef int sigset_t;
+#define SIG_BLOCK 0
+#define SIG_SETMASK 2
+static inline int sigfillset(sigset_t *set)
+{
+	(void) set;
+	return 0;
+}
+static inline int pthread_sigmask(int how, const sigset_t *set, sigset_t *old)
+{
+	(void) how;
+	(void) set;
+	(void) old;
+	return 0;
+}
+#endif
 #include <sys/stat.h>
 #include <io.h>
 #include <process.h>

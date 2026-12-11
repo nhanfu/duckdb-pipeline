@@ -6,7 +6,9 @@ pub fn build(b: *std.Build) void {
     const duckdb_dir = b.option([]const u8, "duckdb_dir", "Directory containing duckdb.h and libduckdb.so") orelse "/opt/duckdb";
     const pq_include = b.option([]const u8, "pq_include", "Directory containing libpq-fe.h") orelse "/usr/include/postgresql";
     const pg_include = b.option([]const u8, "pg_include", "Postgres server include directory (to build ext)");
-    const pg_lib = b.option([]const u8, "pg_lib", "Directory containing libpostgres.a and libpq.dll.a of a MinGW-built PostgreSQL (Windows targets only)");
+    const pg_lib = b.option([]const u8, "pg_lib", "Directory containing libpostgres.a and libpq.dll.a of a MinGW-built PostgreSQL, or postgres.lib and libpq.lib of an MSVC-built PostgreSQL (Windows targets only)");
+    const pthread_include = b.option([]const u8, "pthread_include", "MSVC targets: directory with pthread.h and sched.h from pthread-win32");
+    const pthread_lib = b.option([]const u8, "pthread_lib", "MSVC targets: directory containing pthreadVC3.lib from pthread-win32");
     const test_hooks = b.option(bool, "test_hooks", "Enable hooks used by the e2e tests (not for production builds)") orelse false;
     const opts = b.addOptions();
     opts.addOption(bool, "test_hooks", test_hooks);
@@ -36,7 +38,19 @@ pub fn build(b: *std.Build) void {
         ext_mod.addIncludePath(.{ .cwd_relative = inc });
         ext_mod.addIncludePath(.{ .cwd_relative = pq_include });
         const windows = target.result.os.tag == .windows;
-        if (windows) {
+        const msvc = windows and target.result.abi == .msvc;
+        if (msvc) {
+            const lib_dir = pg_lib orelse @panic("-Dpg_lib=<dir with postgres.lib and libpq.lib> is required for MSVC targets");
+            const pth_inc = pthread_include orelse @panic("-Dpthread_include=<pthread-win32 include dir> is required for MSVC targets");
+            const pth_lib = pthread_lib orelse @panic("-Dpthread_lib=<pthread-win32 lib dir> is required for MSVC targets");
+            ext_mod.addIncludePath(.{ .cwd_relative = pth_inc });
+            ext_mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ inc, "port", "win32_msvc" }) });
+            ext_mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ lib_dir, "libpq.lib" }) });
+            ext_mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ lib_dir, "postgres.lib" }) });
+            ext_mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ pth_lib, "pthreadVC3.lib" }) });
+            ext_mod.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
+            ext_mod.linkSystemLibrary("advapi32", .{ .use_pkg_config = .no });
+        } else if (windows) {
             const lib_dir = pg_lib orelse @panic("-Dpg_lib=<dir with libpostgres.a and libpq.dll.a> is required for Windows targets");
             ext_mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ inc, "port", "win32" }) });
             ext_mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ lib_dir, "libpq.dll.a" }) });
