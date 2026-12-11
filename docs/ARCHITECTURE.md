@@ -1,116 +1,143 @@
-# Kiến trúc duck
+# duck architecture
 
-duck là extension của Postgres 18. Nó replicate dữ liệu từ Postgres vào một file DuckDB cục bộ, và có thể định tuyến đọc, ghi, DDL sang DuckDB. Toàn bộ chạy trong một background worker duy nhất, gồm replicator và endpoint SQL.
+duck is a PostgreSQL extension. It replicates data from Postgres into a local DuckDB file, and can route reads, writes and DDL to DuckDB. Everything runs in a single background worker, which contains the replicator and the SQL endpoint.
 
-## Thành phần
+## Components
 
-| Thành phần | File | Vai trò |
+| Component | File | Role |
 |---|---|---|
-| Extension và worker | `ext/duck.c` | Đăng ký GUC, đăng ký background worker `duck replicator`, bắt SIGTERM để dừng sạch |
-| Định tuyến | `ext/route.c` | Hook `ExecutorRun` và `ProcessUtility`, client endpoint phía backend, xact callback |
-| Replicator | `src/handlers/replicator.zig` | Snapshot, đọc WAL logical, áp thay đổi vào DuckDB theo group transaction |
-| Partition sink | `src/sink/partsink.zig` | Ghi dòng vào DuckDB, vòng đời file partition, LRU, DDL fan-out; dùng chung với endpoint qua `Ctx` |
-| Quản lý partition | `src/common/partmanager.zig` | Kiểu dùng chung (PartSink, PartCfg, Ctx), registry file đang mở, đường dẫn và đóng file; partread chỉ dùng file này |
-| Giải mã pgoutput | `src/common/pgoutput.zig` | Parse các message Begin, Commit, Relation, Insert, Update, Delete, Logical message |
-| Endpoint SQL | `src/common/sqlendpoint.zig` | Server TCP, xác thực token, mỗi client có một connection DuckDB riêng |
-| Entry và định tuyến | `src/handlers/handlers.zig` | Điểm vào chung: `run` khởi động replicator, `serve` chọn handler theo config (`duck.duckdb_only`) và loại câu lệnh (đọc, ghi duckonly, từ chối) |
-| Đọc partition | `src/handlers/partread.zig` | Phân tích SELECT trên bảng partition và chạy truy vấn trên đúng file |
-| Ghi duckonly | `src/handlers/duckonly_writer.zig` | Ghi INSERT vào bảng partition qua SQL endpoint khi duckdb_only |
-| Lexer SQL | `src/common/sqllex.zig` | Tách token và nhận diện DDL cho replicator và partsink |
-| Khóa | `src/common/dblock.zig` | Mutex pthread, giữ trong suốt một group của replicator và từng lệnh của endpoint |
-| Cầu nối | `src/ffi.zig` | Hàm C `duck_replicator_run` để `ext/duck.c` gọi vào Zig |
-| Header C | `src/common/c.h` | Khai báo C dùng cho module `c` |
+| Extension and worker | `ext/duck.c` | Registers GUCs, registers the `duck replicator` background worker, handles SIGTERM for a clean shutdown, bootstraps the per-database encryption key |
+| Routing | `ext/route.c` | `ExecutorRun` and `ProcessUtility` hooks, backend-side endpoint client, transaction callbacks, COPY routing |
+| Replicator | `src/handlers/replicator.zig` | Snapshot, logical WAL reading, applying changes to DuckDB in group transactions |
+| Partition sink | `src/sink/partsink.zig` | Writes rows to DuckDB, partition file lifecycle, LRU, DDL fan-out; shared with the endpoint through `Ctx` |
+| Partition manager | `src/common/partmanager.zig` | Shared types (PartSink, PartCfg, Ctx), registry of open files, paths, opening and closing files, file attach and encryption helpers |
+| Parquet sink | `src/sink/parquet_sink.zig` | Streams COPY data into one temporary encrypted Parquet file, in bounded chunks |
+| Row feed | `src/sink/row_feed.zig` | Table function that feeds rows from the COPY stream into DuckDB |
+| pgoutput decoder | `src/common/pgoutput.zig` | Parses Begin, Commit, Relation, Insert, Update, Delete and Logical messages |
+| SQL endpoint | `src/common/sqlendpoint.zig` | TCP server, token authentication, one DuckDB connection per client, rejection of forbidden statements |
+| Entry and routing | `src/handlers/handlers.zig` | Shared entry point: `run` starts the replicator, `serve` picks a handler from the config (`duck.duckdb_only`) and the statement kind (read, duckonly write, reject) |
+| Partition reads | `src/handlers/partread.zig` | Analyses SELECT on partition tables and runs the query on the right files |
+| DuckDB-only writes | `src/handlers/duckonly_writer.zig` | Writes INSERT, UPDATE and DELETE on partition tables through the SQL endpoint when duckdb_only is on |
+| COPY ingest | `src/handlers/copy_in.zig` | Parses binary and CSV COPY streams record by record and loads them into partition files or normal tables |
+| SQL lexer | `src/common/sqllex.zig` | Tokenises SQL and recognises DDL for the replicator and partsink |
+| Lock | `src/common/dblock.zig` | pthread mutex, held for a whole replicator group and for each endpoint command |
+| Bridge | `src/ffi.zig` | The C function `duck_replicator_run`, called from `ext/duck.c` |
+| C header | `src/common/c.h` | C declarations used by the `c` module |
 
-## Cấu hình
+## Configuration
 
-Tất cả là GUC, đặt trong `postgresql.conf`. Ví dụ đầy đủ ở `duck.example.conf`.
+All settings are GUCs, set in `postgresql.conf`. A full example is in `duck.example.conf`.
 
-| GUC | Context | Ý nghĩa |
+| GUC | Context | Meaning |
 |---|---|---|
-| `duck.conninfo` | postmaster | Chuỗi kết nối libpq tới database nguồn |
-| `duck.slot` | postmaster | Tên replication slot |
-| `duck.publication` | postmaster | Tên publication |
-| `duck.tables` | postmaster | `tên:appender,...`, writer chỉ có thể là `appender` |
-| `duck.database_file` | postmaster | Đường dẫn file DuckDB |
-| `duck.group_rows` | postmaster | Số thay đổi tối đa trong một transaction DuckDB khi stream |
-| `duck.sql_listen` | postmaster | `host:port` của endpoint SQL, rỗng là tắt |
-| `duck.token_file` | postmaster | File chứa token của endpoint SQL |
-| `duck.route_reads` | user | `on`: SELECT đi qua DuckDB, lỗi thì về Postgres |
-| `duck.duckdb_only` | sighup | `on`: mọi ghi chỉ vào DuckDB, Postgres không nhận INSERT/UPDATE/DELETE |
+| `duck.conninfo` | postmaster | libpq connection string to the source database |
+| `duck.slot` | postmaster | Replication slot name |
+| `duck.publication` | postmaster | Publication name |
+| `duck.tables` | postmaster | `name:appender,...`; the only writer is `appender` |
+| `duck.database_file` | postmaster | Path of the DuckDB file |
+| `duck.group_rows` | postmaster | Maximum number of changes in one DuckDB transaction while streaming |
+| `duck.sql_listen` | postmaster | `host:port` of the SQL endpoint; empty disables it |
+| `duck.token_file` | postmaster | File containing the SQL endpoint token |
+| `duck.route_reads` | user | `on`: SELECT goes through DuckDB, falls back to Postgres on error |
+| `duck.duckdb_only` | sighup | `on`: Postgres accepts INSERT/UPDATE/DELETE/COPY from clients and forwards them to DuckDB; the rows are not stored in Postgres |
 
-Worker chỉ được đăng ký khi đã preload extension và có đủ `duck.conninfo`, `duck.tables`, `duck.database_file`.
+The worker is only registered when the extension is preloaded and `duck.conninfo`, `duck.tables` and `duck.database_file` are set.
 
-## Writer của từng bảng
+## Writer per table
 
-- **`appender`** là writer duy nhất. INSERT được gom theo lô rồi ghi qua DuckDB appender theo chunk 2048 dòng. Bảng có khóa chính: DELETE và UPDATE xóa theo khóa, trước khi ghi lại dòng mới. Bảng không có khóa chính: DELETE và UPDATE khớp theo toàn bộ dòng (đa tập hợp, NULL khớp NULL).
+- **`appender`** is the only writer. INSERTs are batched and written through the DuckDB appender in chunks of 2048 rows. Tables with a primary key: DELETE and UPDATE delete by key before writing the new row. Tables without a primary key: DELETE and UPDATE match on the whole row (multiset semantics, NULL matches NULL).
 
 ## Replicator
 
-1. Mở file DuckDB, tạo bảng `_meta(lsn)` nếu chưa có.
-2. Đọc `_meta.lsn`:
-   - Bằng 0: chụp snapshot. Tạo slot với `EXPORT_SNAPSHOT`, `COPY` từng bảng trong cùng snapshot, ghi `_meta.lsn` cùng transaction với dữ liệu, rồi stream từ LSN của snapshot.
-   - Khác 0: tạo slot nếu chưa có, rồi stream từ `_meta.lsn`.
-3. `START_REPLICATION` với `proto_version '1'`, `binary 'true'`, `messages 'true'`.
-4. Mỗi transaction Postgres được gom vào một group DuckDB. Group commit khi đạt `duck.group_rows`, khi group đã mở quá 1 giây, hoặc khi chạm endpos. Trong cùng transaction DuckDB có cập nhật `_meta.lsn`, rồi mới gửi standby status cho Postgres. Vì vậy LSN Postgres nhận được chỉ tiến khi dữ liệu đã bền trong DuckDB. Khi không có group nào đang mở, keepalive của Postgres cũng làm LSN tiến, để WAL của bảng không publish không bị giữ lại.
-5. Lỗi trong stream không làm dừng worker. Replicator rollback group đang mở, nhả mutex, đóng kết nối Postgres, rồi thử lại sau 5 giây. Endpoint vẫn phục vụ trong lúc đó.
+1. Open the DuckDB file and create the table `_meta(lsn)` if it does not exist.
+2. Read `_meta.lsn`:
+   - Zero: take a snapshot. Create the slot with `EXPORT_SNAPSHOT`, `COPY` each table in the same snapshot, write `_meta.lsn` in the same transaction as the data, then stream from the snapshot's LSN.
+   - Non-zero: create the slot if it does not exist, then stream from `_meta.lsn`.
+3. `START_REPLICATION` with `proto_version '1'`, `binary 'true'`, `messages 'true'`.
+4. Each Postgres transaction is collected into one DuckDB group. The group commits when it reaches `duck.group_rows`, when it has been open for more than 1 second, or when endpos is reached. The `_meta.lsn` update is in the same DuckDB transaction, and a standby status is sent to Postgres only afterwards. So the LSN Postgres receives advances only once the data is durable in DuckDB. When no group is open, Postgres keepalives also advance the LSN, so WAL for tables that are not published is not retained.
+5. An error in the stream does not stop the worker. The replicator rolls back the open group, releases the mutex, closes the Postgres connection and retries after 5 seconds. The endpoint keeps serving in the meantime.
 
 ## DDL
 
-- **`duck.duckdb_only = off`**: hook `ProcessUtility` ghi DDL vào WAL bằng `LogLogicalMessage` với prefix `duck_ddl`, chỉ khi bảng đích nằm trong `duck.tables`. Replicator nhận message theo đúng thứ tự WAL, đóng appender, chạy DDL trong group transaction, rồi đánh dấu mọi bảng cần dựng lại từ Relation message kế tiếp.
-- **`duck.duckdb_only = on`**: GRANT, REVOKE và lệnh quản lý role (CREATE, ALTER, DROP ROLE) chạy trên Postgres và không vào DuckDB. DDL chạy trên DuckDB trước, trong transaction của session hiện tại. Sau đó mới chạy trên Postgres. Hai bên được commit trong `XACT_EVENT_PRE_COMMIT`. Nếu DuckDB lỗi thì Postgres báo lỗi và rollback.
+- **`duck.duckdb_only = off`**: the `ProcessUtility` hook writes DDL into WAL with `LogLogicalMessage` and prefix `duck_ddl`, only when the target table is in `duck.tables`. The replicator receives the message in WAL order, closes the appenders, runs the DDL in a group transaction, and marks every table to be rebuilt from the next Relation message.
+- **`duck.duckdb_only = on`**: GRANT, REVOKE and role-management commands (CREATE, ALTER, DROP ROLE) run on Postgres and are not sent to DuckDB. DDL runs on DuckDB first, in the current session's transaction, and then on Postgres. Both sides are committed in `XACT_EVENT_PRE_COMMIT`. If DuckDB fails, Postgres reports the error and rolls back.
 
-## Định tuyến từ Postgres (`ext/route.c`)
+## Routing from Postgres (`ext/route.c`)
 
-- **SELECT** (`duck.route_reads = on`): chỉ áp dụng cho `SELECT` thuần trên bảng người dùng, không dùng catalog, bảng tạm, `FOR UPDATE`, hàm trả bảng. Nếu DuckDB lỗi hoặc không chuyển được kiểu, truy vấn chạy lại trên Postgres. Nếu đang trong transaction DuckDB thì lỗi được báo ngay.
-- **INSERT, UPDATE, DELETE, MERGE** (`duck.duckdb_only = on`): gửi câu lệnh gốc sang DuckDB. Không hỗ trợ `RETURNING` và tham số bind.
-- **COPY ... FROM STDIN** (`duck.duckdb_only = on`, phải liệt kê cột):
-  - `FORMAT binary`: đọc luồng PGCOPY, dựng các lô `INSERT ... VALUES` gửi sang DuckDB.
-  - `FORMAT csv`: ghi dữ liệu client vào file tạm `duck_copy_<pid>.csv` trong data directory, chạy `COPY ... FROM '<file>' (FORMAT CSV, AUTO_DETECT false, ALLOW_QUOTED_NULLS false, ...)` trên DuckDB trong transaction hiện tại, rồi xóa file kể cả khi lỗi. DuckDB tự ép kiểu theo cột. Số dòng lấy từ `duckdb_rows_changed`, endpoint trả tag `COPY n`. Hỗ trợ `DELIMITER` (1 ký tự), `NULL`, `HEADER` (true/false/on/off/1/0), `QUOTE` (1 ký tự), `ESCAPE` (1 ký tự, mặc định bằng `QUOTE`). Cần client_encoding và encoding database là UTF8. Dòng sai số trường hoặc giá trị không ép được kiểu làm COPY lỗi kèm thông báo của DuckDB và transaction bị rollback.
-  - Bảng partition (`write=partition:...`): COPY đi cùng đường với `INSERT` vào bảng partition, không vào bảng chính. Binary dựng một câu `INSERT INTO t (cột) VALUES ...` duy nhất cho cả luồng, CSV dựng `INSERT INTO t (cột) SELECT * FROM read_csv('<file>', auto_detect = false, ..., columns = {'c0': 'VARCHAR', ...})`. Câu được gửi ở chế độ autocommit, endpoint tách dòng theo khóa partition và ghi vào file của từng khóa dưới `dblock`, bảng chính DuckDB không nhận dòng nào. Với CSV (nguồn `SELECT * FROM read_csv(...)`), endpoint chạy read_csv dạng streaming, ép kiểu theo cột bảng chính và đọc từng chunk: mỗi dòng được gán vào file theo khóa rồi chuyển ngay sang appender (hoặc lô `INSERT` với `writer=insert`) của file đó, không gom cả input vào bộ nhớ. Mọi file đã mở giữ transaction tới cuối lệnh, lỗi ở bất kỳ dòng nào rollback tất cả. Giới hạn giống `INSERT`: tối đa 64 giá trị khóa mỗi lệnh COPY, khóa không được NULL, và COPY trong `BEGIN` bị endpoint từ chối (Postgres rollback). Tag vẫn là `COPY n`.
-  - Tùy chọn khác (`HEADER match`, `FORCE_QUOTE`, `FORCE_NOT_NULL`, `FORCE_NULL`, `ENCODING`, `ON_ERROR`, `DEFAULT`, `FREEZE`, ...), `FORMAT text`, `COPY ... FROM 'file'`, `PROGRAM`, `WHERE` không được định tuyến và bị từ chối như lệnh utility khác.
-- Các lệnh utility khác khi `duck.duckdb_only = on` bị từ chối, trừ transaction control, SET/SHOW, FETCH, PREPARE/EXECUTE/DEALLOCATE và EXPLAIN.
+- **SELECT** (`duck.route_reads = on`): applies only to a plain `SELECT` on user tables. Not used for catalog tables, temporary tables, `FOR UPDATE`, or set-returning functions. If DuckDB fails or cannot convert the result, the query runs again on Postgres. Inside a DuckDB transaction the error is reported directly.
+- **INSERT, UPDATE, DELETE, MERGE** (`duck.duckdb_only = on`): the original statement is sent to DuckDB. `RETURNING` and bind parameters are not supported.
+- **COPY ... FROM STDIN** (`duck.duckdb_only = on`, the column list is required):
+  - Binary and CSV data are streamed from the client to the endpoint in bounded frames. The protocol is `P` (start: target, columns, format and CSV options), `D` (data frames of about 1 MiB), `F` (finish; the endpoint answers `COPY n`) or `E` (error). No client-side temp file is written, and the whole input is never held in memory.
+  - **Partition tables** (`write=partition:...`): the endpoint parses the stream incrementally, in batches of 2048 rows or 8 MB of cell data, and writes all rows into one temporary Parquet file (`duck_copy_<pid>_<n>.parquet` in the data directory). When the stream ends, the file is read back, the rows are split by partition key (at most 64 keys per statement; NULL keys are rejected) and inserted into each key's partition file, in parallel. Inside a Postgres transaction the writes go through the per-file transaction connections, so ROLLBACK undoes them. The main DuckDB table receives no rows.
+  - **Normal tables**: each batch is inserted with `INSERT INTO t (cols) SELECT ... FROM duck_copy_feed(<id>)` on the session connection. Binary input is sent as one INSERT per 1000 rows as the input is read. Inside a transaction the rows stay in the transaction; a failure rolls back every batch already written.
+  - CSV options supported: `DELIMITER`, `NULL`, `HEADER`, `QUOTE`, `ESCAPE`. Quoted fields, doubled quotes, embedded newlines, CRLF and the `\.` end marker are handled. Values of int2/4/8, float4/8, bool and bit(1) are converted in the endpoint; other types are passed as text and cast by DuckDB. Client encoding and database encoding must be UTF8.
+  - Bad rows (wrong field count, values that cannot be converted) fail the COPY with a DuckDB error message, and the transaction is rolled back.
+  - Other options (`FORCE_QUOTE`, `FORCE_NOT_NULL`, `FORCE_NULL`, `ENCODING`, `ON_ERROR`, `DEFAULT`, `FREEZE` and others, `HEADER match`), `FORMAT text`, `COPY ... FROM 'file'`, `PROGRAM` and `WHERE` are not routed and are rejected like other utility commands.
+  - At startup the endpoint removes any leftover `duck_copy_*.parquet` and `duck_copy_*.csv` files in the data directory, except files locked by a running COPY. Every abort path also removes the temporary file it created.
+- Other utility commands are rejected when `duck.duckdb_only = on`, except transaction control, SET/SHOW, FETCH, PREPARE/EXECUTE/DEALLOCATE and EXPLAIN.
 
-## Transaction phía Postgres
+## Postgres-side transactions
 
-- Mỗi backend giữ một kết nối endpoint, mở lazily.
-- Lần ghi đầu tiên trong một transaction Postgres sẽ gửi `BEGIN` sang DuckDB.
-- `PRE_COMMIT`: gửi `COMMIT`. Nếu lỗi, Postgres abort.
-- `ABORT`: gửi `ROLLBACK`.
-- `PREPARE TRANSACTION` bị chặn khi có ghi DuckDB.
-- Abort của subtransaction sau khi đã ghi DuckDB làm transaction bị đánh dấu hỏng, và lỗi ở commit. Đây là cách bảo thủ vì DuckDB không có savepoint.
+- Each backend holds one endpoint connection, opened lazily.
+- The first write in a Postgres transaction sends `BEGIN` to DuckDB.
+- `PRE_COMMIT`: sends `COMMIT`. If that fails, Postgres aborts.
+- `ABORT`: sends `ROLLBACK`.
+- `PREPARE TRANSACTION` is blocked when DuckDB writes are involved.
+- An aborted subtransaction after DuckDB writes marks the transaction as failed, so the commit fails. This is a conservative choice because DuckDB has no savepoints.
 
-## Endpoint SQL (`src/common/`)
+## SQL endpoint (`src/common/`)
 
-- Giao thức theo frame: `kind (1 byte) + độ dài u32 big-endian + payload`.
-- Client gửi `A` (token), nhận `O` hoặc `E`. Sau đó gửi `Q` (câu lệnh), nhận `H` (tên cột), `R` (từng dòng), rồi `C` (tag) hoặc `E` (lỗi).
-- Mỗi client có một `duckdb_connection` riêng. Mutex được giữ trong từng lần thực thi lệnh, không giữ qua nhiều request.
-- Chỉ nhận một câu lệnh mỗi lần. `BEGIN`, `COMMIT`, `ROLLBACK` được xử lý theo phiên. Khi client ngắt giữa transaction, server tự rollback.
-- Bind `127.0.0.1` khi cấu hình đúng, bắt buộc token từ file. Chưa có TLS.
+- Frame protocol: `kind (1 byte) + length u32 big-endian + payload`.
+- The client sends `A` (token) and receives `O` or `E`. It then sends `Q` (statement) and receives `H` (column names), `R` (each row), then `C` (tag) or `E` (error). COPY uses the `P`, `D` and `F` frames described above.
+- Each client has its own `duckdb_connection`. The mutex is held only while a command runs, not across requests.
+- Only one statement per request. `BEGIN`, `COMMIT` and `ROLLBACK` are handled per session. If a client disconnects in the middle of a transaction, the server rolls it back.
+- Statements that could change encryption or attach state are rejected from clients: ATTACH, DETACH, USE, `PRAGMA add_parquet_key`, and SET/RESET of `temp_file_encryption` and `temp_directory`.
+- The server binds to `127.0.0.1` when configured correctly and requires a token from a file. There is no TLS yet.
 
-## Kiểm thử
+## Encryption at rest
 
-Mỗi test dựng một cluster Postgres riêng trong thư mục tạm, nạp `libduck.so` qua symlink, rồi kiểm tra kết quả bằng checksum giữa Postgres và endpoint. Helper dùng chung ở `test/framework/cluster.zig`; test e2e nằm ở `test/e2e/*.zig` (chạy bằng `zig build e2e`), benchmark ở `test/perf/*.zig` (chạy bằng `zig build perf`, kích thước đặt qua biến môi trường).
+- Each database has a random 32-byte key. The replicator worker generates it with `pg_strong_random` the first time it starts for that database, and stores it as a hex string in `duck.encryption_key(k text)` in that same database. The table has no primary key and is revoked from PUBLIC. The worker checks that the schema `duck` and the table are owned by the worker's role and that the table is a plain table; otherwise it refuses to start.
+- The key is never written to a file and never appears in the Postgres log: the bootstrap connection turns off statement and parameter logging, and only SQLSTATE codes are logged on failure.
+- The key is passed to Zig through `duck_replicator_run`. Each DuckDB file is opened by creating a `:memory:` instance, attaching the file as `duckfile` with `ENCRYPTION_KEY`, and running `USE duckfile` on every connection (`connectFile`).
+- Temporary Parquet files use `PRAGMA add_parquet_key` with the footer key `duck_temp` (the raw key bytes, base64-encoded), and `ENCRYPTION_CONFIG` on write and read.
+- `temp_file_encryption` is on whenever a key is set, so DuckDB spill files are encrypted too.
+- Legacy plaintext files: when attaching with the key fails with "A key is explicitly specified, but database ... is not encrypted", the file is attached again without a key. Legacy files stay plaintext.
+- Errors from ATTACH are replaced by a fixed message for clients. The detailed error goes only to the server log, with any text that shares a key fragment withheld.
+- Superusers and the replicator role can still read `duck.encryption_key` through SQL. Anyone who can read the PGDATA directory can also read the key.
 
-| Test | Kiểm tra |
+## Testing
+
+Each test creates its own Postgres cluster in a temporary directory, loads `libduck.so` through a symlink, and checks the results by comparing checksums between Postgres and the endpoint. Shared helpers are in `test/framework/cluster.zig`. End-to-end tests are in `test/e2e/*.zig` (run with `zig build e2e`), and benchmarks are in `test/perf/*.zig` (run with `zig build perf`; sizes are set by environment variables).
+
+| Test | Checks |
 |---|---|
-| `converges` | Snapshot và stream ghi trộn `appender` và `sql` khớp với Postgres |
-| `appender_update_delete` | Bảng `appender` áp dụng UPDATE và DELETE, DuckDB khớp Postgres |
-| `grant_under_duckdb_only` | GRANT, REVOKE và lệnh role chạy trên Postgres khi `duckdb_only` bật, không vào DuckDB |
-| `kill_resume` | Kill worker giữa lúc ghi, Postgres khôi phục, DuckDB khớp lại |
-| `endpoint_guards` | Token sai, nhiều câu lệnh, transaction không rò sang phiên khác |
-| `read_routing` | SELECT đi qua DuckDB, catalog và bảng ngoài replicate về Postgres |
-| `duckdb_only` | INSERT, UPDATE, DELETE, DDL đi vào DuckDB, Postgres không đổi |
-| `duckdb_txn` | ROLLBACK và lỗi giữa giao dịch hủy đúng cả DML lẫn DDL |
-| `ddl_wal` | DDL qua WAL áp dụng đúng, bảng ngoài `duck.tables` bị lọc |
-| `copy_csv_duckdb_only` | COPY CSV (mặc định và HEADER, DELIMITER, NULL tùy chỉnh) vào DuckDB khi `duckdb_only` bật, giá trị khớp nguồn Postgres |
-| `copy_partition` | COPY binary và CSV vào bảng partition ghi đúng file theo `test_id`, bảng chính không có dòng, tag `COPY n`, COPY trong BEGIN bị từ chối, đọc qua Postgres khớp endpoint |
-| `copy_csv_bad_row` | COPY CSV có dòng sai bị DuckDB từ chối, số dòng không đổi, tùy chọn chưa hỗ trợ bị chặn |
-| `stream_retry` | Stream lỗi, worker thử lại, endpoint vẫn phục vụ |
+| `converges` | Snapshot and streaming writes mixing `appender` and `sql` match Postgres |
+| `appender_update_delete` | The `appender` writer applies UPDATE and DELETE, and DuckDB matches Postgres |
+| `grant_under_duckdb_only` | GRANT, REVOKE and role commands run on Postgres when `duckdb_only` is on, and do not reach DuckDB |
+| `kill_resume` | Killing the worker during writes: Postgres recovers and DuckDB matches again |
+| `endpoint_guards` | Wrong token, multiple statements, transactions do not leak between sessions |
+| `read_routing` | SELECT goes through DuckDB; catalog tables and tables not replicated are read from Postgres |
+| `duckdb_only` | INSERT, UPDATE, DELETE and DDL are forwarded to DuckDB; the Postgres heap stays empty |
+| `duckdb_txn` | ROLLBACK and errors inside a transaction undo both DML and DDL |
+| `ddl_wal` | DDL through WAL is applied correctly; tables outside `duck.tables` are filtered out |
+| `copy_csv_duckdb_only` | CSV COPY (default, HEADER, custom DELIMITER and NULL) into DuckDB under duckdb_only; values match the Postgres source |
+| `copy_partition` | Binary and CSV COPY into partition tables writes the right file per `test_id`, the main table gets no rows, tag `COPY n`, COPY inside BEGIN is rejected, reads through Postgres match the endpoint |
+| `copy_partition_batches` | Large partition COPY split across batches and files; per-file counts and sums are correct; NULL keys are rejected and leave no temporary files |
+| `copy_csv_bad_row` | CSV COPY with a bad row is rejected by DuckDB, row count does not change, unsupported options are blocked |
+| `copy_csv_dialects` | CRLF, `ESCAPE '\'`, `QUOTE ''''`, quoted and unquoted NULL, and a 2 MB quoted field across several chunks |
+| `copy_nonpartition_batches` | 50 000 rows in binary and CSV into a normal table; failure after 14 batches rolls back everything; client ROLLBACK and COMMIT around COPY; truncated binary input |
+| `copy_leftover_cleanup` | Leftover `duck_copy_*` files are removed at startup, a locked file is kept, and an aborted COPY leaves no files |
+| `copy_encryption_at_rest` | New files are not readable as plaintext and need the key; legacy plaintext files still work; the key row is protected |
+| `encryption_key_bootstrap` | The key never reaches the Postgres log; a squatted `duck` schema or table is refused |
+| `endpoint_forbidden_statements` | ATTACH, DETACH, USE and `PRAGMA add_parquet_key` are rejected from clients; normal statements still work |
+| `stream_retry` | A stream error is retried by the worker and the endpoint keeps serving |
 
-## Giới hạn hiện tại
+## Current limitations
 
-- Chưa dịch cú pháp SQL giữa Postgres và DuckDB.
-- Lọc DDL theo tên bảng, không kèm schema.
-- Endpoint nằm cùng worker với replicator. Tắt stream chưa tách được khỏi endpoint.
-- Chưa có TLS cho endpoint.
-- Đọc qua DuckDB có thể cũ hơn Postgres theo độ trễ replication.
+- SQL syntax is not translated between Postgres and DuckDB.
+- DDL filtering uses table names only, without schema.
+- The endpoint runs in the same worker as the replicator. Stopping the stream cannot be separated from the endpoint yet.
+- No TLS for the endpoint.
+- Reads through DuckDB can lag behind Postgres by the replication delay.
+- The non-partition binary COPY path has no benchmark. Partition COPY was measured with 10M to 25M rows; the peak memory in the load phase grows with the number of rows.
+- The key is stored in the database itself, so anyone who can read the database's files, or who has superuser rights, can read it.

@@ -1,0 +1,109 @@
+# duck
+
+A PostgreSQL 16 extension that syncs data into DuckDB. Data can be replicated through logical replication, or written straight into DuckDB in `duckdb_only` mode. DuckDB files created by the extension are encrypted at rest.
+
+For the architecture, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The full example configuration is in [duck.example.conf](duck.example.conf).
+
+## Main features
+
+- **Replication:** Postgres keeps accepting writes, and duck syncs the changes into a DuckDB file through logical replication.
+- **DuckDB-only:** Postgres accepts INSERT/UPDATE/DELETE/COPY from clients but forwards them all to DuckDB, which does the work. Postgres does not store the rows. DDL runs on DuckDB first and then on Postgres, in the same transaction.
+- **Partitioned tables:** one DuckDB file per partition key (for example `test_id`). Several tables can write into the same file.
+- **SQL endpoint:** a token-protected TCP port for reading and writing DuckDB directly.
+- **Encryption at rest:** new DuckDB files and temporary Parquet files are AES-encrypted. Each database has its own random key.
+- **Multiple databases:** one cluster can serve several databases, configured through a `databases.conf` file.
+
+## Requirements
+
+- PostgreSQL 16 (headers and `pg_config` to build the extension).
+- Zig (the version used by `build.zig`).
+- DuckDB (`duckdb.h` and `libduckdb.so`). The default location is `/opt/duckdb`; change it with `-Dduckdb_dir=...`.
+
+## Build
+
+Build `libduck.so` for PostgreSQL:
+
+```sh
+zig build ext -Dpg_include=/usr/include/postgresql/16/server
+```
+
+`-Dpg_include` points to the directory with the PostgreSQL server headers. The output is `zig-out/lib/libduck.so`.
+
+Install it into PostgreSQL:
+
+```sh
+sudo install -m 755 zig-out/lib/libduck.so /usr/lib/postgresql/16/lib/duck.so
+```
+
+## PostgreSQL configuration
+
+Add to `postgresql.conf` (see `duck.example.conf` for the full sample):
+
+```conf
+shared_preload_libraries = 'duck'
+wal_level = logical
+max_replication_slots = 10
+max_wal_senders = 10
+
+duck.conninfo = 'host=/var/run/postgresql dbname=app'
+duck.slot = 'duck_slot'
+duck.publication = 'duck_pub'
+duck.database_file = '/var/lib/duck/replica.duckdb'
+duck.tables = 'readings:appender,orders:appender'
+duck.sql_listen = '127.0.0.1:9602'
+duck.token_file = '/etc/duck/token'
+```
+
+For several databases, set `duck.databases_file` to a file with one database per line:
+
+```conf
+db=app tables=readings:appender,orders:appender only=off listen=127.0.0.1:9602
+db=ledger tables=entries:sql,accounts:appender only=on listen=127.0.0.1:9603
+```
+
+Main settings:
+
+| Setting | Meaning |
+| --- | --- |
+| `duck.tables` | List of `table:writer`. Writers are `appender` and `sql`. |
+| `duck.duckdb_only` | `off`: Postgres accepts writes and duck syncs them. `on`: Postgres forwards every write to DuckDB and does not store the rows. |
+| `duck.route_reads` | `on`: SELECT goes through DuckDB; on error or unsupported query it falls back to Postgres. |
+| `duck.sql_listen` | Address of the SQL endpoint. `duck.token_file` is required with it. |
+| `duck.group_rows` | Number of rows grouped into one write. |
+
+Partitioned tables do not need a primary key. UPDATE and DELETE on a table without a key need `REPLICA IDENTITY FULL` to know the old row.
+
+## Encryption at rest
+
+- Each database has a random 32-byte key, generated when that database's replicator starts for the first time.
+- The key is stored in table `duck.encryption_key` in that same database. The table has no primary key and is revoked from `PUBLIC`.
+- The key is never written to a file and never written to the log.
+- Old plaintext DuckDB files still open and keep writing as plaintext. Only new files are encrypted.
+- Clients cannot run `ATTACH`, `DETACH`, `USE`, change the Parquet key, or change `temp_file_encryption` and `temp_directory` through the SQL endpoint.
+- Superusers and the replicator role can still read the key table. Anyone who can read the PGDATA directory can also read the key.
+
+## Testing
+
+The end-to-end tests are written in Zig and need a real PostgreSQL. They use the PostgreSQL 18 headers and binaries by default:
+
+```sh
+zig build e2e -Dpg_include=/usr/include/postgresql/18/server
+```
+
+To run one test by name:
+
+```sh
+zig build e2e -Dpg_include=/usr/include/postgresql/18/server -Dtest_filter=copy_encryption
+```
+
+Benchmarks (same `-Dpg_include` parameter):
+
+```sh
+zig build perf -Dpg_include=/usr/include/postgresql/18/server
+```
+
+Tests are in `test/e2e/` and `test/perf/`. For details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#testing).
+
+## License
+
+The software is dual-licensed; see [LICENSE](LICENSE). Non-commercial research and education use is free. Commercial use needs a paid license.
