@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const pgo = @import("../common/pgoutput.zig");
 const dblock = @import("../common/dblock.zig");
+const os = @import("../common/os.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
 const build_options = @import("build_options");
 
@@ -35,9 +36,7 @@ const closePartHandles = partmanager.closePartHandles;
 const parsePartitions = partsink.parsePartitions;
 
 fn nowMs() i64 {
-    var ts: c.struct_timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
-    return @as(i64, ts.tv_sec) * 1000 + @divTrunc(ts.tv_nsec, 1_000_000);
+    return os.monotonicMs();
 }
 
 fn cell(res: *c.PGresult, r: c_int, col: c_int) []const u8 {
@@ -424,9 +423,7 @@ pub const Repl = struct {
         std.mem.writeInt(u64, msg[1..9], lsn, .big);
         std.mem.writeInt(u64, msg[9..17], lsn, .big);
         std.mem.writeInt(u64, msg[17..25], lsn, .big);
-        var ts: c.struct_timespec = undefined;
-        _ = c.clock_gettime(c.CLOCK_REALTIME, &ts);
-        const now_us: i64 = @as(i64, ts.tv_sec) * 1_000_000 + @divTrunc(ts.tv_nsec, 1000);
+        const now_us: i64 = os.realtimeUs();
         std.mem.writeInt(u64, msg[25..33], @bitCast(now_us - pg_epoch_us), .big);
         msg[33] = if (reply) 1 else 0;
         if (c.PQputCopyData(self.pg, &msg, msg.len) != 1) return fail("cannot send feedback");
@@ -550,8 +547,7 @@ pub const Repl = struct {
             if (n == 0) {
                 if (self.group_open and !self.in_txn) try self.commitGroup(self.last_end);
                 if (c.PQconsumeInput(self.pg) == 0) return fail(std.mem.span(c.PQerrorMessage(self.pg)));
-                var pfd = c.struct_pollfd{ .fd = c.PQsocket(self.pg), .events = c.POLLIN, .revents = 0 };
-                _ = c.poll(&pfd, 1, 50);
+                os.waitReadable(c.PQsocket(self.pg), 50);
                 continue;
             }
             if (n == -1) break;
@@ -708,10 +704,10 @@ fn parseTables(spec: []const u8, duckdb_only: bool) ![]Table {
 
 fn crashAfterParts() void {
     const p = std.c.getenv("DUCK_TEST_CRASH_AFTER_PARTS") orelse return;
-    if (std.c.access(p, 0) != 0) return;
-    _ = std.c.unlink(p);
+    if (!os.fileExists(p)) return;
+    _ = os.unlink(p);
     std.debug.print("duck: test hook stops the process after partition commit\n", .{});
-    _ = std.c.kill(std.c.getpid(), .KILL);
+    os.killSelf();
 }
 
 fn parseBindings(self: *Repl, spec: []const u8) !void {
@@ -757,8 +753,7 @@ fn sleepUnlessStopped(cfg: Config, seconds: u32) void {
     var i: u32 = 0;
     while (i < seconds * 10) : (i += 1) {
         if (cfg.should_stop) |stop| if (stop()) return;
-        var ts = c.struct_timespec{ .tv_sec = 0, .tv_nsec = 100_000_000 };
-        _ = c.nanosleep(&ts, null);
+        os.sleepMs(100);
     }
 }
 

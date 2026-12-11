@@ -1,4 +1,5 @@
 const pm = @import("../common/partmanager.zig");
+const os = @import("../common/os.zig");
 
 const Fail = pm.Fail;
 const Kind = pm.Kind;
@@ -59,20 +60,20 @@ pub fn dupCols(cols: []const pgo.Column) ![]pgo.Column {
 pub fn makeDirs(dir: []const u8) !void {
     var i: usize = 1;
     while (i <= dir.len) : (i += 1) {
-        if (i < dir.len and dir[i] != '/') continue;
+        if (i < dir.len and !os.isSep(dir[i])) continue;
         const part = dir[0..i];
-        if (part.len == 0) continue;
-        if (std.c.mkdir(zstr(part).ptr, 0o755) != 0 and std.c._errno().* != @backingInt(std.c.E.EXIST)) return fail("cannot create the partition directory");
+        if (part.len == 0 or os.isDriveRoot(part)) continue;
+        if (!os.makeDir(zstr(part).ptr)) return fail("cannot create the partition directory");
     }
 }
 
 pub fn unlinkPart(path: []const u8) void {
     const z = zstr(path);
     defer gpa.free(z);
-    _ = std.c.unlink(z.ptr);
+    _ = os.unlink(z.ptr);
     const w = std.fmt.allocPrintSentinel(gpa, "{s}.wal", .{path}, 0) catch return;
     defer gpa.free(w);
-    _ = std.c.unlink(w.ptr);
+    _ = os.unlink(w.ptr);
 }
 
 pub const Marker = union(enum) { empty, foreign, marked: []u8 };

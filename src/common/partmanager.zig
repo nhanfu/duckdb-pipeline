@@ -1,6 +1,7 @@
 const std = @import("std");
 const c = @import("c");
 const pgo = @import("pgoutput.zig");
+const os = @import("os.zig");
 
 pub const gpa = std.heap.c_allocator;
 
@@ -234,7 +235,7 @@ pub fn openDuck(path: []const u8, memory: [:0]const u8, threads: [:0]const u8, r
 pub fn fileExists(path: []const u8) bool {
     const z = zstr(path);
     defer gpa.free(z);
-    return std.c.access(z.ptr, 0) == 0;
+    return os.fileExists(z.ptr);
 }
 
 pub fn releaseTable(t: *Table) void {

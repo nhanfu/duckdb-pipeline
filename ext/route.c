@@ -45,6 +45,32 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#ifdef WIN32
+#define MSG_NOSIGNAL 0
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+static ssize_t io_write_raw(int fd, const char *buf, size_t n)
+{
+	return _write(fd, buf, (unsigned int) (n > 32768 ? 32768 : n));
+}
+static ssize_t io_read_raw(int fd, char *buf, size_t n)
+{
+	return _read(fd, buf, (unsigned int) (n > 32768 ? 32768 : n));
+}
+#define endpoint_close _close
+#else
+static ssize_t io_write_raw(int fd, const char *buf, size_t n)
+{
+	return send(fd, buf, n, MSG_NOSIGNAL);
+}
+static ssize_t io_read_raw(int fd, char *buf, size_t n)
+{
+	return recv(fd, buf, n, 0);
+}
+#define endpoint_close close
+#endif
+
 static ExecutorRun_hook_type prev_ExecutorRun = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 
@@ -69,7 +95,7 @@ static bool io_send(int fd, const char *buf, size_t n)
 {
 	while (n > 0)
 	{
-		ssize_t k = send(fd, buf, n, MSG_NOSIGNAL);
+		ssize_t k = io_write_raw(fd, buf, n);
 		if (k < 0 && errno == EINTR)
 			continue;
 		if (k <= 0)
@@ -84,7 +110,7 @@ static bool io_recv(int fd, char *buf, size_t n)
 {
 	while (n > 0)
 	{
-		ssize_t k = recv(fd, buf, n, 0);
+		ssize_t k = io_read_raw(fd, buf, n);
 		if (k < 0 && errno == EINTR)
 			continue;
 		if (k <= 0)
@@ -153,6 +179,56 @@ static const DuckDbCfg *current_cfg(void)
 	return d;
 }
 
+#ifdef WIN32
+static int endpoint_connect(void)
+{
+	const DuckDbCfg *d = duck_multi_db() ? current_cfg() : NULL;
+	const char *db_file = duck_multi_db() ? (d != NULL ? d->db_file : NULL) : duck_database_file;
+	char sock_path[1024];
+	char name[64];
+	uint64 h = 0xcbf29ce484222325ULL;
+	const char *p;
+	HANDLE pipe;
+	int fd;
+
+	if (db_file == NULL || *db_file == '\0')
+	{
+		snprintf(endpoint_fail, sizeof endpoint_fail, "no database file is configured for this database");
+		return -1;
+	}
+	if (strlen(db_file) + 5 >= sizeof sock_path)
+	{
+		snprintf(endpoint_fail, sizeof endpoint_fail, "the endpoint path is too long");
+		return -1;
+	}
+	snprintf(sock_path, sizeof sock_path, "%s.sock", db_file);
+	for (p = sock_path; *p; p++)
+	{
+		h ^= (unsigned char) *p;
+		h *= 0x100000001b3ULL;
+	}
+	snprintf(name, sizeof name, "\\\\.\\pipe\\duck-%016llx", (unsigned long long) h);
+	pipe = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+	if (pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY)
+	{
+		WaitNamedPipeA(name, 5000);
+		pipe = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+	}
+	if (pipe == INVALID_HANDLE_VALUE)
+	{
+		snprintf(endpoint_fail, sizeof endpoint_fail, "connect: cannot open the endpoint pipe (error %lu)", (unsigned long) GetLastError());
+		return -1;
+	}
+	fd = _open_osfhandle((intptr_t) pipe, _O_BINARY);
+	if (fd < 0)
+	{
+		CloseHandle(pipe);
+		snprintf(endpoint_fail, sizeof endpoint_fail, "connect: cannot wrap the endpoint pipe");
+		return -1;
+	}
+	return fd;
+}
+#else
 static int endpoint_connect(void)
 {
 	struct sockaddr_un sa;
@@ -182,16 +258,17 @@ static int endpoint_connect(void)
 	if (connect(fd, (struct sockaddr *) &sa, sizeof sa) != 0)
 	{
 		note_io_failure("connect");
-		close(fd);
+		endpoint_close(fd);
 		return -1;
 	}
 	return fd;
 }
+#endif
 
 static void session_close(void)
 {
 	if (sess_fd >= 0)
-		close(sess_fd);
+		endpoint_close(sess_fd);
 	sess_fd = -1;
 }
 
@@ -215,7 +292,7 @@ static int session_open(void)
 			snprintf(endpoint_fail, sizeof endpoint_fail, "handshake rejected: %s", pl);
 		else
 			note_io_failure("handshake");
-		close(fd);
+		endpoint_close(fd);
 		return -1;
 	}
 	sess_fd = fd;
