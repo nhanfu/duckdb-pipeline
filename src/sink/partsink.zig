@@ -644,7 +644,7 @@ fn openPartDb(ps: *PartSink) !void {
     ps.database = null;
     ps.sink.db = null;
     if (!openDuck(ps.path, part_memory_limit, part_threads, false, &ps.database)) return fail("cannot open the partition file");
-    if (c.duckdb_connect(ps.database, &ps.sink.db) != c.DuckDBSuccess) {
+    if (!pm.connectFile(ps.database, &ps.sink.db)) {
         c.duckdb_close(&ps.database);
         return fail("cannot connect to the partition file");
     }
@@ -834,7 +834,7 @@ pub fn ownedBy(path: []const u8, name: []const u8, key: []const u8) bool {
     if (!openDuck(path, part_memory_limit, part_threads, true, &db)) return false;
     defer c.duckdb_close(&db);
     var conn: c.duckdb_connection = null;
-    if (c.duckdb_connect(db, &conn) != c.DuckDBSuccess) return false;
+    if (!pm.connectFile(db, &conn)) return false;
     defer c.duckdb_disconnect(&conn);
     const mk = markerOf(conn, name) catch return false;
     return switch (mk) {

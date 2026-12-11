@@ -23,6 +23,7 @@ pub const Cluster = struct {
     user: []const u8,
     db_name: []const u8,
     started: bool = false,
+    keys: std.ArrayList([]const u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, io: Io, name: []const u8) !Cluster {
         const base = envOr("TMPDIR", "/tmp");
@@ -118,6 +119,17 @@ pub const Cluster = struct {
         _ = try self.psql("postgres", try std.fmt.allocPrint(self.gpa, "CREATE DATABASE {s}", .{self.db_name}));
     }
 
+    pub fn waitListening(self: *Cluster, port: u16, tries: usize) void {
+        const addr = net.IpAddress.parse("127.0.0.1", port) catch return;
+        for (0..tries) |_| {
+            if (addr.connect(self.io, .{ .mode = .stream })) |stream| {
+                stream.close(self.io);
+                return;
+            } else |_| {}
+            Io.sleep(self.io, .fromMilliseconds(100), .awake) catch {};
+        }
+    }
+
     pub fn restart(self: *Cluster) !void {
         const r = try run(self, &.{ try join(self.gpa, self.pg_bin, "pg_ctl"), "-D", self.pgdata, "-l", self.pg_log, "-w", "start" });
         if (!exitedOk(r.term)) return fail("cannot restart Postgres: {s}", .{tail(try readFile(self, self.pg_log))});
@@ -126,6 +138,7 @@ pub const Cluster = struct {
 
     pub fn stop(self: *Cluster) void {
         if (!self.started) return;
+        self.refreshKeys();
         _ = run(self, &.{ self.pg_bin_path("pg_ctl"), "-D", self.pgdata, "-m", "fast", "stop" }) catch {};
         self.started = false;
     }
@@ -200,7 +213,70 @@ pub const Cluster = struct {
     /// Runs `sql` with the duckdb CLI against `file` and returns its stdout (csv, no header).
     pub fn duckdbCli(self: *Cluster, file: []const u8, sql: []const u8) ![]const u8 {
         const r = try run(self, &.{ "duckdb", "-noheader", "-csv", file, sql });
-        if (!exitedOk(r.term)) return fail("duckdb [{s}]: {s}", .{ sql, tail(r.stderr) });
+        if (exitedOk(r.term)) return std.mem.trim(u8, r.stdout, " \r\n\t");
+        if (std.mem.indexOf(u8, r.stderr, "Cannot open encrypted database") == null) return fail("duckdb [{s}]: {s}", .{ sql, tail(r.stderr) });
+        self.refreshKeys();
+        for (self.keys.items) |k| {
+            const out = self.duckdbCliKey(file, k, sql) catch continue;
+            return out;
+        }
+        return fail("duckdb [{s}]: no stored key opens the encrypted file {s}", .{ sql, file });
+    }
+
+    pub fn duckdbCliKey(self: *Cluster, file: []const u8, key: []const u8, sql: []const u8) ![]const u8 {
+        const esc = try std.mem.replaceOwned(u8, self.gpa, file, "'", "''");
+        const full = try std.fmt.allocPrint(self.gpa, "ATTACH '{s}' AS duckfile (ENCRYPTION_KEY '{s}'); USE duckfile; {s}", .{ esc, key, sql });
+        const r = try run(self, &.{ "duckdb", "-noheader", "-csv", ":memory:", full });
+        if (!exitedOk(r.term)) {
+            std.debug.print("duckdb with a stored key on {s}: {s}\n", .{ file, tail(r.stderr) });
+            return error.DuckdbFailed;
+        }
+        return std.mem.trim(u8, r.stdout, " \r\n\t");
+    }
+
+    pub fn duckdbCliOutcome(self: *Cluster, file: []const u8, sql: []const u8) !Outcome {
+        const r = try run(self, &.{ "duckdb", "-noheader", "-csv", file, sql });
+        return .{ .ok = exitedOk(r.term), .out = std.mem.trim(u8, r.stdout, " \r\n\t"), .err = r.stderr };
+    }
+
+    pub fn fileContains(self: *Cluster, file_path: []const u8, needle: []const u8) !bool {
+        const data = try Dir.cwd().readFileAlloc(self.io, file_path, self.gpa, .limited(1 << 28));
+        defer self.gpa.free(data);
+        return std.mem.indexOf(u8, data, needle) != null;
+    }
+
+    pub fn readFileAt(self: *Cluster, file_path: []const u8) ![]const u8 {
+        return Dir.cwd().readFileAlloc(self.io, file_path, self.gpa, .limited(1 << 28));
+    }
+
+    pub fn listDir(self: *Cluster, dir_path: []const u8) ![]const []const u8 {
+        const r = try run(self, &.{ "find", dir_path, "-maxdepth", "1", "-type", "f" });
+        var out: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, r.stdout, '\n');
+        while (it.next()) |ln| {
+            if (ln.len > 0) try out.append(self.gpa, ln);
+        }
+        return out.items;
+    }
+
+    pub fn refreshKeys(self: *Cluster) void {
+        if (!self.started) return;
+        const dbs = self.psqlQuiet("postgres", "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate") orelse return;
+        var it = std.mem.splitScalar(u8, dbs, '\n');
+        while (it.next()) |db| {
+            if (db.len == 0) continue;
+            const k = self.psqlQuiet(db, "SELECT k FROM duck.encryption_key") orelse continue;
+            if (k.len == 0) continue;
+            var known = false;
+            for (self.keys.items) |old| known = known or std.mem.eql(u8, old, k);
+            if (!known) self.keys.append(self.gpa, k) catch {};
+        }
+    }
+
+    pub fn psqlQuiet(self: *Cluster, db: []const u8, sql: []const u8) ?[]const u8 {
+        const port = std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port}) catch return null;
+        const r = run(self, &.{ "psql", "-h", self.sock, "-p", port, "-U", self.user, "-d", db, "-At", "-v", "ON_ERROR_STOP=1", "-c", sql }) catch return null;
+        if (!exitedOk(r.term)) return null;
         return std.mem.trim(u8, r.stdout, " \r\n\t");
     }
 
@@ -240,7 +316,7 @@ pub const Cluster = struct {
 
     /// Waits until the replication slot "duck_<db>" has flushed all WAL.
     pub fn waitFlush(self: *Cluster) !void {
-        const sql = try std.fmt.allocPrint(self.gpa, "SELECT coalesce(confirmed_flush_lsn >= pg_current_wal_lsn(), false) FROM pg_replication_slots WHERE slot_name = 'duck_{s}'", .{self.db_name});
+        const sql = try std.fmt.allocPrint(self.gpa, "SELECT coalesce(confirmed_flush_lsn >= pg_current_wal_lsn(), false) AND EXISTS (SELECT 1 FROM pg_stat_replication r WHERE r.pid = s.active_pid AND r.state IN ('catchup', 'streaming')) FROM pg_replication_slots s WHERE slot_name = 'duck_{s}'", .{self.db_name});
         for (0..60) |_| {
             const ok = self.psql(self.db_name, sql) catch "";
             if (std.mem.eql(u8, ok, "t")) return;

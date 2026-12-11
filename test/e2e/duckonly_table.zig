@@ -17,6 +17,7 @@ test "a table with only=on writes to DuckDB only while the other tables of the d
     , .{ db, c.ep_port, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
+    c.waitListening(c.ep_port, 100);
     try cl.expect(std.mem.indexOf(u8, try c.readLog(), "table events of db duck_test is DuckDB-only (only=on)") != null, "log does not report events as DuckDB-only", .{});
     try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "off"), "duck.duckdb_only must stay off", .{});
 

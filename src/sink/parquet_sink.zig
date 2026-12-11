@@ -42,7 +42,7 @@ pub const ParquetSink = struct {
         var src_buf: [64]u8 = undefined;
         const esc = try std.mem.replaceOwned(u8, gpa, self.path, "'", "''");
         defer gpa.free(esc);
-        const sql = try std.fmt.allocPrint(gpa, "COPY (SELECT * FROM {s}) TO '{s}' (FORMAT parquet, ROW_GROUP_SIZE {d}, USE_TMP_FILE false)", .{ feed.source(&src_buf), esc, row_group_rows });
+        const sql = try std.fmt.allocPrint(gpa, "COPY (SELECT * FROM {s}) TO '{s}' (FORMAT parquet, ROW_GROUP_SIZE {d}, USE_TMP_FILE false{s})", .{ feed.source(&src_buf), esc, row_group_rows, pm.parquetWriteOpts() });
         defer gpa.free(sql);
         try feed.run(self.conn, sql);
         return self;

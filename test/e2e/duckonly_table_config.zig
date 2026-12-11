@@ -22,6 +22,7 @@ test "invalid per-table only= options are skipped with a clear warning, and only
     , .{ db, c.ep_port, db, db, db, db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
+    c.waitListening(c.ep_port, 100);
 
     const log = try c.readLog();
     try expectLog(log, "line 3 of duck.databases_file (table) is invalid: only= must be on or off; skipping");

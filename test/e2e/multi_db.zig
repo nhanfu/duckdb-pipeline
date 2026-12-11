@@ -16,6 +16,7 @@ test "two databases each get their own DuckDB file and endpoint, with only=on an
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=orders:appender only=on listen=127.0.0.1:{d}\ndb={s} tables=items:appender only=off listen=127.0.0.1:{d}\n", .{ db_a, port_a, db_b, port_b }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'\nmax_worker_processes = 16", .{ conf, c.work }));
     try c.start();
+    c.waitListening(port_a, 100);
     _ = try c.psql("postgres", try std.fmt.allocPrint(a, "CREATE DATABASE {s}", .{db_b}));
 
     _ = try c.psql(db_a, "CREATE TABLE orders(id bigint PRIMARY KEY, amount float8, status text)");

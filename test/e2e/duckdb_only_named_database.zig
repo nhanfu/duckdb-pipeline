@@ -11,6 +11,7 @@ test "duck.database naming the current database turns on duckdb_only for it" {
 
     try c.init_db("duck.tables = 'kv:sql'\nduck.duckdb_only = on\nduck.database = 'duck_test'");
     try c.start();
+    c.waitListening(c.ep_port, 100);
     const db = c.db_name;
     _ = try c.psql(db, "CREATE TABLE kv(k int PRIMARY KEY, v text)");
     _ = try c.psql(db, "CREATE PUBLICATION duck_ext_pub FOR TABLE kv");

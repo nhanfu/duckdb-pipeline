@@ -57,4 +57,7 @@ test {
     _ = @import("e2e/endpoint_concurrent_sessions.zig");
     _ = @import("e2e/duckonly_returning.zig");
     _ = @import("e2e/partition_txn_dml.zig");
+    _ = @import("e2e/copy_encryption_at_rest.zig");
+    _ = @import("e2e/encryption_key_bootstrap.zig");
+    _ = @import("e2e/endpoint_forbidden_statements.zig");
 }

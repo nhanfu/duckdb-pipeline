@@ -750,6 +750,8 @@ pub const Config = struct {
     token: ?[]const u8,
     should_stop: ?*const fn () bool = null,
     duckdb_only: bool = false,
+    enc_key: []const u8 = "",
+    delay_stream: bool = false,
 };
 
 fn sleepUnlessStopped(cfg: Config, seconds: u32) void {
@@ -763,10 +765,12 @@ fn sleepUnlessStopped(cfg: Config, seconds: u32) void {
 
 pub fn run(cfg: Config) !void {
     dblock.init();
+    if (cfg.enc_key.len > 0 and !partmanager.setKey(cfg.enc_key)) return fail("the encryption key is not 64 hex characters");
+    partmanager.mem_temp_base = cfg.db_path;
     var db: c.duckdb_database = undefined;
-    if (c.duckdb_open(zstr(cfg.db_path).ptr, &db) != c.DuckDBSuccess) return fail("cannot open the duckdb file");
+    if (!openDuck(cfg.db_path, "", "", false, &db)) return fail("cannot open the duckdb file");
     var dbc: c.duckdb_connection = undefined;
-    if (c.duckdb_connect(db, &dbc) != c.DuckDBSuccess) return fail("cannot connect to duckdb");
+    if (!partmanager.connectFile(db, &dbc)) return fail("cannot connect to duckdb");
     const db_dir = std.fs.path.dirname(cfg.db_path) orelse ".";
     var repl = Repl{
         .main = .{ .db = dbc, .tables = try parseTables(cfg.tables_spec, cfg.duckdb_only) },
@@ -798,6 +802,7 @@ pub fn run(cfg: Config) !void {
         sqlendpoint.start(.{ .host = listen[0..colon], .port = port, .token = token, .db = db, .dir = db_dir });
     }
 
+    if (cfg.delay_stream) sleepUnlessStopped(cfg, retry_seconds);
     while (true) {
         if (cfg.should_stop) |stop| if (stop()) return;
         repl.stream(cfg) catch |err| {

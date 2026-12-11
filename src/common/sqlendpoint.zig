@@ -38,7 +38,7 @@ fn prepareCopy(cfg: Config) void {
     const removed = parquet_sink.removeLeftovers(cfg.dir);
     if (removed > 0) std.debug.print("duck: removed {d} leftover COPY files from {s}\n", .{ removed, cfg.dir });
     var conn: c.duckdb_connection = null;
-    if (c.duckdb_connect(cfg.db, &conn) != c.DuckDBSuccess) fatal("cannot open a DuckDB connection for the COPY stream");
+    if (!partmanager.connectFile(cfg.db, &conn)) fatal("cannot open a DuckDB connection for the COPY stream");
     defer c.duckdb_disconnect(&conn);
     if (!row_feed.register(conn)) std.debug.print("duck: cannot register the COPY stream table function; COPY into DuckDB tables will fail\n", .{});
 }
@@ -177,7 +177,7 @@ fn clientMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     defer arena.deinit();
     if (!authenticate(fd, arena.allocator())) return null;
     var sess: Session = .{ .conn = undefined };
-    if (c.duckdb_connect(g_db, &sess.conn) != c.DuckDBSuccess) {
+    if (!partmanager.connectFile(g_db, &sess.conn)) {
         _ = sendFrame(fd, 'E', "cannot open a DuckDB connection");
         return null;
     }
@@ -299,7 +299,37 @@ fn control(fd: c_int, sess: *Session, duck_sql: [:0]const u8, tag: []const u8, b
     return sendFrame(fd, 'C', tag);
 }
 
+pub const forbidden_msg = "ATTACH, DETACH, USE, PRAGMA add_parquet_key and changes to temp_file_encryption or temp_directory are not allowed through the SQL endpoint";
+
+pub fn forbiddenStatement(sql: []const u8) bool {
+    var lx: sqllex.Lexer = .{ .sql = sql };
+    var pos: usize = 0;
+    var first: sqllex.Tok = undefined;
+    while (lx.next()) |t| {
+        if (!t.word and !t.quoted and std.mem.eql(u8, t.text, ";")) {
+            pos = 0;
+            continue;
+        }
+        if (pos == 0 and !t.word and std.mem.eql(u8, t.text, "(")) continue;
+        pos += 1;
+        if (pos == 1) {
+            first = t;
+            if (sqllex.kw(t, "ATTACH") or sqllex.kw(t, "DETACH") or sqllex.kw(t, "USE")) return true;
+            continue;
+        }
+        if (sqllex.kw(first, "PRAGMA") or sqllex.kw(first, "CALL")) {
+            if (pos == 2 and sqllex.identIs(t, "add_parquet_key")) return true;
+            continue;
+        }
+        if (sqllex.kw(first, "SET") or sqllex.kw(first, "RESET")) {
+            if (pos <= 3 and (sqllex.identIs(t, "temp_file_encryption") or sqllex.identIs(t, "temp_directory"))) return true;
+        }
+    }
+    return false;
+}
+
 fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool {
+    if (forbiddenStatement(sql)) return sendFrame(fd, 'E', forbidden_msg);
     if (!singleStatement(sql)) return sendFrame(fd, 'E', "only one statement is accepted at a time");
     const w = firstWord(sql);
     if (anyOf(w, &.{ "BEGIN", "START" })) {

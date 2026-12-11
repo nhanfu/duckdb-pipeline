@@ -51,7 +51,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    const e2e = b.addTest(.{ .root_module = e2e_mod });
+    const test_filter = b.option([]const u8, "test_filter", "Run only the e2e tests whose name contains this text");
+    const e2e = b.addTest(.{ .root_module = e2e_mod, .filters = if (test_filter) |f| &.{f} else &.{} });
     const run_e2e = b.addRunArtifact(e2e);
     run_e2e.setCwd(b.path("."));
     if (ext_install) |step| run_e2e.step.dependOn(step);

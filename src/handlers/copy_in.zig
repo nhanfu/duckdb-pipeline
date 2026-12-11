@@ -621,7 +621,7 @@ fn projSql(cp: *CopyIn, path: []const u8, a: std.mem.Allocator) ![]const u8 {
         else
             try q.print(a, "NULL::{s} AS {s}", .{ mc.type_name, dw.qi(a, mc.name) });
     }
-    try q.print(a, " FROM read_parquet({s})", .{try dw.sqlString(a, path)});
+    try q.print(a, " FROM read_parquet({s}{s})", .{ try dw.sqlString(a, path), partmanager.parquetReadOpts() });
     return q.items;
 }
 

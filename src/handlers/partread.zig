@@ -295,7 +295,7 @@ pub fn execOn(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) 
 
 fn fastPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, ps: *partmanager.PartSink, refs: []const usize, main_cols: []const []Col, sql: []const u8) bool {
     var pc: c.duckdb_connection = null;
-    if (c.duckdb_connect(ps.database, &pc) != c.DuckDBSuccess) return false;
+    if (!partmanager.connectFile(ps.database, &pc)) return false;
     defer c.duckdb_disconnect(&pc);
     for (refs, main_cols) |ti, mc| {
         const fc = columns(pc, null, repl.main.tables[ti].name, out.a) orelse return false;
@@ -325,9 +325,7 @@ fn scratchPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, pi: usize, keys: []
         defer std.heap.c_allocator.free(path);
         if (!partmanager.fileExists(path)) continue;
         const alias = std.fmt.allocPrint(a, "p{d}", .{n}) catch return reject(out, "partition: out of memory");
-        const esc = std.mem.replaceOwned(u8, a, path, "'", "''") catch return reject(out, "partition: out of memory");
-        const att = std.fmt.allocPrint(a, "ATTACH '{s}' AS {s} (READ_ONLY)", .{ esc, alias }) catch return reject(out, "partition: out of memory");
-        if (execOn(sc, att, a)) |e| return rejectFmt(out, "cannot open file {s}: {s}", .{ path, e });
+        if (partmanager.attachFile(sc, path, alias, true)) |e| return rejectFmt(out, "cannot open file {s}: {s}", .{ path, e });
         n += 1;
         for (refs, main_cols, views) |ti, mc, *v| {
             const name = repl.main.tables[ti].name;

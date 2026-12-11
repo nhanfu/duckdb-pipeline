@@ -3,6 +3,8 @@
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
 #include "storage/ipc.h"
+#include "storage/latch.h"
+#include "utils/wait_event.h"
 #include "lib/stringinfo.h"
 #include "utils/guc.h"
 #include "duck.h"
@@ -39,7 +41,7 @@ static int duck_nbindings = 0;
 
 static volatile sig_atomic_t duck_stop = 0;
 
-extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *partitions, const char *bindings, const char *db_path, const char *sql_listen, const char *token, int group_rows, int duckdb_only);
+extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *partitions, const char *bindings, const char *db_path, const char *sql_listen, const char *token, int group_rows, int duckdb_only, const char *enc_key, int delay_stream);
 
 static char *duck_partition_spec(const char *db)
 {
@@ -78,7 +80,11 @@ int duck_stop_requested(void)
 
 static void duck_on_term(SIGNAL_ARGS)
 {
+	int save_errno = errno;
+
 	duck_stop = 1;
+	SetLatch(MyLatch);
+	errno = save_errno;
 }
 
 char *duck_read_token(const char *path)
@@ -516,6 +522,161 @@ static bool duck_conninfo_in_scope(const char *conninfo)
 	return match;
 }
 
+static bool key_exec(PGconn *conn, const char *sql)
+{
+	PGresult *res = PQexec(conn, sql);
+	bool ok = res != NULL && PQresultStatus(res) == PGRES_COMMAND_OK;
+
+	if (!ok)
+		ereport(LOG, (errmsg("duck: encryption key setup failed: %s", PQerrorMessage(conn))));
+	PQclear(res);
+	return ok;
+}
+
+static bool key_valid(const char *k)
+{
+	int i;
+
+	for (i = 0; k[i] != '\0'; i++)
+		if (!isxdigit((unsigned char) k[i]))
+			return false;
+	return i == 64;
+}
+
+static void key_clear_result(PGresult *res)
+{
+	int r;
+	int f;
+
+	if (res == NULL)
+		return;
+	for (r = 0; r < PQntuples(res); r++)
+		for (f = 0; f < PQnfields(res); f++)
+			explicit_bzero(PQgetvalue(res, r, f), PQgetlength(res, r, f));
+	PQclear(res);
+}
+
+static const char *const key_quiet_settings[] = {
+	"SET search_path = pg_catalog",
+	"SET log_statement = 'none'",
+	"SET log_min_duration_statement = -1",
+	"SET log_min_duration_sample = -1",
+	"SET log_duration = off",
+	"SET log_transaction_sample_rate = 0",
+	"SET log_parameter_max_length = 0",
+	"SET log_parameter_max_length_on_error = 0",
+	"SET log_min_error_statement = 'panic'",
+	"SET debug_print_parse = off",
+	"SET debug_print_rewritten = off",
+	"SET debug_print_plan = off",
+	NULL
+};
+
+static const char key_owner_check[] =
+	"SELECT 1 FROM pg_namespace n JOIN pg_class c ON c.relnamespace = n.oid "
+	"WHERE n.nspname = 'duck' AND c.relname = 'encryption_key' "
+	"AND n.nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) "
+	"AND c.relowner = n.nspowner AND c.relkind = 'r' "
+	"AND NOT c.relhastriggers AND NOT c.relhasrules AND NOT c.relrowsecurity";
+
+static char *duck_load_key(const char *conninfo, bool *unreachable, bool quiet)
+{
+	const char *keys[] = {"dbname", "application_name", NULL};
+	const char *vals[] = {conninfo, "duck_replicator", NULL};
+	static const char hexd[] = "0123456789abcdef";
+	static const char insert_head[] = "INSERT INTO duck.encryption_key(k) SELECT '";
+	static const char insert_tail[] = "' WHERE NOT EXISTS (SELECT 1 FROM duck.encryption_key)";
+	unsigned char raw[32];
+	char insert_sql[sizeof insert_head + 64 + sizeof insert_tail];
+	PGconn *conn;
+	PGresult *res;
+	char *key = NULL;
+	bool ready;
+	int i;
+
+	*unreachable = false;
+	conn = PQconnectdbParams(keys, vals, 1);
+	if (conn == NULL || PQstatus(conn) != CONNECTION_OK)
+	{
+		*unreachable = true;
+		if (!quiet)
+			ereport(LOG, (errmsg("duck: cannot connect to read the encryption key, retrying: %s", conn != NULL ? PQerrorMessage(conn) : "out of memory")));
+		PQfinish(conn);
+		return NULL;
+	}
+
+	ready = true;
+	for (i = 0; ready && key_quiet_settings[i] != NULL; i++)
+		ready = key_exec(conn, key_quiet_settings[i]);
+	ready = ready &&
+		key_exec(conn, "BEGIN") &&
+		key_exec(conn, "CREATE SCHEMA IF NOT EXISTS duck") &&
+		key_exec(conn, "CREATE TABLE IF NOT EXISTS duck.encryption_key(k text NOT NULL)") &&
+		key_exec(conn, "REVOKE ALL ON duck.encryption_key FROM PUBLIC") &&
+		key_exec(conn, "LOCK TABLE duck.encryption_key IN EXCLUSIVE MODE");
+	if (!ready)
+	{
+		PQfinish(conn);
+		return NULL;
+	}
+
+	res = PQexec(conn, key_owner_check);
+	if (res == NULL || PQresultStatus(res) != PGRES_TUPLES_OK)
+	{
+		ereport(LOG, (errmsg("duck: cannot check the owner of duck.encryption_key: %s", PQerrorMessage(conn))));
+		PQclear(res);
+		PQfinish(conn);
+		return NULL;
+	}
+	if (PQntuples(res) != 1)
+	{
+		ereport(LOG, (errmsg("duck: schema duck or table duck.encryption_key is not owned by the replicator role, is not a plain table, or has triggers, rules or row security; refusing to store or read the encryption key")));
+		PQclear(res);
+		PQfinish(conn);
+		return NULL;
+	}
+	PQclear(res);
+
+	if (!pg_strong_random(raw, sizeof raw))
+	{
+		ereport(LOG, (errmsg("duck: cannot generate an encryption key")));
+		PQfinish(conn);
+		return NULL;
+	}
+	memcpy(insert_sql, insert_head, sizeof insert_head - 1);
+	for (i = 0; i < 32; i++)
+	{
+		insert_sql[sizeof insert_head - 1 + i * 2] = hexd[raw[i] >> 4];
+		insert_sql[sizeof insert_head - 1 + i * 2 + 1] = hexd[raw[i] & 15];
+	}
+	memcpy(insert_sql + sizeof insert_head - 1 + 64, insert_tail, sizeof insert_tail);
+	explicit_bzero(raw, sizeof raw);
+
+	res = PQexec(conn, insert_sql);
+	explicit_bzero(insert_sql, sizeof insert_sql);
+	if (res == NULL || PQresultStatus(res) != PGRES_COMMAND_OK)
+	{
+		ereport(LOG, (errmsg("duck: cannot store the encryption key (SQLSTATE %s)", res != NULL && PQresultErrorField(res, PG_DIAG_SQLSTATE) != NULL ? PQresultErrorField(res, PG_DIAG_SQLSTATE) : "unknown")));
+		PQclear(res);
+		PQfinish(conn);
+		return NULL;
+	}
+	PQclear(res);
+
+	res = PQexec(conn, "SELECT k FROM duck.encryption_key");
+	if (res == NULL || PQresultStatus(res) != PGRES_TUPLES_OK)
+		ereport(LOG, (errmsg("duck: cannot read the encryption key: %s", PQerrorMessage(conn))));
+	else if (PQntuples(res) != 1)
+		ereport(LOG, (errmsg("duck: duck.encryption_key must hold exactly one row, found %d", PQntuples(res))));
+	else if (!key_valid(PQgetvalue(res, 0, 0)))
+		ereport(LOG, (errmsg("duck: the key in duck.encryption_key is not 64 hex characters")));
+	else if (key_exec(conn, "COMMIT"))
+		key = pstrdup(PQgetvalue(res, 0, 0));
+	key_clear_result(res);
+	PQfinish(conn);
+	return key;
+}
+
 PGDLLEXPORT void duck_worker_main(Datum arg);
 
 void duck_worker_main(Datum arg)
@@ -529,6 +690,9 @@ void duck_worker_main(Datum arg)
 	const char *db_file = d != NULL ? d->db_file : duck_database_file;
 	const char *listen = d != NULL ? d->listen : ((duck_sql_listen != NULL && *duck_sql_listen != '\0') ? duck_sql_listen : NULL);
 	char *token = NULL;
+	char *enc_key;
+	bool unreachable;
+	int tries;
 	int rc;
 
 	BackgroundWorkerUnblockSignals();
@@ -542,8 +706,26 @@ void duck_worker_main(Datum arg)
 		}
 	}
 
+	for (tries = 0;; tries++)
+	{
+		enc_key = duck_load_key(conninfo, &unreachable, tries % 100 != 0);
+		if (enc_key != NULL || !unreachable)
+			break;
+		if (duck_stop)
+			proc_exit(0);
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 100L, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		if (duck_stop)
+			proc_exit(0);
+	}
+	if (enc_key == NULL)
+	{
+		ereport(LOG, (errmsg("duck: no encryption key for the DuckDB files; replicator not started")));
+		proc_exit(1);
+	}
+
 	elog(LOG, "duck: replicator starting");
-	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, listen, token, duck_group_rows, (d != NULL ? d->only : (duck_duckdb_only && duck_conninfo_in_scope(conninfo))) ? 1 : 0);
+	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, listen, token, duck_group_rows, (d != NULL ? d->only : (duck_duckdb_only && duck_conninfo_in_scope(conninfo))) ? 1 : 0, enc_key, tries > 0 ? 1 : 0);
 	elog(LOG, "duck: replicator stopped, code %d", rc);
 	proc_exit(rc == 0 ? 0 : 1);
 }

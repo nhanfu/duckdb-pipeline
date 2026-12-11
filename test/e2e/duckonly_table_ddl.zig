@@ -17,6 +17,7 @@ test "DDL on a DuckDB-only table runs on DuckDB then Postgres, other tables repl
     , .{ db, c.ep_port, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
+    c.waitListening(c.ep_port, 100);
 
     _ = try c.psql(db, "CREATE TABLE orders(id bigint PRIMARY KEY, amount float8)");
     _ = try c.psql(db, "CREATE TABLE events(id bigint PRIMARY KEY, kind text)");

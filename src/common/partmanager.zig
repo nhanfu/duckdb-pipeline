@@ -74,22 +74,147 @@ pub fn validKey(v: []const u8) bool {
     return true;
 }
 
+pub const file_alias = "duckfile";
+pub const parquet_key_name = "duck_temp";
+pub const plaintext_marker = "A key is explicitly specified, but database";
+
+pub var enc_key: []const u8 = "";
+var parquet_key_buf: [44]u8 = undefined;
+var parquet_key: []const u8 = "";
+pub var mem_temp_base: []const u8 = "";
+var mem_temp_seq = std.atomic.Value(u64).init(0);
+
+pub fn setKey(hex: []const u8) bool {
+    if (hex.len != 64) return false;
+    var raw: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &raw);
+    _ = std.fmt.hexToBytes(&raw, hex) catch return false;
+    parquet_key = std.base64.standard.Encoder.encode(&parquet_key_buf, &raw);
+    enc_key = hex;
+    return true;
+}
+
+pub fn parquetWriteOpts() []const u8 {
+    return if (enc_key.len > 0) ", ENCRYPTION_CONFIG {footer_key: '" ++ parquet_key_name ++ "'}" else "";
+}
+
+pub fn parquetReadOpts() []const u8 {
+    return if (enc_key.len > 0) ", encryption_config = {footer_key: '" ++ parquet_key_name ++ "'}" else "";
+}
+
+fn sharesWindow(msg: []const u8, key: []const u8) bool {
+    const w = 8;
+    if (key.len < w) return key.len > 0 and std.mem.indexOf(u8, msg, key) != null;
+    var i: usize = 0;
+    while (i + w <= key.len) : (i += 1) {
+        if (std.mem.indexOf(u8, msg, key[i .. i + w]) != null) return true;
+    }
+    return false;
+}
+
+pub fn hasKeyMaterial(msg: []const u8) bool {
+    return sharesWindow(msg, enc_key) or sharesWindow(msg, parquet_key);
+}
+
+threadlocal var t_err: [1024]u8 = undefined;
+
+fn runText(conn: c.duckdb_connection, sql: []const u8) ?[]const u8 {
+    const z = std.fmt.allocPrintSentinel(gpa, "{s}", .{sql}, 0) catch return "out of memory";
+    defer {
+        std.crypto.secureZero(u8, z);
+        gpa.free(z);
+    }
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_query(conn, z.ptr, &r) == c.DuckDBSuccess) return null;
+    const e = c.duckdb_result_error(&r);
+    if (e == null) return "DuckDB error";
+    const msg = std.mem.span(e);
+    if (hasKeyMaterial(msg)) return "DuckDB error (text withheld because it contains key material)";
+    const n = @min(msg.len, t_err.len);
+    @memcpy(t_err[0..n], msg[0..n]);
+    return t_err[0..n];
+}
+
+threadlocal var t_attach: [512]u8 = undefined;
+
+pub fn attachFile(conn: c.duckdb_connection, path: []const u8, alias: []const u8, read_only: bool) ?[]const u8 {
+    const esc = std.mem.replaceOwned(u8, gpa, path, "'", "''") catch return "out of memory";
+    defer gpa.free(esc);
+    if (enc_key.len > 0) {
+        const sql = std.fmt.allocPrint(gpa, "ATTACH '{s}' AS {s} (ENCRYPTION_KEY '{s}'{s})", .{ esc, alias, enc_key, if (read_only) ", READ_ONLY" else "" }) catch return "out of memory";
+        defer {
+            std.crypto.secureZero(u8, sql);
+            gpa.free(sql);
+        }
+        const e = runText(conn, sql) orelse return null;
+        if (std.mem.indexOf(u8, e, plaintext_marker) == null) {
+            std.debug.print("duck: cannot attach {s}: {s}\n", .{ path, e });
+            return std.fmt.bufPrint(&t_attach, "cannot attach {s}: wrong encryption key or not a DuckDB file", .{path}) catch "cannot attach the file: wrong encryption key or not a DuckDB file";
+        }
+    }
+    const sql = std.fmt.allocPrint(gpa, "ATTACH '{s}' AS {s}{s}", .{ esc, alias, if (read_only) " (READ_ONLY)" else "" }) catch return "out of memory";
+    defer gpa.free(sql);
+    return runText(conn, sql);
+}
+
+pub fn connectFile(db: c.duckdb_database, out_conn: *c.duckdb_connection) bool {
+    if (c.duckdb_connect(db, out_conn) != c.DuckDBSuccess) return false;
+    if (runText(out_conn.*, "USE " ++ file_alias)) |e| {
+        std.debug.print("duck: cannot select the database file: {s}\n", .{e});
+        c.duckdb_disconnect(out_conn);
+        return false;
+    }
+    return true;
+}
+
+fn addParquetKey(conn: c.duckdb_connection) ?[]const u8 {
+    if (parquet_key.len == 0) return null;
+    const sql = std.fmt.allocPrint(gpa, "PRAGMA add_parquet_key('{s}', '{s}')", .{ parquet_key_name, parquet_key }) catch return "out of memory";
+    defer gpa.free(sql);
+    return runText(conn, sql);
+}
+
 pub fn openDuck(path: []const u8, memory: [:0]const u8, threads: [:0]const u8, read_only: bool, out: *c.duckdb_database) bool {
+    const is_file = !std.mem.eql(u8, path, ":memory:");
     var cfg: c.duckdb_config = null;
     if (c.duckdb_create_config(&cfg) != c.DuckDBSuccess) return false;
     defer c.duckdb_destroy_config(&cfg);
-    _ = c.duckdb_set_config(cfg, "memory_limit", memory.ptr);
-    _ = c.duckdb_set_config(cfg, "threads", threads.ptr);
-    if (read_only) _ = c.duckdb_set_config(cfg, "access_mode", "READ_ONLY");
+    if (memory.len > 0) _ = c.duckdb_set_config(cfg, "memory_limit", memory.ptr);
+    if (threads.len > 0) _ = c.duckdb_set_config(cfg, "threads", threads.ptr);
+    const tmp = if (is_file)
+        std.fmt.allocPrintSentinel(gpa, "{s}.tmp", .{path}, 0) catch return false
+    else if (mem_temp_base.len > 0)
+        std.fmt.allocPrintSentinel(gpa, "{s}.m{d}.tmp", .{ mem_temp_base, mem_temp_seq.fetchAdd(1, .monotonic) }, 0) catch return false
+    else
+        null;
+    defer if (tmp) |t| gpa.free(t);
+    if (tmp) |t| _ = c.duckdb_set_config(cfg, "temp_directory", t.ptr);
+    if (enc_key.len > 0 and c.duckdb_set_config(cfg, "temp_file_encryption", "true") != c.DuckDBSuccess) {
+        std.debug.print("open error {s}: cannot enable temp_file_encryption\n", .{path});
+        return false;
+    }
     var err: [*c]u8 = null;
-    const zpath = zstr(path);
-    defer gpa.free(zpath);
-    const ok = c.duckdb_open_ext(zpath.ptr, out, cfg, &err) == c.DuckDBSuccess;
+    const ok = c.duckdb_open_ext(":memory:", out, cfg, &err) == c.DuckDBSuccess;
     if (err != null) {
         if (!ok) std.debug.print("open error {s}: {s}\n", .{ path, std.mem.span(err) });
         c.duckdb_free(err);
     }
-    return ok;
+    if (!ok) return false;
+    var conn: c.duckdb_connection = null;
+    if (c.duckdb_connect(out.*, &conn) != c.DuckDBSuccess) {
+        c.duckdb_close(out);
+        return false;
+    }
+    defer c.duckdb_disconnect(&conn);
+    const e = addParquetKey(conn) orelse if (is_file) attachFile(conn, path, file_alias, read_only) else null;
+    if (e) |msg| {
+        std.debug.print("open error {s}: {s}\n", .{ path, msg });
+        c.duckdb_disconnect(&conn);
+        c.duckdb_close(out);
+        return false;
+    }
+    return true;
 }
 
 pub fn fileExists(path: []const u8) bool {

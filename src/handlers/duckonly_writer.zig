@@ -239,7 +239,7 @@ pub fn handle(req: sqlendpoint.Request) bool {
 pub fn txnConn(parts: *PartTxns, ps: *PartSink) ?c.duckdb_connection {
     for (parts.list.items) |pt| if (pt.ps == ps) return pt.conn;
     var conn: c.duckdb_connection = null;
-    if (c.duckdb_connect(ps.database, &conn) != c.DuckDBSuccess) return null;
+    if (!partmanager.connectFile(ps.database, &conn)) return null;
     var r: c.duckdb_result = undefined;
     const ok = c.duckdb_query(conn, "BEGIN TRANSACTION", &r) == c.DuckDBSuccess;
     c.duckdb_destroy_result(&r);
@@ -709,7 +709,7 @@ fn stageSql(s: Stream, nsrc: usize, path: []const u8) ![]const u8 {
     const a = s.a;
     const qpath = try sqlString(a, path);
     const proj = try projSql(s, nsrc);
-    return std.fmt.allocPrint(a, "COPY (SELECT *, CAST({s} AS VARCHAR) AS {s} FROM ({s}) ORDER BY {s}) TO {s} (FORMAT parquet)", .{ qi(a, s.main_cols[s.key_idx].name), qi(a, stage_key), proj, qi(a, stage_key), qpath });
+    return std.fmt.allocPrint(a, "COPY (SELECT *, CAST({s} AS VARCHAR) AS {s} FROM ({s}) ORDER BY {s}) TO {s} (FORMAT parquet{s})", .{ qi(a, s.main_cols[s.key_idx].name), qi(a, stage_key), proj, qi(a, stage_key), qpath, partmanager.parquetWriteOpts() });
 }
 
 fn stageKeys(conn: c.duckdb_connection, src: []const u8, a: std.mem.Allocator) ?[][]const u8 {
@@ -797,7 +797,7 @@ fn streamCsv(s: Stream) bool {
         _ = std.c.unlink(path.ptr);
         const stage_q = stageSql(s, nsrc, path) catch return reject(out, "partition: out of memory");
         if (partread.execOn(s.conn, stage_q, a)) |e| return reject(out, e);
-        src = std.fmt.allocPrint(a, "read_parquet({s})", .{sqlString(a, path) catch return reject(out, "partition: out of memory")}) catch return reject(out, "partition: out of memory");
+        src = std.fmt.allocPrint(a, "read_parquet({s}{s})", .{ sqlString(a, path) catch return reject(out, "partition: out of memory"), partmanager.parquetReadOpts() }) catch return reject(out, "partition: out of memory");
         const nulls = scalarText(s.conn, std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ src, qi(a, stage_key) }) catch return reject(out, "partition: out of memory"), a) orelse return reject(out, "partition: cannot check the key column");
         if (!std.mem.eql(u8, nulls, "0")) return rejectFmt(out, "partition: rows have NULL {s}", .{kname});
         keys = stageKeys(s.conn, src, a) orelse return reject(out, "partition: cannot read the key list");
