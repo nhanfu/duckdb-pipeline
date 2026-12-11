@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const pm = @import("../common/partmanager.zig");
 const row_feed = @import("row_feed.zig");
+const os = @import("../common/os.zig");
 
 const gpa = pm.gpa;
 
@@ -26,14 +27,14 @@ pub const ParquetSink = struct {
 
     pub fn open(dir: []const u8, cols: []const Column) Error!*ParquetSink {
         const self = try gpa.create(ParquetSink);
-        self.* = .{ .path = std.fmt.allocPrintSentinel(gpa, "{s}/" ++ file_prefix ++ "{d}_{d}.parquet", .{ dir, std.c.getpid(), g_seq.fetchAdd(1, .monotonic) }, 0) catch {
+        self.* = .{ .path = std.fmt.allocPrintSentinel(gpa, "{s}/" ++ file_prefix ++ "{d}_{d}.parquet", .{ dir, os.getpid(), g_seq.fetchAdd(1, .monotonic) }, 0) catch {
             gpa.destroy(self);
             return error.OutOfMemory;
         } };
         errdefer self.destroy();
-        self.lock_fd = c.open(self.path.ptr, c.O_RDWR | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o600));
+        self.lock_fd = os.openLockFile(self.path.ptr, true);
         if (self.lock_fd < 0) return error.Feed;
-        if (c.flock(self.lock_fd, c.LOCK_EX | c.LOCK_NB) != 0) return error.Feed;
+        if (!os.tryLockExclusive(self.lock_fd)) return error.Feed;
         if (!pm.openDuck(":memory:", sink_memory_limit, sink_threads, false, &self.db)) return error.Feed;
         if (c.duckdb_connect(self.db, &self.conn) != c.DuckDBSuccess) return error.Feed;
         if (!row_feed.register(self.conn)) return error.Feed;
@@ -70,8 +71,12 @@ pub const ParquetSink = struct {
         if (self.feed) |f| f.destroy();
         if (self.conn != null) c.duckdb_disconnect(&self.conn);
         if (self.db != null) c.duckdb_close(&self.db);
-        _ = std.c.unlink(self.path.ptr);
-        if (self.lock_fd >= 0) _ = c.close(self.lock_fd);
+        if (os.windows and self.lock_fd >= 0) {
+            os.closeFd(self.lock_fd);
+            self.lock_fd = -1;
+        }
+        _ = os.unlink(self.path.ptr);
+        if (self.lock_fd >= 0) os.closeFd(self.lock_fd);
         gpa.free(self.path);
         gpa.destroy(self);
     }
@@ -83,10 +88,10 @@ fn leftoverName(name: []const u8) bool {
 }
 
 fn inUse(path: [:0]const u8) bool {
-    const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+    const fd = os.openLockFile(path.ptr, false);
     if (fd < 0) return false;
-    defer _ = c.close(fd);
-    return c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0;
+    defer os.closeFd(fd);
+    return !os.tryLockExclusive(fd);
 }
 
 pub fn removeLeftovers(dir: []const u8) usize {
@@ -101,7 +106,7 @@ pub fn removeLeftovers(dir: []const u8) usize {
         const full = std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, name }, 0) catch continue;
         defer gpa.free(full);
         if (inUse(full)) continue;
-        if (std.c.unlink(full.ptr) == 0) removed += 1;
+        if (os.unlink(full.ptr) == 0) removed += 1;
     }
     return removed;
 }

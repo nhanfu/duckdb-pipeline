@@ -1,6 +1,7 @@
 const std = @import("std");
 const c = @import("c");
 const dblock = @import("../common/dblock.zig");
+const os = @import("../common/os.zig");
 const sqllex = @import("../common/sqllex.zig");
 const partsink = @import("../sink/partsink.zig");
 const partmanager = @import("../common/partmanager.zig");
@@ -661,7 +662,7 @@ pub fn sqlString(a: std.mem.Allocator, s: []const u8) ![]const u8 {
 }
 
 fn stagePath(a: std.mem.Allocator, dir: []const u8) ![:0]const u8 {
-    return std.fmt.allocPrintSentinel(a, "{s}/duck_stage_{d}.parquet", .{ dir, std.c.getpid() }, 0);
+    return std.fmt.allocPrintSentinel(a, "{s}/duck_stage_{d}.parquet", .{ dir, os.getpid() }, 0);
 }
 
 fn projSql(s: Stream, nsrc: usize) ![]const u8 {
@@ -784,7 +785,7 @@ fn streamCsv(s: Stream) bool {
     var keys: [][]const u8 = undefined;
     var path: [:0]const u8 = "";
     defer if (path.len > 0) {
-        _ = std.c.unlink(path.ptr);
+        _ = os.unlink(path.ptr);
     };
     var single = false;
     if (singleKey(s, nsrc)) |one| {
@@ -794,7 +795,7 @@ fn streamCsv(s: Stream) bool {
         keys[0] = one;
     } else {
         path = stagePath(a, s.repl.db_dir) catch return reject(out, "partition: out of memory");
-        _ = std.c.unlink(path.ptr);
+        _ = os.unlink(path.ptr);
         const stage_q = stageSql(s, nsrc, path) catch return reject(out, "partition: out of memory");
         if (partread.execOn(s.conn, stage_q, a)) |e| return reject(out, e);
         src = std.fmt.allocPrint(a, "read_parquet({s}{s})", .{ sqlString(a, path) catch return reject(out, "partition: out of memory"), partmanager.parquetReadOpts() }) catch return reject(out, "partition: out of memory");

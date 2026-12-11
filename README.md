@@ -35,6 +35,26 @@ Install it into PostgreSQL:
 sudo install -m 755 zig-out/lib/libduck.so /usr/lib/postgresql/16/lib/duck.so
 ```
 
+### Windows (experimental, cross-compiled)
+
+`duck.dll` can be cross-compiled for 64-bit Windows against a MinGW-built PostgreSQL (for example the MSYS2 `ucrt64` packages `postgresql`, `gettext-runtime` and `openssl`, which provide the headers, `libpostgres.a` and `libpq.dll.a`) and the DuckDB Windows release (`duckdb.h`, `duckdb.lib`, `duckdb.dll`):
+
+```sh
+zig build ext -Dtarget=x86_64-windows-gnu \
+  -Dduckdb_dir=<libduckdb-windows-amd64> \
+  -Dpq_include=<ucrt64>/include \
+  -Dpg_include=<ucrt64>/include/postgresql/server \
+  -Dpg_lib=<ucrt64>/lib
+```
+
+The output is `zig-out/bin/duck.dll`. `zig build check-windows` only cross-compiles the Zig library and needs none of the Windows files.
+
+Limitations on Windows:
+
+- The SQL endpoint is not started. Its only access control on Linux is the peer uid check (`SO_PEERCRED`), and Windows has no way to identify the peer of a Unix socket, so the worker logs `SQL endpoint not started` and every statement that duck would route to DuckDB (reads under `duck.database`, `duck.duckdb_only` writes, DuckDB-only tables, COPY into DuckDB) fails with `the SQL endpoint is not supported on Windows`. Replication from PostgreSQL into DuckDB still runs.
+- PostgreSQL built with MSVC (the EDB installers) is not supported: an extension built with MinGW uses a different `setjmp`/`longjmp` than an MSVC server, which breaks `PG_TRY` and error handling.
+- The build has only been cross-compiled; it has not been run on Windows, and the e2e tests run on Linux only.
+
 ## PostgreSQL configuration
 
 Add to `postgresql.conf` (see `duck.example.conf` for the full sample):

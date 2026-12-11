@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const partmanager = @import("partmanager.zig");
 const sqllex = @import("sqllex.zig");
+const os = @import("os.zig");
 const handlers = @import("../handlers/handlers.zig");
 const parquet_sink = @import("../sink/parquet_sink.zig");
 const row_feed = @import("../sink/row_feed.zig");
@@ -42,9 +43,87 @@ fn prepareCopy(cfg: Config) void {
     if (!row_feed.register(conn)) std.debug.print("duck: cannot register the COPY stream table function; COPY into DuckDB tables will fail\n", .{});
 }
 
+var g_pipe_name: ?[:0]u8 = null;
+var g_pending: c.HANDLE = null;
+var g_stopping = false;
+
+fn startPipe(cfg: Config) bool {
+    const name = os.pipeName(gpa, cfg.path) catch return refuse("out of memory");
+    const h = os.pipeCreate(name, true);
+    if (h == c.INVALID_HANDLE_VALUE) {
+        gpa.free(name);
+        return refuse("cannot create the named pipe; another process may own that name");
+    }
+    g_pipe_name = name;
+    g_pending = h;
+    g_stopping = false;
+    var tid: c.pthread_t = undefined;
+    if (c.pthread_create(&tid, null, pipeAcceptLoop, null) != 0) {
+        stopPipe();
+        return refuse("cannot create the listener thread");
+    }
+    _ = c.pthread_detach(tid);
+    return true;
+}
+
+fn stopPipe() void {
+    g_stopping = true;
+    if (g_pending != null) {
+        os.closeHandle(g_pending);
+        g_pending = null;
+    }
+    if (g_pipe_name) |n| gpa.free(n);
+    g_pipe_name = null;
+}
+
+fn pipeAcceptLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    _ = arg;
+    while (!g_stopping) {
+        const cur = g_pending;
+        if (cur == null) break;
+        const connected = os.pipeConnect(cur);
+        if (g_stopping) break;
+        var next: c.HANDLE = c.INVALID_HANDLE_VALUE;
+        while (next == c.INVALID_HANDLE_VALUE and !g_stopping) {
+            next = os.pipeCreate(g_pipe_name.?, false);
+            if (next == c.INVALID_HANDLE_VALUE) pause(100);
+        }
+        if (g_stopping) {
+            os.closeHandle(next);
+            break;
+        }
+        g_pending = next;
+        if (!connected) {
+            os.closeHandle(cur);
+            continue;
+        }
+        if (!os.pipeClientIsOwner(cur)) {
+            std.debug.print("duck: SQL endpoint refused a connection from another Windows user\n", .{});
+            _ = c.DisconnectNamedPipe(cur);
+            os.closeHandle(cur);
+            continue;
+        }
+        const fd = os.handleToFd(cur);
+        if (fd < 0) {
+            os.closeHandle(cur);
+            continue;
+        }
+        var tid: c.pthread_t = undefined;
+        if (c.pthread_create(&tid, null, clientMain, @ptrFromInt(@as(usize, @intCast(fd)))) != 0) {
+            std.debug.print("duck: SQL endpoint cannot start a session thread\n", .{});
+            _ = sendFrame(fd, 'E', "the SQL endpoint cannot start a session thread");
+            os.closeFd(fd);
+            continue;
+        }
+        _ = c.pthread_detach(tid);
+    }
+    return null;
+}
+
 pub fn start(cfg: Config) bool {
     g_db = cfg.db;
     prepareCopy(cfg);
+    if (os.windows) return startPipe(cfg);
     const lfd = c.socket(c.AF_UNIX, c.SOCK_STREAM, 0);
     if (lfd < 0) return refuse("cannot create socket");
     var addr = std.mem.zeroes(std.c.sockaddr.un);
@@ -97,6 +176,7 @@ pub fn start(cfg: Config) bool {
 }
 
 pub fn stop() void {
+    if (os.windows) return stopPipe();
     if (g_lfd >= 0) _ = c.close(g_lfd);
     g_lfd = -1;
     if (g_path) |p| {
@@ -157,7 +237,7 @@ fn acceptLoop(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
 fn readAll(fd: c_int, buf: []u8) bool {
     var off: usize = 0;
     while (off < buf.len) {
-        const n = c.recv(fd, @ptrCast(buf.ptr + off), buf.len - off, 0);
+        const n = os.connRead(fd, buf[off..]);
         if (n < 0 and interrupted()) continue;
         if (n <= 0) return false;
         off += @intCast(n);
@@ -168,7 +248,7 @@ fn readAll(fd: c_int, buf: []u8) bool {
 pub fn writeAll(fd: c_int, buf: []const u8) bool {
     var off: usize = 0;
     while (off < buf.len) {
-        const n = c.send(fd, @ptrCast(buf.ptr + off), buf.len - off, c.MSG_NOSIGNAL);
+        const n = os.connWrite(fd, buf[off..]);
         if (n < 0 and interrupted()) continue;
         if (n <= 0) return false;
         off += @intCast(n);
@@ -221,7 +301,7 @@ fn recvFrame(fd: c_int, a: std.mem.Allocator) !struct { kind: u8, payload: []u8 
 
 fn clientMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     const fd: c_int = @intCast(@intFromPtr(arg));
-    defer _ = c.close(fd);
+    defer os.closeFd(fd);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var sess: Session = .{ .conn = undefined };
