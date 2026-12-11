@@ -65,6 +65,17 @@ pub fn mentions(repl: *partmanager.Ctx, sql: []const u8) bool {
     return false;
 }
 
+pub fn mentionsOnlyOff(repl: *partmanager.Ctx, sql: []const u8) bool {
+    var lx: sqllex.Lexer = .{ .sql = sql };
+    while (lx.next()) |tok| {
+        if (!tok.word) continue;
+        for (repl.main.tables) |t| {
+            if (t.read_part != null and !t.only and sqllex.identIs(tok, t.name)) return true;
+        }
+    }
+    return false;
+}
+
 pub fn refsPartition(repl: *partmanager.Ctx, sql: []const u8) bool {
     for (repl.main.tables) |t| {
         if (t.read_part != null and sqllex.tableRef(sql, t.name)) return true;

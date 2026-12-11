@@ -26,13 +26,14 @@ pub fn serve(fd: c_int, conn: c.duckdb_connection, sql: []const u8, a: std.mem.A
     const out: sqlendpoint.Out = .{ .fd = fd, .buf = &buf, .a = a };
     const seen = partmanager.g_ctx orelse return null;
     if (!partread.mentions(seen, sql)) return null;
-    dblock.lock();
+    const locked = partread.mentionsOnlyOff(seen, sql);
+    if (locked) dblock.lock();
     const handled = blk: {
         const ctx = partmanager.g_ctx orelse break :blk false;
         if (!partread.mentions(ctx, sql)) break :blk false;
         break :blk route(.{ .out = out, .conn = conn, .sql = sql, .a = a, .in_txn = in_txn, .ctx = ctx, .parts = parts });
     };
-    dblock.unlock();
+    if (locked) dblock.unlock();
     if (!handled) return null;
     return sqlendpoint.writeAll(fd, buf.items);
 }

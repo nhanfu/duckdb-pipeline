@@ -6,6 +6,8 @@ const handlers = @import("../handlers/handlers.zig");
 
 const gpa = std.heap.c_allocator;
 
+const max_frame: u32 = 256 * 1024 * 1024;
+
 var g_db: c.duckdb_database = null;
 var g_token: []const u8 = "";
 
@@ -143,7 +145,7 @@ fn recvFrame(fd: c_int, a: std.mem.Allocator) !struct { kind: u8, payload: []u8 
     var hdr: [5]u8 = undefined;
     if (!readAll(fd, &hdr)) return error.Closed;
     const len = std.mem.readInt(u32, hdr[1..5], .big);
-    if (len > 16 * 1024 * 1024) return error.TooLarge;
+    if (len > max_frame) return error.TooLarge;
     const payload = try a.alloc(u8, len);
     if (!readAll(fd, payload)) return error.Closed;
     return .{ .kind = hdr[0], .payload = payload };
@@ -308,6 +310,18 @@ pub fn dmlTag(buf: []u8, w: []const u8, n: u64) []const u8 {
     return std.fmt.bufPrint(buf, "DELETE {d}", .{n}) catch "DELETE";
 }
 
+fn longNameError(out: Out, r: *c.duckdb_result) bool {
+    const ncols = c.duckdb_column_count(r);
+    var i: c.idx_t = 0;
+    while (i < ncols) : (i += 1) {
+        if (std.mem.span(c.duckdb_column_name(r, i)).len > std.math.maxInt(u16)) {
+            _ = out.frame('E', "column name is longer than 65535 bytes; use an alias for the expression");
+            return true;
+        }
+    }
+    return false;
+}
+
 fn timestamptzError(out: Out, r: *c.duckdb_result) bool {
     if (!hasTimestamptz(r)) return false;
     _ = out.frame('E', "TIMESTAMPTZ columns are not supported through the endpoint yet; use epoch_us(column) or CAST to TIMESTAMP");
@@ -315,14 +329,14 @@ fn timestamptzError(out: Out, r: *c.duckdb_result) bool {
 }
 
 pub fn sendRowsTag(out: Out, r: *c.duckdb_result, tag: []const u8) bool {
-    if (timestamptzError(out, r)) return true;
+    if (timestamptzError(out, r) or longNameError(out, r)) return true;
     if (!sendHeader(out, r)) return false;
     if (!sendRowFrames(out, r)) return false;
     return out.frame('C', tag);
 }
 
 pub fn sendRows(out: Out, r: *c.duckdb_result) bool {
-    if (timestamptzError(out, r)) return true;
+    if (timestamptzError(out, r) or longNameError(out, r)) return true;
     var tag_buf: [64]u8 = undefined;
     const tag = std.fmt.bufPrint(&tag_buf, "SELECT {d}", .{c.duckdb_row_count(r)}) catch "SELECT";
     if (!sendHeader(out, r)) return false;

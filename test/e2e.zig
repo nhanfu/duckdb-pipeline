@@ -36,6 +36,7 @@ test {
     _ = @import("e2e/partition_write.zig");
     _ = @import("e2e/partition_sql_write.zig");
     _ = @import("e2e/copy_partition.zig");
+    _ = @import("e2e/copy_partition_batches.zig");
     _ = @import("e2e/copy_csv_duckdb_only.zig");
     _ = @import("e2e/copy_binary_duckdb_only.zig");
     _ = @import("e2e/copy_csv_bad_row.zig");
@@ -49,6 +50,7 @@ test {
     _ = @import("e2e/partition_three_tables.zig");
     _ = @import("e2e/partition_keyless.zig");
     _ = @import("e2e/duckonly_bind_params.zig");
+    _ = @import("e2e/duckonly_large_statement.zig");
     _ = @import("e2e/endpoint_concurrent_sessions.zig");
     _ = @import("e2e/duckonly_returning.zig");
     _ = @import("e2e/partition_txn_dml.zig");
