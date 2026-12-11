@@ -23,6 +23,7 @@ pub export fn duck_replicator_run(
     duckdb_only: c_int,
     enc_key: ?[*:0]const u8,
     delay_stream: c_int,
+    memory_budget: u64,
 ) c_int {
     handlers.run(.{
         .conn = span(conn),
@@ -38,6 +39,7 @@ pub export fn duck_replicator_run(
         .duckdb_only = duckdb_only != 0,
         .enc_key = if (enc_key) |p| span(p) else "",
         .delay_stream = delay_stream != 0,
+        .memory_budget = memory_budget,
     }) catch return 1;
     return 0;
 }

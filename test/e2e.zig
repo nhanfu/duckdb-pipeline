@@ -35,6 +35,7 @@ test {
     _ = @import("e2e/partition_read.zig");
     _ = @import("e2e/partition_multi_key_read.zig");
     _ = @import("e2e/endpoint_socket_limits.zig");
+    _ = @import("e2e/memory_budget.zig");
     _ = @import("e2e/partition_write.zig");
     _ = @import("e2e/partition_sql_write.zig");
     _ = @import("e2e/copy_partition.zig");

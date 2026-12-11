@@ -175,6 +175,20 @@ fn addParquetKey(conn: c.duckdb_connection) ?[]const u8 {
     return runText(conn, sql);
 }
 
+var limit_buf: [32]u8 = undefined;
+var limit_text: [:0]const u8 = "256MB";
+
+pub fn instanceLimit() [:0]const u8 {
+    return limit_text;
+}
+
+pub fn configureMemory(budget: u64, slots: u64) void {
+    const per = @max(budget / @max(slots, 1), 64 * 1024 * 1024);
+    const text = std.fmt.bufPrint(limit_buf[0 .. limit_buf.len - 1], "{d}MB", .{per / (1024 * 1024)}) catch return;
+    limit_buf[text.len] = 0;
+    limit_text = limit_buf[0..text.len :0];
+}
+
 pub fn openDuck(path: []const u8, memory: [:0]const u8, threads: [:0]const u8, read_only: bool, out: *c.duckdb_database) bool {
     const is_file = !std.mem.eql(u8, path, ":memory:");
     var cfg: c.duckdb_config = null;

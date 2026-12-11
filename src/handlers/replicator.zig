@@ -11,8 +11,8 @@ const retry_seconds: u32 = 5;
 
 const partsink = @import("../sink/partsink.zig");
 const partmanager = @import("../common/partmanager.zig");
+const duckonly_writer = @import("duckonly_writer.zig");
 const pg_epoch_us = partsink.pg_epoch_us;
-const part_memory_limit = partsink.part_memory_limit;
 const part_threads = partsink.part_threads;
 const freeRow = partmanager.freeRow;
 const gpa = partmanager.gpa;
@@ -750,6 +750,7 @@ pub const Config = struct {
     duckdb_only: bool = false,
     enc_key: []const u8 = "",
     delay_stream: bool = false,
+    memory_budget: u64 = 0,
 };
 
 fn sleepUnlessStopped(cfg: Config, seconds: u32) void {
@@ -766,13 +767,18 @@ pub fn run(cfg: Config) !void {
     if (cfg.enc_key.len > 0 and !partmanager.setKey(cfg.enc_key)) return fail("the encryption key is not 64 hex characters");
     partmanager.mem_temp_base = cfg.db_path;
     var db: c.duckdb_database = undefined;
-    if (!openDuck(cfg.db_path, "", "", false, &db)) return fail("cannot open the duckdb file");
+    const parts = try parsePartitions(cfg.partitions_spec);
+    var slots: u64 = 3;
+    for (parts) |p| slots += @as(u64, p.max_open);
+    if (parts.len > 0) slots += @as(u64, duckonly_writer.bulk_workers);
+    partmanager.configureMemory(cfg.memory_budget, slots);
+    if (!openDuck(cfg.db_path, partmanager.instanceLimit(), "", false, &db)) return fail("cannot open the duckdb file");
     var dbc: c.duckdb_connection = undefined;
     if (!partmanager.connectFile(db, &dbc)) return fail("cannot connect to duckdb");
     const db_dir = std.fs.path.dirname(cfg.db_path) orelse ".";
     var repl = Repl{
         .main = .{ .db = dbc, .tables = try parseTables(cfg.tables_spec, cfg.duckdb_only) },
-        .parts = try parsePartitions(cfg.partitions_spec),
+        .parts = parts,
         .db_dir = db_dir,
         .main_path = try std.fs.path.join(gpa, &.{ db_dir, std.fs.path.basename(cfg.db_path) }),
         .group_max = cfg.group_max,

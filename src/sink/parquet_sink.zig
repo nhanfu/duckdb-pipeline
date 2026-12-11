@@ -6,7 +6,6 @@ const row_feed = @import("row_feed.zig");
 const gpa = pm.gpa;
 
 pub const row_group_rows: usize = 10000;
-const sink_memory_limit = "128MB";
 const sink_threads = "1";
 const file_prefix = "duck_copy_";
 
@@ -34,7 +33,7 @@ pub const ParquetSink = struct {
         self.lock_fd = c.open(self.path.ptr, c.O_RDWR | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o600));
         if (self.lock_fd < 0) return error.Feed;
         if (c.flock(self.lock_fd, c.LOCK_EX | c.LOCK_NB) != 0) return error.Feed;
-        if (!pm.openDuck(":memory:", sink_memory_limit, sink_threads, false, &self.db)) return error.Feed;
+        if (!pm.openDuck(":memory:", pm.instanceLimit(), sink_threads, false, &self.db)) return error.Feed;
         if (c.duckdb_connect(self.db, &self.conn) != c.DuckDBSuccess) return error.Feed;
         if (!row_feed.register(self.conn)) return error.Feed;
         const feed = try row_feed.Feed.create(cols);

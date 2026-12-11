@@ -680,7 +680,7 @@ fn load(out: Out, conn: c.duckdb_connection, cp: *CopyIn, path: []const u8, tota
     const ddl = dw.mainDdl(conn, cp.table, a);
     const workers = @max(1, @min(keys.len, dw.bulk_workers));
     const threads: usize = @min(dw.bulk_max_threads, @max(2, dw.bulk_total_threads / workers));
-    const memory: []const u8 = if (workers == 1) "2GB" else "1GB";
+    const memory: []const u8 = partmanager.instanceLimit();
     var opened: std.ArrayList(*PartSink) = .empty;
     var jobs: std.ArrayList(dw.InsertJob) = .empty;
     var failed: ?[]const u8 = null;

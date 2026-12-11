@@ -6,7 +6,6 @@ const sqllex = @import("../common/sqllex.zig");
 
 const Value = std.json.Value;
 
-const read_memory_limit = "1GB";
 const read_threads = "2";
 const max_keys: usize = 64;
 
@@ -312,7 +311,7 @@ fn scratchPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, pi: usize, keys: []
         }
     }
     var db: c.duckdb_database = null;
-    if (!partmanager.openDuck(":memory:", read_memory_limit, read_threads, false, &db)) return reject(out, "partition: cannot open the temporary DuckDB for reading");
+    if (!partmanager.openDuck(":memory:", partmanager.instanceLimit(), read_threads, false, &db)) return reject(out, "partition: cannot open the temporary DuckDB for reading");
     defer c.duckdb_close(&db);
     var sc: c.duckdb_connection = null;
     if (c.duckdb_connect(db, &sc) != c.DuckDBSuccess) return reject(out, "partition: cannot connect to the temporary DuckDB");

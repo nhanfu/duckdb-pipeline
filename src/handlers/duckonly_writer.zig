@@ -763,7 +763,8 @@ pub fn runInserts(jobs: []InsertJob) void {
 }
 
 pub fn restoreLimits(ps: *PartSink) void {
-    _ = partread.execOn(ps.sink.db, "SET threads = " ++ partsink.part_threads ++ "; SET memory_limit = '" ++ partsink.part_memory_limit ++ "'", std.heap.c_allocator);
+    const q = std.fmt.allocPrint(std.heap.c_allocator, "SET threads = {s}; SET memory_limit = '{s}'", .{ partsink.part_threads, partmanager.instanceLimit() }) catch return;
+    _ = partread.execOn(ps.sink.db, q, std.heap.c_allocator);
 }
 
 fn streamCsv(s: Stream) bool {
@@ -815,7 +816,7 @@ fn streamCsv(s: Stream) bool {
 
     const workers = @min(keys.len, bulk_workers);
     const bulk_threads: usize = @min(bulk_max_threads, @max(2, bulk_total_threads / workers));
-    const bulk_memory: []const u8 = if (workers == 1) "2GB" else "1GB";
+    const bulk_memory: []const u8 = partmanager.instanceLimit();
     var opened: std.ArrayList(*PartSink) = .empty;
     var jobs: std.ArrayList(InsertJob) = .empty;
     var failed: ?[]const u8 = null;

@@ -30,6 +30,83 @@ static int duck_group_rows = 1000000;
 static char *duck_databases_file = NULL;
 static char *duck_removed_sql_listen = NULL;
 static char *duck_removed_token_file = NULL;
+static char *duck_memory_limit = NULL;
+
+#ifdef WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+static bool duck_physical_memory(uint64 *out)
+{
+#ifdef WIN32
+	MEMORYSTATUSEX ms;
+
+	ms.dwLength = sizeof ms;
+	if (!GlobalMemoryStatusEx(&ms))
+		return false;
+	*out = (uint64) ms.ullTotalPhys;
+	return true;
+#else
+	long pages = sysconf(_SC_PHYS_PAGES);
+	long size = sysconf(_SC_PAGESIZE);
+
+	if (pages <= 0 || size <= 0)
+		return false;
+	*out = (uint64) pages * (uint64) size;
+	return true;
+#endif
+}
+
+static bool duck_memory_bytes(const char *s, uint64 *out)
+{
+	char *end;
+	unsigned long long n;
+	uint64 mul;
+	uint64 total;
+
+	if (s == NULL || *s == '\0')
+		return false;
+	n = strtoull(s, &end, 10);
+	if (end == s || n == 0)
+		return false;
+	if (strcmp(end, "%") == 0)
+	{
+		if (n > 100)
+			return false;
+		if (!duck_physical_memory(&total))
+			return false;
+		*out = total / 100 * n;
+		return true;
+	}
+	if (pg_strcasecmp(end, "KB") == 0)
+		mul = 1024ULL;
+	else if (pg_strcasecmp(end, "MB") == 0)
+		mul = 1024ULL * 1024;
+	else if (pg_strcasecmp(end, "GB") == 0)
+		mul = 1024ULL * 1024 * 1024;
+	else if (pg_strcasecmp(end, "TB") == 0)
+		mul = 1024ULL * 1024 * 1024 * 1024;
+	else
+		return false;
+	if (n > UINT64_MAX / mul)
+		return false;
+	*out = (uint64) n * mul;
+	return true;
+}
+
+static bool check_memory_limit(char **newval, void **extra, GucSource source)
+{
+	uint64 bytes;
+
+	if (!duck_memory_bytes(*newval, &bytes))
+	{
+		GUC_check_errdetail("duck.memory_limit must be N%% (1-100) of server memory, or N followed by KB, MB, GB or TB");
+		return false;
+	}
+	return true;
+}
 
 static char *duck_data_dir = NULL;
 
@@ -42,7 +119,7 @@ static int duck_nbindings = 0;
 
 static volatile sig_atomic_t duck_stop = 0;
 
-extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *partitions, const char *bindings, const char *db_path, int group_rows, int duckdb_only, const char *enc_key, int delay_stream);
+extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *partitions, const char *bindings, const char *db_path, int group_rows, int duckdb_only, const char *enc_key, int delay_stream, uint64 memory_budget);
 
 static char *duck_partition_spec(const char *db)
 {
@@ -697,8 +774,15 @@ void duck_worker_main(Datum arg)
 		proc_exit(1);
 	}
 
+	uint64 budget = 0;
+
 	elog(LOG, "duck: replicator starting");
-	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, duck_group_rows, (d != NULL ? d->only : (duck_duckdb_only && duck_conninfo_in_scope(conninfo))) ? 1 : 0, enc_key, tries > 0 ? 1 : 0);
+
+	if (!duck_memory_bytes(duck_memory_limit, &budget))
+		elog(ERROR, "duck: cannot determine the memory budget from duck.memory_limit");
+	if (duck_ndbs > 1)
+		budget /= (uint64) duck_ndbs;
+	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, duck_group_rows, (d != NULL ? d->only : (duck_duckdb_only && duck_conninfo_in_scope(conninfo))) ? 1 : 0, enc_key, tries > 0 ? 1 : 0, budget);
 	elog(LOG, "duck: replicator stopped, code %d", rc);
 	proc_exit(rc == 0 ? 0 : 1);
 }
@@ -738,6 +822,7 @@ void _PG_init(void)
 	DefineCustomStringVariable("duck.tables", "Tables and writers, as name:writer,... (writer: appender; sql when duck.duckdb_only = on)", NULL, &duck_tables, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.database_file", "Local DuckDB file (absolute path)", NULL, &duck_database_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.group_rows", "Maximum changes per DuckDB transaction while streaming", NULL, &duck_group_rows, 1000000, 1, INT_MAX, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.memory_limit", "DuckDB memory: N% of server memory (default 20%), or N with KB, MB, GB or TB; divided among the DuckDB files a worker opens", NULL, &duck_memory_limit, "20%", PGC_POSTMASTER, 0, check_memory_limit, NULL, NULL);
 	DefineCustomStringVariable("duck.databases_file", "Configuration file for several databases, one per line: db=<name> tables=<table:writer,...> only=on|off; table db=<name> name=<table> only=on makes one table DuckDB-only", NULL, &duck_databases_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.data_dir", "Directory holding the DuckDB file of each database (duck.databases_file)", NULL, &duck_data_dir, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 

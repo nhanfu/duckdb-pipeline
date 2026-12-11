@@ -34,8 +34,6 @@ pub const batch_flush_rows: usize = 10000;
 
 pub const pg_epoch_us: i64 = 946684800 * 1_000_000;
 
-pub const part_memory_limit = "256MB";
-
 pub const part_threads = "1";
 
 pub fn keyIndex(cols: []const pgo.Column, name: []const u8) ?usize {
@@ -643,7 +641,7 @@ pub fn keyText(kind: Kind, v: pgo.Value, buf: []u8) ![]const u8 {
 fn openPartDb(ps: *PartSink) !void {
     ps.database = null;
     ps.sink.db = null;
-    if (!openDuck(ps.path, part_memory_limit, part_threads, false, &ps.database)) return fail("cannot open the partition file");
+    if (!openDuck(ps.path, pm.instanceLimit(), part_threads, false, &ps.database)) return fail("cannot open the partition file");
     if (!pm.connectFile(ps.database, &ps.sink.db)) {
         c.duckdb_close(&ps.database);
         return fail("cannot connect to the partition file");
@@ -831,7 +829,7 @@ pub fn listPartFiles(conn: c.duckdb_connection, cfg: PartCfg, db_dir: []const u8
 
 pub fn ownedBy(path: []const u8, name: []const u8, key: []const u8) bool {
     var db: c.duckdb_database = null;
-    if (!openDuck(path, part_memory_limit, part_threads, true, &db)) return false;
+    if (!openDuck(path, pm.instanceLimit(), part_threads, true, &db)) return false;
     defer c.duckdb_close(&db);
     var conn: c.duckdb_connection = null;
     if (!pm.connectFile(db, &conn)) return false;
