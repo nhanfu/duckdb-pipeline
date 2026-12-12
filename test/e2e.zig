@@ -79,4 +79,5 @@ test {
     _ = @import("e2e/partition_pg_key_types.zig");
     _ = @import("e2e/partition_pg_direct.zig");
     _ = @import("e2e/partition_commit_failure.zig");
+    _ = @import("e2e/partition_txn_reads.zig");
 }

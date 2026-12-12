@@ -8,6 +8,7 @@ const dblock = @import("../common/dblock.zig");
 const os = @import("../common/os.zig");
 const pgerr = @import("../common/pgerr.zig");
 const partbounds = @import("partbounds.zig");
+const writer = @import("duckonly_writer.zig");
 
 const Value = std.json.Value;
 
@@ -330,10 +331,102 @@ pub fn execOn(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) 
     return null;
 }
 
-fn fastPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, ps: *partmanager.PartSink, refs: []const usize, main_cols: []const []Col, sql: []const u8) bool {
-    var pc: c.duckdb_connection = null;
-    if (!partmanager.connectFile(ps.database, &pc)) return false;
-    defer c.duckdb_disconnect(&pc);
+pub const Streamed = struct {
+    stmt: c.duckdb_prepared_statement = null,
+    pend: c.duckdb_pending_result = null,
+    res: c.duckdb_result = undefined,
+    has_res: bool = false,
+
+    pub fn start(self: *Streamed, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) ?[]const u8 {
+        const z = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return "out of memory";
+        if (c.duckdb_prepare(conn, z.ptr, &self.stmt) != c.DuckDBSuccess) return a.dupe(u8, std.mem.span(c.duckdb_prepare_error(self.stmt))) catch "DuckDB error";
+        if (c.duckdb_pending_prepared_streaming(self.stmt, &self.pend) != c.DuckDBSuccess) return a.dupe(u8, std.mem.span(c.duckdb_pending_error(self.pend))) catch "DuckDB error";
+        self.has_res = true;
+        if (c.duckdb_execute_pending(self.pend, &self.res) != c.DuckDBSuccess) return a.dupe(u8, std.mem.span(c.duckdb_result_error(&self.res))) catch "DuckDB error";
+        return null;
+    }
+
+    pub fn failure(self: *Streamed, a: std.mem.Allocator) ?[]const u8 {
+        const e = c.duckdb_result_error(&self.res);
+        if (e == null) return null;
+        return a.dupe(u8, std.mem.span(e)) catch "DuckDB error";
+    }
+
+    pub fn deinit(self: *Streamed) void {
+        if (self.has_res) c.duckdb_destroy_result(&self.res);
+        c.duckdb_destroy_pending(&self.pend);
+        c.duckdb_destroy_prepare(&self.stmt);
+    }
+};
+
+fn copyTable(sc: c.duckdb_connection, src: c.duckdb_connection, schema: []const u8, table: []const u8, a: std.mem.Allocator, why: *[]const u8) ?[]Col {
+    const fc = columns(src, null, table, a) orelse {
+        why.* = "cannot read the column list";
+        return null;
+    };
+    if (fc.len == 0) return fc;
+    var ddl: std.ArrayList(u8) = .empty;
+    ddl.print(a, "CREATE SCHEMA IF NOT EXISTS {f}; CREATE TABLE {f}.{f}(", .{ qi(schema), qi(schema), qi(table) }) catch return null;
+    for (fc, 0..) |col, i| ddl.print(a, "{s}{f} {s}", .{ if (i > 0) ", " else "", qi(col.name), col.type_name }) catch return null;
+    ddl.append(a, ')') catch return null;
+    if (execOn(sc, ddl.items, a)) |e| {
+        why.* = e;
+        return null;
+    }
+    var st: Streamed = .{};
+    defer st.deinit();
+    if (st.start(src, std.fmt.allocPrint(a, "SELECT * FROM {f}", .{qi(table)}) catch return null, a)) |e| {
+        why.* = e;
+        return null;
+    }
+    const zs = std.fmt.allocPrintSentinel(a, "{s}", .{schema}, 0) catch return null;
+    const zt = std.fmt.allocPrintSentinel(a, "{s}", .{table}, 0) catch return null;
+    var app: c.duckdb_appender = null;
+    defer _ = c.duckdb_appender_destroy(&app);
+    if (c.duckdb_appender_create(sc, zs.ptr, zt.ptr, &app) != c.DuckDBSuccess) {
+        why.* = "cannot open the appender of the read copy";
+        return null;
+    }
+    while (true) {
+        var chunk = c.duckdb_fetch_chunk(st.res);
+        if (chunk == null) break;
+        defer c.duckdb_destroy_data_chunk(&chunk);
+        if (c.duckdb_append_data_chunk(app, chunk) != c.DuckDBSuccess) {
+            why.* = a.dupe(u8, std.mem.span(c.duckdb_appender_error(app))) catch "cannot copy the rows";
+            return null;
+        }
+    }
+    if (st.failure(a)) |e| {
+        why.* = e;
+        return null;
+    }
+    if (c.duckdb_appender_flush(app) != c.DuckDBSuccess) {
+        why.* = a.dupe(u8, std.mem.span(c.duckdb_appender_error(app))) catch "cannot copy the rows";
+        return null;
+    }
+    return fc;
+}
+
+const Held = struct { conn: c.duckdb_connection, own: bool };
+
+fn heldConn(req: sqlendpoint.Request, ps: *partmanager.PartSink) ?Held {
+    if (req.in_txn) if (writer.findTxn(req.parts, ps)) |tc| return .{ .conn = tc, .own = false };
+    var conn: c.duckdb_connection = null;
+    if (!partmanager.connectFile(ps.database, &conn)) return null;
+    return .{ .conn = conn, .own = true };
+}
+
+fn releaseHeld(h: *Held) void {
+    if (h.own) c.duckdb_disconnect(&h.conn);
+}
+
+fn fastPath(req: sqlendpoint.Request, ps: *partmanager.PartSink, refs: []const usize, main_cols: []const []Col) bool {
+    const out = req.out;
+    const repl = req.ctx;
+    const sql = req.sql;
+    var held = heldConn(req, ps) orelse return false;
+    defer releaseHeld(&held);
+    const pc = held.conn;
     for (refs, main_cols) |ti, mc| {
         const fc = columns(pc, null, repl.main.tables[ti].name, out.a) orelse return false;
         if (!sameNames(fc, mc)) return false;
@@ -341,13 +434,11 @@ fn fastPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, ps: *partmanager.PartS
     return runOn(out, pc, sql);
 }
 
-fn scratchPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, pi: usize, keys: []const []const u8, refs: []const usize, main_cols: []const []Col, sql: []const u8) bool {
+fn scratchPath(req: sqlendpoint.Request, pi: usize, keys: []const []const u8, refs: []const usize, main_cols: []const []Col) bool {
+    const out = req.out;
+    const repl = req.ctx;
+    const sql = req.sql;
     const a = out.a;
-    for (keys) |k| {
-        if (partmanager.findOpen(repl.open_parts, pi, k)) |ps| {
-            if (!partmanager.releaseIdle(repl.open_parts, ps)) return rejectFmt(out, "file {s} has an open write transaction", .{k});
-        }
-    }
     var db: c.duckdb_database = null;
     if (!partmanager.openDuck(":memory:", partmanager.instanceLimit(), read_threads, false, &db)) return reject(out, "partition: cannot open the temporary DuckDB for reading");
     defer c.duckdb_close(&db);
@@ -360,13 +451,24 @@ fn scratchPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, pi: usize, keys: []
     for (keys) |k| {
         const path = partmanager.partPath(repl.parts[pi], repl.db_dir, k) catch return reject(out, "partition: out of memory");
         defer std.heap.c_allocator.free(path);
-        if (!partmanager.fileExists(path)) continue;
         const alias = std.fmt.allocPrint(a, "p{d}", .{n}) catch return reject(out, "partition: out of memory");
-        if (partmanager.attachFile(sc, path, alias, true)) |e| return rejectFmt(out, "cannot open file {s}: {s}", .{ path, e });
+        var held: ?Held = null;
+        defer if (held) |*h| releaseHeld(h);
+        if (partmanager.findOpen(repl.open_parts, pi, k)) |ps| {
+            if (!partmanager.releaseIdle(repl.open_parts, ps)) held = heldConn(req, ps) orelse return rejectFmt(out, "cannot read file {s}", .{path});
+        }
+        if (held == null) {
+            if (!partmanager.fileExists(path)) continue;
+            if (partmanager.attachFile(sc, path, alias, true)) |e| return rejectFmt(out, "cannot open file {s}: {s}", .{ path, e });
+        }
         n += 1;
         for (refs, main_cols, views) |ti, mc, *v| {
             const name = repl.main.tables[ti].name;
-            const fc = columns(sc, alias, name, a) orelse return reject(out, "partition: cannot read the column list");
+            var why: []const u8 = "out of memory";
+            const fc = if (held) |h|
+                copyTable(sc, h.conn, alias, name, a, &why) orelse return rejectFmt(out, "cannot read file {s}: {s}", .{ path, why })
+            else
+                columns(sc, alias, name, a) orelse return reject(out, "partition: cannot read the column list");
             if (fc.len == 0) continue;
             if (v.items.len > 0) v.appendSlice(a, " UNION ALL ") catch return false;
             v.appendSlice(a, "SELECT ") catch return false;
@@ -377,7 +479,7 @@ fn scratchPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, pi: usize, keys: []
                 else
                     v.print(a, "NULL::{s} AS {f}", .{ col.type_name, qi(col.name) }) catch return false;
             }
-            v.print(a, " FROM {s}.main.{f}", .{ alias, qi(name) }) catch return false;
+            v.print(a, " FROM {s}{s}.{f}", .{ alias, if (held == null) ".main" else "", qi(name) }) catch return false;
         }
     }
     for (refs, main_cols, views) |ti, mc, *v| {
@@ -593,12 +695,21 @@ fn readNative(req: sqlendpoint.Request, text: []const u8) bool {
         var parent: std.ArrayList(u8) = .empty;
         for (t.leaves) |l| {
             if (!l.scan) continue;
-            if (!releaseLeaf(repl, pi, l.name)) return rejectFmt(out, "file {s} has an open write transaction", .{l.name});
             const path = partmanager.partPath(repl.parts[pi], repl.db_dir, l.name) catch return reject(out, "partition: out of memory");
             defer std.heap.c_allocator.free(path);
             var fc: ?[]Col = null;
             var src: []const u8 = "";
-            if (partmanager.fileExists(path)) {
+            if (!releaseLeaf(repl, pi, l.name)) {
+                const ps = partmanager.findOpen(repl.open_parts, pi, l.name).?;
+                var held = heldConn(req, ps) orelse return rejectFmt(out, "cannot read file {s}", .{path});
+                defer releaseHeld(&held);
+                const alias = std.fmt.allocPrint(a, "p{d}", .{n}) catch return reject(out, "partition: out of memory");
+                n += 1;
+                var why: []const u8 = "out of memory";
+                const cols = copyTable(sc, held.conn, alias, t.name, a, &why) orelse return rejectFmt(out, "cannot read file {s}: {s}", .{ path, why });
+                if (cols.len > 0) fc = cols;
+                src = std.fmt.allocPrint(a, "{s}.{f}", .{ alias, qi(t.name) }) catch return reject(out, "partition: out of memory");
+            } else if (partmanager.fileExists(path)) {
                 const alias = std.fmt.allocPrint(a, "p{d}", .{n}) catch return reject(out, "partition: out of memory");
                 if (partmanager.attachFile(sc, path, alias, true)) |e| return rejectFmt(out, "cannot open file {s}: {s}", .{ path, e });
                 n += 1;
@@ -714,8 +825,8 @@ pub fn read(req: sqlendpoint.Request, w: []const u8) bool {
     }
     if (st.keys.items.len == 1) {
         if (partmanager.findOpen(repl.open_parts, pi, st.keys.items[0])) |ps| {
-            if (!ps.in_group and fastPath(out, repl, ps, st.refs.items, main_cols, sql)) return true;
+            if (!ps.in_group and fastPath(req, ps, st.refs.items, main_cols)) return true;
         }
     }
-    return scratchPath(out, repl, pi, st.keys.items, st.refs.items, main_cols, sql);
+    return scratchPath(req, pi, st.keys.items, st.refs.items, main_cols);
 }
