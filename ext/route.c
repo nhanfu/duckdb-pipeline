@@ -987,6 +987,10 @@ static void check_partition_key(PartitionKey key, const char *relname)
 {
 	Oid coll = key->partcollation[0];
 
+	if (key->parttypid[0] == BPCHAROID)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: partitioned table \"%s\" cannot use a key of type character(n), whose trailing spaces DuckDB keeps; use varchar or text", relname)));
+	if (key->parttypid[0] == NUMERICOID && key->parttypmod[0] < 0)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: partitioned table \"%s\" needs a key of type numeric with a precision and scale, such as numeric(12, 4); an unconstrained numeric becomes DECIMAL(18,3) in DuckDB, which rounds the bounds", relname)));
 	if (!OidIsValid(coll))
 		return;
 	if (!get_collation_isdeterministic(coll))
