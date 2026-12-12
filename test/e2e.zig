@@ -80,4 +80,5 @@ test {
     _ = @import("e2e/partition_pg_direct.zig");
     _ = @import("e2e/partition_commit_failure.zig");
     _ = @import("e2e/partition_txn_reads.zig");
+    _ = @import("e2e/partition_large_read.zig");
 }

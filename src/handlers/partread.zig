@@ -288,34 +288,8 @@ fn hasCol(cols: []const Col, name: []const u8) bool {
     return false;
 }
 
-fn enumAsText(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) []const u8 {
-    const z = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return sql;
-    var stmt: c.duckdb_prepared_statement = null;
-    defer c.duckdb_destroy_prepare(&stmt);
-    if (c.duckdb_prepare(conn, z.ptr, &stmt) != c.DuckDBSuccess) return sql;
-    const n = c.duckdb_prepared_statement_column_count(stmt);
-    var any = false;
-    var q: std.ArrayList(u8) = .empty;
-    q.appendSlice(a, "SELECT ") catch return sql;
-    for (0..n) |i| {
-        const is_enum = c.duckdb_prepared_statement_column_type(stmt, i) == c.DUCKDB_TYPE_ENUM;
-        any = any or is_enum;
-        const name = std.mem.span(c.duckdb_prepared_statement_column_name(stmt, i));
-        const esc = std.mem.replaceOwned(u8, a, name, "\"", "\"\"") catch return sql;
-        q.print(a, "{s}{s}#{d}{s} AS \"{s}\"", .{ if (i > 0) ", " else "", if (is_enum) "CAST(" else "", i + 1, if (is_enum) " AS VARCHAR)" else "", esc }) catch return sql;
-    }
-    if (!any) return sql;
-    q.print(a, " FROM ({s}) AS __duck_q", .{sql}) catch return sql;
-    return q.items;
-}
-
-fn runOn(out: sqlendpoint.Out, conn: c.duckdb_connection, sql_in: []const u8) bool {
-    const sql = enumAsText(conn, sql_in, out.a);
-    const z = std.fmt.allocPrintSentinel(out.a, "{s}", .{sql}, 0) catch return reject(out, "partition: out of memory");
-    var r: c.duckdb_result = undefined;
-    defer c.duckdb_destroy_result(&r);
-    if (c.duckdb_query(conn, z.ptr, &r) != c.DuckDBSuccess) return reject(out, std.mem.span(c.duckdb_result_error(&r)));
-    if (!sqlendpoint.sendRows(out, &r)) return reject(out, "partition: cannot send the result");
+fn runOn(out: sqlendpoint.Out, conn: c.duckdb_connection, sql: []const u8) bool {
+    _ = sqlendpoint.streamRows(out, conn, sql);
     return true;
 }
 

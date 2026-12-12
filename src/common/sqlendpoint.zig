@@ -290,6 +290,14 @@ pub const Out = struct {
         b.appendSlice(self.a, payload) catch return false;
         return true;
     }
+
+    pub fn direct(self: Out) ?Out {
+        if (self.buf) |b| {
+            if (!writeAll(self.fd, b.items)) return null;
+            b.clearRetainingCapacity();
+        }
+        return .{ .fd = self.fd, .a = self.a };
+    }
 };
 
 fn recvFrame(fd: c_int, a: std.mem.Allocator) !struct { kind: u8, payload: []u8 } {
@@ -603,4 +611,100 @@ pub fn sendRowFrames(out: Out, r: *c.duckdb_result) bool {
         if (!out.frame('R', payload.items)) return false;
     }
     return true;
+}
+
+const stream_flush = 1 << 16;
+
+fn putFrame(batch: *std.ArrayList(u8), a: std.mem.Allocator, kind: u8, payload: []const u8) bool {
+    var hdr: [5]u8 = undefined;
+    hdr[0] = kind;
+    std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
+    batch.appendSlice(a, &hdr) catch return false;
+    batch.appendSlice(a, payload) catch return false;
+    return true;
+}
+
+pub fn streamRows(buffered: Out, conn: c.duckdb_connection, sql: []const u8) bool {
+    const a = buffered.a;
+    const z = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return buffered.frame('E', "out of memory");
+    var stmt: c.duckdb_prepared_statement = null;
+    defer c.duckdb_destroy_prepare(&stmt);
+    if (c.duckdb_prepare(conn, z.ptr, &stmt) != c.DuckDBSuccess) return buffered.frame('E', std.mem.span(c.duckdb_prepare_error(stmt)));
+    const ncols = c.duckdb_prepared_statement_column_count(stmt);
+    var hdr: std.ArrayList(u8) = .empty;
+    var wrap: std.ArrayList(u8) = .empty;
+    hdr.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(ncols)))) catch return false;
+    wrap.appendSlice(a, "SELECT ") catch return false;
+    for (0..ncols) |i| {
+        const t = c.duckdb_prepared_statement_column_type(stmt, i);
+        if (t == c.DUCKDB_TYPE_TIMESTAMP_TZ) return buffered.frame('E', "TIMESTAMPTZ columns are not supported through the endpoint yet; use epoch_us(column) or CAST to TIMESTAMP");
+        const raw = c.duckdb_prepared_statement_column_name(stmt, i);
+        defer c.duckdb_free(@constCast(raw));
+        const name = std.mem.span(raw);
+        if (name.len > std.math.maxInt(u16)) return buffered.frame('E', "column name is longer than 65535 bytes; use an alias for the expression");
+        const tn = typeName(t);
+        hdr.append(a, @intCast(tn.len)) catch return false;
+        hdr.appendSlice(a, tn) catch return false;
+        hdr.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(name.len)))) catch return false;
+        hdr.appendSlice(a, name) catch return false;
+        wrap.print(a, "{s}CAST(#{d} AS VARCHAR)", .{ if (i > 0) ", " else "", i + 1 }) catch return false;
+    }
+    wrap.print(a, " FROM ({s}) AS __duck_q", .{sql}) catch return false;
+    const zw = std.fmt.allocPrintSentinel(a, "{s}", .{wrap.items}, 0) catch return false;
+    var ws: c.duckdb_prepared_statement = null;
+    defer c.duckdb_destroy_prepare(&ws);
+    if (c.duckdb_prepare(conn, zw.ptr, &ws) != c.DuckDBSuccess) return buffered.frame('E', std.mem.span(c.duckdb_prepare_error(ws)));
+    var pend: c.duckdb_pending_result = null;
+    defer c.duckdb_destroy_pending(&pend);
+    if (c.duckdb_pending_prepared_streaming(ws, &pend) != c.DuckDBSuccess) return buffered.frame('E', std.mem.span(c.duckdb_pending_error(pend)));
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_execute_pending(pend, &r) != c.DuckDBSuccess) return buffered.frame('E', std.mem.span(c.duckdb_result_error(&r)));
+    const out = buffered.direct() orelse return false;
+    var batch: std.ArrayList(u8) = .empty;
+    defer batch.deinit(a);
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(a);
+    if (!putFrame(&batch, a, 'H', hdr.items)) return false;
+    var total: u64 = 0;
+    while (true) {
+        var chunk = c.duckdb_fetch_chunk(r);
+        if (chunk == null) break;
+        defer c.duckdb_destroy_data_chunk(&chunk);
+        const n = c.duckdb_data_chunk_get_size(chunk);
+        const cols = a.alloc([*c]c.duckdb_string_t, ncols) catch return false;
+        const valid = a.alloc([*c]u64, ncols) catch return false;
+        for (0..ncols) |i| {
+            const v = c.duckdb_data_chunk_get_vector(chunk, i);
+            cols[i] = @ptrCast(@alignCast(c.duckdb_vector_get_data(v)));
+            valid[i] = c.duckdb_vector_get_validity(v);
+        }
+        for (0..n) |row| {
+            payload.clearRetainingCapacity();
+            payload.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(ncols)))) catch return false;
+            for (0..ncols) |i| {
+                if (valid[i] != null and !c.duckdb_validity_row_is_valid(valid[i], row)) {
+                    payload.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(i32, -1))) catch return false;
+                    continue;
+                }
+                const len = c.duckdb_string_t_length(cols[i][row]);
+                const ptr = c.duckdb_string_t_data(&cols[i][row]);
+                payload.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(i32, @intCast(len)))) catch return false;
+                payload.appendSlice(a, ptr[0..len]) catch return false;
+            }
+            if (!putFrame(&batch, a, 'R', payload.items)) return false;
+            if (batch.items.len >= stream_flush) {
+                if (!writeAll(out.fd, batch.items)) return false;
+                batch.clearRetainingCapacity();
+            }
+        }
+        total += n;
+    }
+    if (c.duckdb_result_error(&r)) |e| {
+        if (!writeAll(out.fd, batch.items)) return false;
+        return out.frame('E', std.mem.span(e));
+    }
+    var tag_buf: [64]u8 = undefined;
+    if (!putFrame(&batch, a, 'C', std.fmt.bufPrint(&tag_buf, "SELECT {d}", .{total}) catch "SELECT")) return false;
+    return writeAll(out.fd, batch.items);
 }
