@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const pgo = @import("pgoutput.zig");
 const os = @import("os.zig");
+const pghash = @import("pghash.zig");
 
 pub const gpa = std.heap.c_allocator;
 
@@ -222,7 +223,7 @@ pub fn openDuck(path: []const u8, memory: [:0]const u8, threads: [:0]const u8, r
         return false;
     }
     defer c.duckdb_disconnect(&conn);
-    const e = addParquetKey(conn) orelse if (is_file) attachFile(conn, path, file_alias, read_only) else null;
+    const e = addParquetKey(conn) orelse (if (is_file) attachFile(conn, path, file_alias, read_only) else null) orelse (if (!pghash.registerHashes(conn)) @as(?[]const u8, "cannot register the Postgres hash functions") else null);
     if (e) |msg| {
         std.debug.print("open error {s}: {s}\n", .{ path, msg });
         c.duckdb_disconnect(&conn);

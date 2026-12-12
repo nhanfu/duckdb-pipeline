@@ -8,6 +8,7 @@ const partmanager = @import("../common/partmanager.zig");
 const partread = @import("partread.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
 const pgerr = @import("../common/pgerr.zig");
+const partbounds = @import("partbounds.zig");
 
 const gpa = std.heap.c_allocator;
 const PartSink = partmanager.PartSink;
@@ -234,7 +235,7 @@ pub fn snapshotDone(conn: c.duckdb_connection, a: std.mem.Allocator) bool {
 }
 
 pub fn handle(req: sqlendpoint.Request) bool {
-    return insert(req.out, req.conn, req.sql, req.a, if (req.in_txn) req.parts else null, req.ctx);
+    return insert(req.out, req.conn, req.sql, req.desc, req.a, if (req.in_txn) req.parts else null, req.ctx);
 }
 
 pub fn txnConn(parts: *PartTxns, ps: *PartSink) ?c.duckdb_connection {
@@ -300,7 +301,7 @@ pub fn finishPartTxns(parts: *PartTxns, commit: bool) void {
     parts.list = .empty;
 }
 
-fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator, txn: ?*PartTxns, repl: *partmanager.Ctx) bool {
+fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, desc: ?[]const u8, a: std.mem.Allocator, txn: ?*PartTxns, repl: *partmanager.Ctx) bool {
     var why: []const u8 = "";
     const p = parseInsert(sql, a, &why) orelse {
         if (!partread.refsPartition(repl, sql)) return false;
@@ -319,6 +320,10 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
     const key = repl.parts[pi].key;
     const key_idx = findMain(main_cols, key) orelse return rejectFmt(out, "table {s} has no key column {s}", .{ table, key });
     if (!snapshotDone(conn, a)) return reject(out, "partition: replicator has not finished the first snapshot yet, retry later");
+    const route = switch (partbounds.routeFor(a, desc, table, main_cols[key_idx].name, main_cols[key_idx].type_name)) {
+        .ok => |r| r,
+        .err => |e| return reject(out, e),
+    };
 
     const target = a.alloc(?usize, main_cols.len) catch return reject(out, "partition: out of memory");
     @memset(target, null);
@@ -346,6 +351,7 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
         .ntarget = ntarget,
         .key_idx = key_idx,
         .source = p.source,
+        .route = route,
         .a = a,
     });
 
@@ -372,10 +378,9 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
     _ = partread.execOn(conn, "DROP TABLE IF EXISTS " ++ src_table, a);
 
     const kname = main_cols[key_idx].name;
-    const nulls_q = std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ stage_table, qi(a, kname) }) catch return false;
-    const nulls = scalarText(conn, nulls_q, a) orelse return reject(out, "partition: cannot check the key column");
-    if (!std.mem.eql(u8, nulls, "0")) return reject(out, pgerr.noPartition(a, table, kname, null));
-    const keys_q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT CAST({s} AS VARCHAR) AS k FROM {s} ORDER BY k", .{ qi(a, kname), stage_table }, 0) catch return false;
+    const rexpr = route.expr(a, qi(a, kname)) catch return reject(out, "partition: out of memory");
+    if (route.failingWhere(conn, a, stage_table, qi(a, kname), rexpr)) |e| return reject(out, e);
+    const keys_q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT {s} AS k FROM {s} ORDER BY k", .{ rexpr, stage_table }, 0) catch return false;
     var kr: c.duckdb_result = undefined;
     if (c.duckdb_query(conn, keys_q.ptr, &kr) != c.DuckDBSuccess) {
         defer c.duckdb_destroy_result(&kr);
@@ -416,7 +421,7 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
             _ = partsink.endPart(ps, false);
             break;
         };
-        total += writeKey(repl, conn, ps, pi, table, main_cols, kname, k, txn, a) catch |e| {
+        total += writeKey(repl, conn, ps, pi, table, main_cols, rexpr, k, txn, a) catch |e| {
             failed = std.fmt.allocPrint(a, "partition: write to file {s} = {s} failed: {s}", .{ kname, k, errText(e) }) catch "partition: file write failed";
             break;
         };
@@ -516,7 +521,7 @@ pub fn ensureTable(main_ddl: ?[]const u8, ps: *PartSink, txn: ?*PartTxns, table:
     return fc;
 }
 
-fn fetchSql(fc: []const Col, main_cols: []const MainCol, kname: []const u8, key: []const u8, as_text: bool, a: std.mem.Allocator) ![:0]const u8 {
+fn fetchSql(fc: []const Col, main_cols: []const MainCol, rexpr: []const u8, key: []const u8, as_text: bool, a: std.mem.Allocator) ![:0]const u8 {
     var q: std.ArrayList(u8) = .empty;
     try q.appendSlice(a, "SELECT ");
     for (fc, 0..) |col, i| {
@@ -529,16 +534,16 @@ fn fetchSql(fc: []const Col, main_cols: []const MainCol, kname: []const u8, key:
         if (as_text) try q.appendSlice(a, " AS VARCHAR)");
         try q.print(a, " AS {s}", .{qi(a, col.name)});
     }
-    try q.print(a, " FROM {s} WHERE CAST({s} AS VARCHAR) = '{s}'", .{ stage_table, qi(a, kname), key });
+    try q.print(a, " FROM {s} WHERE {s} = '{s}'", .{ stage_table, rexpr, key });
     return q.toOwnedSliceSentinel(a, 0);
 }
 
-fn writeKey(repl: *partmanager.Ctx, conn: c.duckdb_connection, ps: *PartSink, pi: usize, table: []const u8, main_cols: []const MainCol, kname: []const u8, key: []const u8, txn: ?*PartTxns, a: std.mem.Allocator) error{PartWrite}!u64 {
+fn writeKey(repl: *partmanager.Ctx, conn: c.duckdb_connection, ps: *PartSink, pi: usize, table: []const u8, main_cols: []const MainCol, rexpr: []const u8, key: []const u8, txn: ?*PartTxns, a: std.mem.Allocator) error{PartWrite}!u64 {
     t_err = "";
     const fc = try ensureTable(mainDdl(conn, table, a), ps, txn, table, main_cols, a);
     const dst = try writeConn(ps, txn, a);
     const writer = repl.parts[pi].writer;
-    const q = fetchSql(fc, main_cols, kname, key, writer == .insert, a) catch return setErr(a, "out of memory");
+    const q = fetchSql(fc, main_cols, rexpr, key, writer == .insert, a) catch return setErr(a, "out of memory");
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
     if (c.duckdb_query(conn, q.ptr, &r) != c.DuckDBSuccess) return setErr(a, std.mem.span(c.duckdb_result_error(&r)));
@@ -632,6 +637,7 @@ const Stream = struct {
     ntarget: usize,
     key_idx: usize,
     source: []const u8,
+    route: partbounds.Route,
     a: std.mem.Allocator,
 };
 
@@ -709,7 +715,8 @@ fn stageSql(s: Stream, nsrc: usize, path: []const u8) ![]const u8 {
     const a = s.a;
     const qpath = try sqlString(a, path);
     const proj = try projSql(s, nsrc);
-    return std.fmt.allocPrint(a, "COPY (SELECT *, CAST({s} AS VARCHAR) AS {s} FROM ({s}) ORDER BY {s}) TO {s} (FORMAT parquet{s})", .{ qi(a, s.main_cols[s.key_idx].name), qi(a, stage_key), proj, qi(a, stage_key), qpath, partmanager.parquetWriteOpts() });
+    const rexpr = try s.route.expr(a, qi(a, s.main_cols[s.key_idx].name));
+    return std.fmt.allocPrint(a, "COPY (SELECT *, {s} AS {s} FROM ({s}) ORDER BY {s}) TO {s} (FORMAT parquet{s})", .{ rexpr, qi(a, stage_key), proj, qi(a, stage_key), qpath, partmanager.parquetWriteOpts() });
 }
 
 fn stageKeys(conn: c.duckdb_connection, src: []const u8, a: std.mem.Allocator) ?[][]const u8 {
@@ -789,7 +796,7 @@ fn streamCsv(s: Stream) bool {
         _ = os.unlink(path.ptr);
     };
     var single = false;
-    if (singleKey(s, nsrc)) |one| {
+    if (if (s.route.native == null) singleKey(s, nsrc) else null) |one| {
         single = true;
         src = std.fmt.allocPrint(a, "({s}) AS __p", .{proj}) catch return reject(out, "partition: out of memory");
         keys = a.alloc([]const u8, 1) catch return reject(out, "partition: out of memory");
@@ -800,8 +807,7 @@ fn streamCsv(s: Stream) bool {
         const stage_q = stageSql(s, nsrc, path) catch return reject(out, "partition: out of memory");
         if (partread.execOn(s.conn, stage_q, a)) |e| return reject(out, e);
         src = std.fmt.allocPrint(a, "read_parquet({s}{s})", .{ sqlString(a, path) catch return reject(out, "partition: out of memory"), partmanager.parquetReadOpts() }) catch return reject(out, "partition: out of memory");
-        const nulls = scalarText(s.conn, std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ src, qi(a, stage_key) }) catch return reject(out, "partition: out of memory"), a) orelse return reject(out, "partition: cannot check the key column");
-        if (!std.mem.eql(u8, nulls, "0")) return reject(out, pgerr.noPartition(a, s.table, kname, null));
+        if (s.route.failingWhere(s.conn, a, src, qi(a, kname), qi(a, stage_key))) |e| return reject(out, e);
         keys = stageKeys(s.conn, src, a) orelse return reject(out, "partition: cannot read the key list");
     }
     for (keys) |k| if (!partmanager.validKey(k)) return rejectFmt(out, "partition: value {s} = '{s}' is not valid", .{ kname, k });

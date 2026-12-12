@@ -335,6 +335,22 @@ bool duck_partition_table(const char *db, const char *table)
 	return false;
 }
 
+static const DuckPartitionCfg *find_partition(const char *db, const char *name);
+
+const char *duck_partition_key(const char *db, const char *table)
+{
+	const DuckPartitionCfg *p;
+	int i;
+
+	for (i = 0; i < duck_nbindings; i++)
+		if (duck_bindings[i].write_partition[0] != '\0' && strcmp(duck_bindings[i].db, db) == 0 && strcmp(duck_bindings[i].table, table) == 0)
+		{
+			p = find_partition(db, duck_bindings[i].write_partition);
+			return p != NULL ? p->key : NULL;
+		}
+	return NULL;
+}
+
 bool duck_table_only(const char *db, const char *table)
 {
 	int i;

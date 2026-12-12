@@ -5,6 +5,7 @@ const partmanager = @import("../common/partmanager.zig");
 const pgo = @import("../common/pgoutput.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
 const pgerr = @import("../common/pgerr.zig");
+const partbounds = @import("partbounds.zig");
 const partsink = @import("../sink/partsink.zig");
 const parquet_sink = @import("../sink/parquet_sink.zig");
 const row_feed = @import("../sink/row_feed.zig");
@@ -80,6 +81,8 @@ pub const CopyIn = struct {
     main_cols: []const dw.MainCol = &.{},
     slots: []const ?usize = &.{},
     key_idx: usize = 0,
+    desc: ?[]const u8 = null,
+    route: partbounds.Route = .{ .table = "", .key = "" },
     kinds: []const Kind = &.{},
     values: []pgo.Value = &.{},
     pending: std.ArrayList(u8) = .empty,
@@ -256,12 +259,17 @@ fn parseBegin(cp: *CopyIn, payload: []const u8, oids: *std.ArrayList(u32)) bool 
     return r.pos == payload.len and n > 0;
 }
 
-pub fn begin(out: Out, conn: c.duckdb_connection, payload: []const u8) ?*CopyIn {
+pub fn begin(out: Out, conn: c.duckdb_connection, payload: []const u8, desc: ?[]const u8) ?*CopyIn {
     const cp = gpa.create(CopyIn) catch {
         _ = out.frame('E', "COPY: out of memory");
         return null;
     };
     cp.* = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    if (desc) |d| cp.desc = cp.arena.allocator().dupe(u8, d) catch {
+        _ = out.frame('E', "COPY: out of memory");
+        abort(cp);
+        return null;
+    };
     if (prepare(cp, out, conn, payload)) return cp;
     abort(cp);
     return null;
@@ -317,6 +325,10 @@ fn preparePartition(cp: *CopyIn, out: Out, conn: c.duckdb_connection, cols: []co
     if (cp.main_cols.len == 0) return refuseFmt(out, "table {s} does not exist in DuckDB yet", .{cp.table});
     const key = repl.parts[cp.pi].key;
     cp.key_idx = dw.findMain(cp.main_cols, key) orelse return refuseFmt(out, "table {s} has no key column {s}", .{ cp.table, key });
+    cp.route = switch (partbounds.routeFor(a, cp.desc, cp.table, cp.main_cols[cp.key_idx].name, cp.main_cols[cp.key_idx].type_name)) {
+        .ok => |r| r,
+        .err => |e| return refuse(out, e),
+    };
     if (!dw.snapshotDone(conn, a)) return refuse(out, "partition: replicator has not finished the first snapshot yet, retry later");
 
     const slots = a.alloc(?usize, cp.main_cols.len) catch return refuse(out, "partition: out of memory");
@@ -625,8 +637,8 @@ fn projSql(cp: *CopyIn, path: []const u8, a: std.mem.Allocator) ![]const u8 {
     return q.items;
 }
 
-fn keyList(conn: c.duckdb_connection, src: []const u8, kname: []const u8, a: std.mem.Allocator) ?[][]const u8 {
-    const q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT CAST({s} AS VARCHAR) AS k FROM ({s}) AS __p ORDER BY k", .{ dw.qi(a, kname), src }, 0) catch return null;
+fn keyList(conn: c.duckdb_connection, src: []const u8, rexpr: []const u8, a: std.mem.Allocator) ?[][]const u8 {
+    const q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT {s} AS k FROM ({s}) AS __p ORDER BY k", .{ rexpr, src }, 0) catch return null;
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
     if (c.duckdb_query(conn, q.ptr, &r) != c.DuckDBSuccess) return null;
@@ -665,10 +677,10 @@ fn load(out: Out, conn: c.duckdb_connection, cp: *CopyIn, path: []const u8, tota
     const repl = partmanager.g_ctx orelse return partread.reject(out, "partition: the replicator is not running");
     const kname = cp.main_cols[cp.key_idx].name;
     const src = projSql(cp, path, a) catch return partread.reject(out, "partition: out of memory");
-    const nulls_q = std.fmt.allocPrint(a, "SELECT count(*) FROM ({s}) AS __p WHERE {s} IS NULL", .{ src, dw.qi(a, kname) }) catch return partread.reject(out, "partition: out of memory");
-    const nulls = dw.scalarText(conn, nulls_q, a) orelse return partread.reject(out, "partition: cannot check the key column");
-    if (!std.mem.eql(u8, nulls, "0")) return partread.reject(out, pgerr.noPartition(a, cp.table, kname, null));
-    const keys = keyList(conn, src, kname, a) orelse return partread.reject(out, "partition: cannot read the key list");
+    const rexpr = cp.route.expr(a, dw.qi(a, kname)) catch return partread.reject(out, "partition: out of memory");
+    const from = std.fmt.allocPrint(a, "({s}) AS __p", .{src}) catch return partread.reject(out, "partition: out of memory");
+    if (cp.route.failingWhere(conn, a, from, dw.qi(a, kname), rexpr)) |e| return partread.reject(out, e);
+    const keys = keyList(conn, src, rexpr, a) orelse return partread.reject(out, "partition: cannot read the key list");
     for (keys) |k| if (!partmanager.validKey(k)) return partread.rejectFmt(out, "value {s} = '{s}' is not valid", .{ kname, k });
 
     var cols: std.ArrayList(u8) = .empty;
@@ -702,7 +714,7 @@ fn load(out: Out, conn: c.duckdb_connection, cp: *CopyIn, path: []const u8, tota
             failed = std.fmt.allocPrint(a, "partition: write to file {s} = {s} failed: {s}", .{ kname, k, dw.errText(e) }) catch "partition: file write failed";
             break;
         } else ps.sink.db;
-        const ins = std.fmt.allocPrint(a, "SET threads = {d}; SET memory_limit = '{s}'; INSERT INTO {s} ({s}) SELECT {s} FROM ({s}) AS __p WHERE CAST({s} AS VARCHAR) = {s}", .{ threads, memory, dw.qi(a, cp.table), cols.items, cols.items, src, dw.qi(a, kname), dw.sqlString(a, k) catch "''" }) catch {
+        const ins = std.fmt.allocPrint(a, "SET threads = {d}; SET memory_limit = '{s}'; INSERT INTO {s} ({s}) SELECT {s} FROM ({s}) AS __p WHERE {s} = {s}", .{ threads, memory, dw.qi(a, cp.table), cols.items, cols.items, src, rexpr, dw.sqlString(a, k) catch "''" }) catch {
             failed = "partition: out of memory";
             break;
         };

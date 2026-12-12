@@ -8,6 +8,7 @@ const partread = @import("partread.zig");
 const duckonly_writer = @import("duckonly_writer.zig");
 const partition_dml = @import("partition_dml.zig");
 const copy_in = @import("copy_in.zig");
+const partbounds = @import("partbounds.zig");
 
 pub const Config = replicator.Config;
 pub const Pending = duckonly_writer.Pending;
@@ -23,7 +24,8 @@ pub const copyData = copy_in.data;
 pub const copyAbort = copy_in.abort;
 
 pub fn copyBegin(fd: c_int, conn: c.duckdb_connection, payload: []const u8, a: std.mem.Allocator) ?*CopyIn {
-    return copy_in.begin(.{ .fd = fd, .a = a }, conn, payload);
+    const parts = partbounds.split(payload);
+    return copy_in.begin(.{ .fd = fd, .a = a }, conn, parts.rest, parts.desc);
 }
 
 pub fn copyEnd(fd: c_int, conn: c.duckdb_connection, cp: *CopyIn, a: std.mem.Allocator, in_txn: bool, parts: *PartTxns) bool {
@@ -34,17 +36,21 @@ pub fn run(cfg: Config) !void {
     return replicator.run(cfg);
 }
 
-pub fn serve(fd: c_int, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator, in_txn: bool, parts: *PartTxns) ?bool {
+pub const splitDesc = partbounds.split;
+pub const dropLeafFile = partread.dropLeafFile;
+pub const checkDefault = partread.checkDefault;
+
+pub fn serve(fd: c_int, conn: c.duckdb_connection, sql: []const u8, desc: ?[]const u8, a: std.mem.Allocator, in_txn: bool, parts: *PartTxns) ?bool {
     var buf: std.ArrayList(u8) = .empty;
     const out: sqlendpoint.Out = .{ .fd = fd, .buf = &buf, .a = a };
     const seen = partmanager.g_ctx orelse return null;
-    if (!partread.mentions(seen, sql)) return null;
+    if (desc == null and !partread.mentions(seen, sql)) return null;
     const locked = partread.mentionsOnlyOff(seen, sql);
     if (locked) dblock.lock();
     const handled = blk: {
         const ctx = partmanager.g_ctx orelse break :blk false;
-        if (!partread.mentions(ctx, sql)) break :blk false;
-        break :blk route(.{ .out = out, .conn = conn, .sql = sql, .a = a, .in_txn = in_txn, .ctx = ctx, .parts = parts });
+        if (desc == null and !partread.mentions(ctx, sql)) break :blk false;
+        break :blk route(.{ .out = out, .conn = conn, .sql = sql, .desc = desc, .a = a, .in_txn = in_txn, .ctx = ctx, .parts = parts });
     };
     if (locked) dblock.unlock();
     if (!handled) return null;

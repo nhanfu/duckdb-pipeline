@@ -3,6 +3,10 @@ const c = @import("c");
 const partmanager = @import("../common/partmanager.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
 const sqllex = @import("../common/sqllex.zig");
+const dblock = @import("../common/dblock.zig");
+const os = @import("../common/os.zig");
+const pgerr = @import("../common/pgerr.zig");
+const partbounds = @import("partbounds.zig");
 
 const Value = std.json.Value;
 
@@ -274,12 +278,34 @@ fn hasCol(cols: []const Col, name: []const u8) bool {
     return false;
 }
 
-fn runOn(out: sqlendpoint.Out, conn: c.duckdb_connection, sql: []const u8) bool {
+fn enumAsText(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) []const u8 {
+    const z = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return sql;
+    var stmt: c.duckdb_prepared_statement = null;
+    defer c.duckdb_destroy_prepare(&stmt);
+    if (c.duckdb_prepare(conn, z.ptr, &stmt) != c.DuckDBSuccess) return sql;
+    const n = c.duckdb_prepared_statement_column_count(stmt);
+    var any = false;
+    var q: std.ArrayList(u8) = .empty;
+    q.appendSlice(a, "SELECT ") catch return sql;
+    for (0..n) |i| {
+        const is_enum = c.duckdb_prepared_statement_column_type(stmt, i) == c.DUCKDB_TYPE_ENUM;
+        any = any or is_enum;
+        const name = std.mem.span(c.duckdb_prepared_statement_column_name(stmt, i));
+        const esc = std.mem.replaceOwned(u8, a, name, "\"", "\"\"") catch return sql;
+        q.print(a, "{s}{s}#{d}{s} AS \"{s}\"", .{ if (i > 0) ", " else "", if (is_enum) "CAST(" else "", i + 1, if (is_enum) " AS VARCHAR)" else "", esc }) catch return sql;
+    }
+    if (!any) return sql;
+    q.print(a, " FROM ({s}) AS __duck_q", .{sql}) catch return sql;
+    return q.items;
+}
+
+fn runOn(out: sqlendpoint.Out, conn: c.duckdb_connection, sql_in: []const u8) bool {
+    const sql = enumAsText(conn, sql_in, out.a);
     const z = std.fmt.allocPrintSentinel(out.a, "{s}", .{sql}, 0) catch return reject(out, "partition: out of memory");
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
     if (c.duckdb_query(conn, z.ptr, &r) != c.DuckDBSuccess) return reject(out, std.mem.span(c.duckdb_result_error(&r)));
-    _ = sqlendpoint.sendRows(out, &r);
+    if (!sqlendpoint.sendRows(out, &r)) return reject(out, "partition: cannot send the result");
     return true;
 }
 
@@ -373,7 +399,252 @@ pub fn pinnedKeys(repl: *partmanager.Ctx, conn: c.duckdb_connection, select_sql:
     return .{ .ok = .{ .pi = pi, .keys = st.keys.items } };
 }
 
+fn mentionsWord(sql: []const u8, word: []const u8) bool {
+    var lx: sqllex.Lexer = .{ .sql = sql };
+    while (lx.next()) |tok| {
+        if (tok.word and std.ascii.eqlIgnoreCase(tok.text, word)) return true;
+    }
+    return false;
+}
+
+fn leafSelect(v: *std.ArrayList(u8), a: std.mem.Allocator, mc: []const Col, fc: ?[]const Col, src: []const u8, oid: ?[]const u8) !void {
+    try v.appendSlice(a, "SELECT ");
+    for (mc, 0..) |col, i| {
+        if (i > 0) try v.appendSlice(a, ", ");
+        if (fc != null and hasCol(fc.?, col.name))
+            try v.print(a, "\"{s}\"", .{col.name})
+        else
+            try v.print(a, "NULL::{s} AS \"{s}\"", .{ col.type_name, col.name });
+    }
+    if (oid) |o| try v.print(a, ", CAST('{s}' AS regclass) AS tableoid", .{o});
+    if (fc != null) try v.print(a, " FROM {s}", .{src}) else try v.appendSlice(a, " WHERE false");
+}
+
+fn isView(desc: partbounds.Desc, name: []const u8) bool {
+    return desc.find(name) != null or desc.leafOwner(name) != null;
+}
+
+fn viewBases(v: Value, desc: partbounds.Desc, a: std.mem.Allocator, out: *std.ArrayList([]const u8)) void {
+    switch (v) {
+        .object => |o| {
+            const t = str(o.get("type"));
+            if (std.mem.eql(u8, t, "SUBQUERY") or std.mem.eql(u8, t, "SELECT_NODE") or std.mem.eql(u8, t, "SET_OPERATION_NODE")) return;
+            if (std.mem.eql(u8, t, "BASE_TABLE")) {
+                const name = str(o.get("table_name"));
+                if (!isView(desc, name)) return;
+                const alias = str(o.get("alias"));
+                out.append(a, if (alias.len > 0) alias else name) catch {};
+                return;
+            }
+            var it = o.iterator();
+            while (it.next()) |e| viewBases(e.value_ptr.*, desc, a, out);
+        },
+        .array => |arr| for (arr.items) |x| viewBases(x, desc, a, out),
+        else => {},
+    }
+}
+
+fn hideTableoid(v: *Value, desc: partbounds.Desc, a: std.mem.Allocator) bool {
+    var changed = false;
+    switch (v.*) {
+        .object => |*o| {
+            if (std.mem.eql(u8, str(o.get("type")), "SELECT_NODE")) blk: {
+                var bases: std.ArrayList([]const u8) = .empty;
+                viewBases(o.get("from_table") orelse break :blk, desc, a, &bases);
+                if (bases.items.len == 0) break :blk;
+                const list = o.getPtr("select_list") orelse break :blk;
+                if (list.* != .array) break :blk;
+                for (list.array.items) |*item| {
+                    if (item.* != .object or !std.mem.eql(u8, str(item.object.get("class")), "STAR")) continue;
+                    const cols = item.object.get("columns") orelse continue;
+                    if (cols != .bool or cols.bool) continue;
+                    const rel = str(item.object.get("relation_name"));
+                    var hit = rel.len == 0;
+                    for (bases.items) |b| hit = hit or std.ascii.eqlIgnoreCase(b, rel);
+                    if (!hit) continue;
+                    const ex = item.object.getPtr("exclude_list") orelse continue;
+                    if (ex.* != .array) continue;
+                    var present = false;
+                    for (ex.array.items) |x| present = present or (x == .string and std.ascii.eqlIgnoreCase(x.string, "tableoid"));
+                    if (present) continue;
+                    ex.array.append(.{ .string = "tableoid" }) catch return false;
+                    changed = true;
+                }
+            }
+            var it = o.iterator();
+            while (it.next()) |e| changed = hideTableoid(e.value_ptr, desc, a) or changed;
+        },
+        .array => |*arr| for (arr.items) |*x| {
+            changed = hideTableoid(x, desc, a) or changed;
+        },
+        else => {},
+    }
+    return changed;
+}
+
+fn withoutTableoidStar(conn: c.duckdb_connection, sql: []const u8, desc: partbounds.Desc, a: std.mem.Allocator) ?[]const u8 {
+    const json = serialize(conn, sql, a) orelse return null;
+    var root = std.json.parseFromSliceLeaky(Value, a, json, .{}) catch return null;
+    if (!hideTableoid(&root, desc, a)) return null;
+    const text = std.json.Stringify.valueAlloc(a, root, .{}) catch return null;
+    var stmt: c.duckdb_prepared_statement = null;
+    defer c.duckdb_destroy_prepare(&stmt);
+    if (c.duckdb_prepare(conn, "SELECT json_deserialize_sql($1::JSON)", &stmt) != c.DuckDBSuccess) return null;
+    if (c.duckdb_bind_varchar_length(stmt, 1, text.ptr, text.len) != c.DuckDBSuccess) return null;
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_execute_prepared(stmt, &r) != c.DuckDBSuccess) return null;
+    const v = c.duckdb_value_varchar(&r, 0, 0);
+    if (v == null) return null;
+    defer c.duckdb_free(v);
+    return a.dupe(u8, std.mem.span(v)) catch null;
+}
+
+const Rel = struct { oid: u64, name: []const u8 };
+
+fn relLess(_: void, x: Rel, y: Rel) bool {
+    return x.oid < y.oid;
+}
+
+fn regclassEnum(a: std.mem.Allocator, desc: partbounds.Desc) ![]const u8 {
+    var rels: std.ArrayList(Rel) = .empty;
+    for (desc.tables) |t| {
+        try rels.append(a, .{ .oid = std.fmt.parseInt(u64, t.oid, 10) catch 0, .name = t.name });
+        for (t.leaves) |l| try rels.append(a, .{ .oid = std.fmt.parseInt(u64, l.oid, 10) catch 0, .name = l.name });
+    }
+    std.mem.sort(Rel, rels.items, {}, relLess);
+    var q: std.ArrayList(u8) = .empty;
+    try q.appendSlice(a, "CREATE TYPE regclass AS ENUM (");
+    for (rels.items, 0..) |r, i| {
+        if (i > 0) try q.appendSlice(a, ", ");
+        try q.print(a, "'{s}'", .{r.name});
+    }
+    try q.append(a, ')');
+    return q.items;
+}
+
+fn releaseLeaf(repl: *partmanager.Ctx, pi: usize, name: []const u8) bool {
+    const ps = partmanager.findOpen(repl.open_parts, pi, name) orelse return true;
+    return partmanager.releaseIdle(repl.open_parts, ps);
+}
+
+fn readNative(req: sqlendpoint.Request, text: []const u8) bool {
+    const repl = req.ctx;
+    const out = req.out;
+    const a = req.a;
+    const desc = partbounds.parse(a, text) catch return reject(out, "partition: invalid partition descriptor");
+    const with_oid = mentionsWord(req.sql, "tableoid");
+    var db: c.duckdb_database = null;
+    if (!partmanager.openDuck(":memory:", partmanager.instanceLimit(), read_threads, false, &db)) return reject(out, "partition: cannot open the temporary DuckDB for reading");
+    defer c.duckdb_close(&db);
+    var sc: c.duckdb_connection = null;
+    if (c.duckdb_connect(db, &sc) != c.DuckDBSuccess) return reject(out, "partition: cannot connect to the temporary DuckDB");
+    defer c.duckdb_disconnect(&sc);
+    if (with_oid) {
+        const q = regclassEnum(a, desc) catch return reject(out, "partition: out of memory");
+        if (execOn(sc, q, a)) |e| return rejectFmt(out, "cannot prepare tableoid: {s}", .{e});
+    }
+    var n: usize = 0;
+    for (desc.tables) |t| {
+        const ti = partTable(repl, t.name) orelse return rejectFmt(out, "table {s} is not a partition table", .{t.name});
+        const pi = repl.main.tables[ti].read_part.?;
+        const mc = columns(req.conn, null, t.name, a) orelse return reject(out, "partition: cannot read the column list");
+        if (mc.len == 0) return rejectFmt(out, "table {s} does not exist in DuckDB yet", .{t.name});
+        var parent: std.ArrayList(u8) = .empty;
+        for (t.leaves) |l| {
+            if (!l.scan) continue;
+            if (!releaseLeaf(repl, pi, l.name)) return rejectFmt(out, "file {s} has an open write transaction", .{l.name});
+            const path = partmanager.partPath(repl.parts[pi], repl.db_dir, l.name) catch return reject(out, "partition: out of memory");
+            defer std.heap.c_allocator.free(path);
+            var fc: ?[]Col = null;
+            var src: []const u8 = "";
+            if (partmanager.fileExists(path)) {
+                const alias = std.fmt.allocPrint(a, "p{d}", .{n}) catch return reject(out, "partition: out of memory");
+                if (partmanager.attachFile(sc, path, alias, true)) |e| return rejectFmt(out, "cannot open file {s}: {s}", .{ path, e });
+                n += 1;
+                const cols = columns(sc, alias, t.name, a) orelse return reject(out, "partition: cannot read the column list");
+                if (cols.len > 0) fc = cols;
+                src = std.fmt.allocPrint(a, "{s}.main.\"{s}\"", .{ alias, t.name }) catch return reject(out, "partition: out of memory");
+            }
+            var v: std.ArrayList(u8) = .empty;
+            leafSelect(&v, a, mc, fc, src, if (with_oid) l.name else null) catch return reject(out, "partition: out of memory");
+            const ddl = std.fmt.allocPrint(a, "CREATE VIEW \"{s}\" AS {s}", .{ l.name, v.items }) catch return reject(out, "partition: out of memory");
+            if (execOn(sc, ddl, a)) |e| return rejectFmt(out, "cannot build the read view: {s}", .{e});
+            if (parent.items.len > 0) parent.appendSlice(a, " UNION ALL ") catch return reject(out, "partition: out of memory");
+            parent.appendSlice(a, v.items) catch return reject(out, "partition: out of memory");
+        }
+        if (parent.items.len == 0) leafSelect(&parent, a, mc, null, "", if (with_oid) t.name else null) catch return reject(out, "partition: out of memory");
+        const ddl = std.fmt.allocPrint(a, "CREATE VIEW \"{s}\" AS {s}", .{ t.name, parent.items }) catch return reject(out, "partition: out of memory");
+        if (execOn(sc, ddl, a)) |e| return rejectFmt(out, "cannot build the read view: {s}", .{e});
+    }
+    const sql = if (with_oid) withoutTableoidStar(req.conn, req.sql, desc, a) orelse req.sql else req.sql;
+    return runOn(out, sc, sql);
+}
+
+pub fn dropLeafFile(fd: c_int, payload: []const u8, a: std.mem.Allocator) bool {
+    const out: sqlendpoint.Out = .{ .fd = fd, .a = a };
+    const sep = std.mem.indexOfScalar(u8, payload, 0x1f) orelse return out.frame('E', "partition: invalid drop request");
+    const table = payload[0..sep];
+    const leaf = payload[sep + 1 ..];
+    if (!partmanager.validKey(leaf)) return out.frame('E', "partition: invalid partition name");
+    dblock.lock();
+    defer dblock.unlock();
+    const repl = partmanager.g_ctx orelse return out.frame('E', "partition: the replicator is not running");
+    const ti = partTable(repl, table) orelse return out.frame('E', "partition: not a partition table");
+    const pi = repl.main.tables[ti].part orelse return out.frame('E', "partition: table has no partition writer");
+    if (!releaseLeaf(repl, pi, leaf)) return out.frame('E', "partition: the file has an open write transaction");
+    const path = partmanager.partPath(repl.parts[pi], repl.db_dir, leaf) catch return out.frame('E', "partition: out of memory");
+    defer std.heap.c_allocator.free(path);
+    for ([_][]const u8{ "", ".wal" }) |ext| {
+        const z = std.fmt.allocPrintSentinel(a, "{s}{s}", .{ path, ext }, 0) catch return out.frame('E', "partition: out of memory");
+        _ = os.unlink(z.ptr);
+    }
+    return out.frame('C', "DROP TABLE");
+}
+
+pub fn checkDefault(fd: c_int, conn: c.duckdb_connection, payload: []const u8, a: std.mem.Allocator) bool {
+    const out: sqlendpoint.Out = .{ .fd = fd, .a = a };
+    const parts = partbounds.split(payload);
+    const desc = partbounds.parse(a, parts.desc orelse return out.frame('E', "partition: invalid request")) catch return out.frame('E', "partition: invalid partition descriptor");
+    const repl = partmanager.g_ctx orelse return out.frame('E', "partition: the replicator is not running");
+    for (desc.tables) |*t| {
+        const d = t.defaultLeaf() orelse continue;
+        const ti = partTable(repl, t.name) orelse continue;
+        const pi = repl.main.tables[ti].read_part.?;
+        const mc = columns(conn, null, t.name, a) orelse return out.frame('E', "partition: cannot read the column list");
+        var key_type: []const u8 = "VARCHAR";
+        for (mc) |col| if (std.ascii.eqlIgnoreCase(col.name, t.key)) {
+            key_type = col.type_name;
+        };
+        const path = partmanager.partPath(repl.parts[pi], repl.db_dir, d.name) catch return out.frame('E', "partition: out of memory");
+        defer std.heap.c_allocator.free(path);
+        if (!partmanager.fileExists(path)) continue;
+        if (!releaseLeaf(repl, pi, d.name)) return out.frame('E', "partition: the default partition file has an open write transaction");
+        var db: c.duckdb_database = null;
+        if (!partmanager.openDuck(":memory:", partmanager.instanceLimit(), read_threads, false, &db)) return out.frame('E', "partition: cannot open the temporary DuckDB");
+        defer c.duckdb_close(&db);
+        var sc: c.duckdb_connection = null;
+        if (c.duckdb_connect(db, &sc) != c.DuckDBSuccess) return out.frame('E', "partition: cannot connect to the temporary DuckDB");
+        defer c.duckdb_disconnect(&sc);
+        if (partmanager.attachFile(sc, path, "pdef", true)) |e| return out.frame('E', e);
+        const fc = columns(sc, "pdef", t.name, a) orelse return out.frame('E', "partition: cannot read the column list");
+        if (fc.len == 0) continue;
+        const col = std.fmt.allocPrint(a, "\"{s}\"", .{t.key}) catch return out.frame('E', "partition: out of memory");
+        const routed = partbounds.routeExpr(a, t, col, key_type) catch return out.frame('E', "partition: out of memory");
+        const q = std.fmt.allocPrintSentinel(a, "SELECT count(*) FROM pdef.main.\"{s}\" WHERE {s} IS DISTINCT FROM '{s}'", .{ t.name, routed, d.name }, 0) catch return out.frame('E', "partition: out of memory");
+        var r: c.duckdb_result = undefined;
+        defer c.duckdb_destroy_result(&r);
+        if (c.duckdb_query(sc, q.ptr, &r) != c.DuckDBSuccess) return out.frame('E', std.mem.span(c.duckdb_result_error(&r)));
+        if (c.duckdb_value_int64(&r, 0, 0) > 0) {
+            const msg = std.fmt.allocPrint(a, "updated partition constraint for default partition \"{s}\" would be violated by some row", .{d.name}) catch "updated partition constraint for default partition would be violated by some row";
+            return out.frame('E', pgerr.make(a, pgerr.check_violation, msg, null));
+        }
+    }
+    return out.frame('C', "CHECK");
+}
+
 pub fn read(req: sqlendpoint.Request, w: []const u8) bool {
+    if (req.desc) |d| return readNative(req, d);
     const repl = req.ctx;
     const out = req.out;
     const conn = req.conn;

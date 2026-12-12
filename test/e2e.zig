@@ -36,6 +36,9 @@ test {
     _ = @import("e2e/partition_multi_key_read.zig");
     _ = @import("e2e/partition_many_keys.zig");
     _ = @import("e2e/partition_pg_null_key.zig");
+    _ = @import("e2e/partition_pg_list.zig");
+    _ = @import("e2e/partition_pg_range.zig");
+    _ = @import("e2e/partition_pg_hash.zig");
     _ = @import("e2e/endpoint_socket_limits.zig");
     _ = @import("e2e/memory_budget.zig");
     _ = @import("e2e/partition_write.zig");

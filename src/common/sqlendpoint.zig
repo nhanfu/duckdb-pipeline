@@ -266,6 +266,7 @@ pub const Request = struct {
     out: Out,
     conn: c.duckdb_connection,
     sql: []const u8,
+    desc: ?[]const u8 = null,
     a: std.mem.Allocator,
     in_txn: bool,
     ctx: *partmanager.Ctx,
@@ -355,6 +356,8 @@ fn serve(fd: c_int, arena: *std.heap.ArenaAllocator, sess: *Session) !void {
                 sess.dropCopy();
                 if (!query(fd, sess, req.payload, a)) return;
             },
+            'K' => if (!handlers.dropLeafFile(fd, req.payload, a)) return,
+            'V' => if (!handlers.checkDefault(fd, sess.conn, req.payload, a)) return,
             'X' => return,
             else => {
                 _ = sendFrame(fd, 'E', "unknown command");
@@ -455,7 +458,9 @@ pub fn forbiddenStatement(sql: []const u8) bool {
     return false;
 }
 
-fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool {
+fn query(fd: c_int, sess: *Session, payload: []const u8, a: std.mem.Allocator) bool {
+    const parts = handlers.splitDesc(payload);
+    const sql = parts.rest;
     if (forbiddenStatement(sql)) return sendFrame(fd, 'E', forbidden_msg);
     if (!singleStatement(sql)) return sendFrame(fd, 'E', "only one statement is accepted at a time");
     const w = firstWord(sql);
@@ -472,7 +477,8 @@ fn query(fd: c_int, sess: *Session, sql: []const u8, a: std.mem.Allocator) bool 
         return control(fd, sess, "ROLLBACK", "ROLLBACK", false);
     }
     if (anyOf(w, &.{ "SAVEPOINT", "RELEASE" })) return sendFrame(fd, 'E', "SAVEPOINT is not supported through the SQL endpoint");
-    if (handlers.serve(fd, sess.conn, sql, a, sess.in_txn, &sess.parts)) |keep| return keep;
+    if (handlers.serve(fd, sess.conn, sql, parts.desc, a, sess.in_txn, &sess.parts)) |keep| return keep;
+    if (parts.desc != null) return sendFrame(fd, 'E', "partition: the statement references a partitioned table but was not routed to its partition files");
 
     const zsql = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return false;
     var r: c.duckdb_result = undefined;

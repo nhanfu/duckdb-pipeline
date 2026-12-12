@@ -6,6 +6,7 @@ const partmanager = @import("../common/partmanager.zig");
 const partread = @import("partread.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
 const pgerr = @import("../common/pgerr.zig");
+const partbounds = @import("partbounds.zig");
 const writer = @import("duckonly_writer.zig");
 
 const PartSink = partmanager.PartSink;
@@ -26,6 +27,8 @@ const Dml = struct {
 };
 
 const Set = struct { col: []const u8, expr: []const u8 };
+
+const Pending = struct { dst: c.duckdb_connection, fc: []const Col, k: []const u8 };
 
 fn start(sql: []const u8, t: Tok) usize {
     const off = @intFromPtr(t.text.ptr) - @intFromPtr(sql.ptr);
@@ -196,7 +199,10 @@ const Run = struct {
     a: std.mem.Allocator,
     main_cols: []const writer.MainCol,
     key: []const u8,
+    route: partbounds.Route,
     opened: std.ArrayList(*PartSink) = .empty,
+    pending: std.ArrayList(Pending) = .empty,
+    key_set: bool = false,
     sent_header: bool = false,
     count: u64 = 0,
     err: ?[]const u8 = null,
@@ -265,6 +271,7 @@ const Run = struct {
 
     fn updateKey(self: *Run, dst: c.duckdb_connection, fc: []const Col, k: []const u8) error{Dml}!void {
         const a = self.a;
+        self.pending.append(a, .{ .dst = dst, .fc = fc, .k = k }) catch return self.fail("out of memory", .{});
         var why: []const u8 = "";
         const sets = parseSets(self.d.sets, a, &why) orelse return self.fail("{s}", .{if (why.len > 0) why["partition: ".len..] else "out of memory"});
         var exprs = a.alloc(?[]const u8, fc.len) catch return self.fail("out of memory", .{});
@@ -285,11 +292,17 @@ const Run = struct {
             else
                 q.print(a, "{s}.{s}", .{ writer.qi(a, self.d.alias), writer.qi(a, col.name) }) catch return self.fail("out of memory", .{});
         }
-        q.print(a, " FROM {s} WHERE {s}", .{ self.d.target, self.d.where }) catch return self.fail("out of memory", .{});
+        q.print(a, " FROM {s}{s}{s}", .{ self.d.target, if (self.d.where.len > 0) " WHERE " else "", self.d.where }) catch return self.fail("out of memory", .{});
         try self.exec(dst, q.items, k);
-        defer _ = partread.execOn(dst, "DROP TABLE IF EXISTS " ++ upd_table, a);
-        const del = std.fmt.allocPrint(a, "DELETE FROM {s} WHERE {s}", .{ self.d.target, self.d.where }) catch return self.fail("out of memory", .{});
+        const del = std.fmt.allocPrint(a, "DELETE FROM {s}{s}{s}", .{ self.d.target, if (self.d.where.len > 0) " WHERE " else "", self.d.where }) catch return self.fail("out of memory", .{});
         try self.exec(dst, del, k);
+        self.key_set = key_set;
+    }
+
+    fn finishUpdate(self: *Run, dst: c.duckdb_connection, fc: []const Col, k: []const u8) error{Dml}!void {
+        const a = self.a;
+        const key_set = self.key_set;
+        defer _ = partread.execOn(dst, "DROP TABLE IF EXISTS " ++ upd_table, a);
         const n_text = writer.scalarText(dst, "SELECT count(*) FROM " ++ upd_table, a) orelse return self.fail("cannot count the updated rows", .{});
         const n = std.fmt.parseInt(u64, n_text, 10) catch 0;
         const tq = writer.qi(a, self.d.table);
@@ -297,13 +310,13 @@ const Run = struct {
         if (!key_set) {
             try self.exec(dst, std.fmt.allocPrint(a, "INSERT INTO {s} SELECT * FROM {s}", .{ tq, upd_table }) catch return self.fail("out of memory", .{}), k);
         } else {
-            const nulls = writer.scalarText(dst, std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ upd_table, kq }) catch return self.fail("out of memory", .{}), a) orelse "?";
-            if (!std.mem.eql(u8, nulls, "0")) {
-                self.err = pgerr.noPartition(a, self.d.table, self.key, null);
+            const rexpr = self.route.expr(a, kq) catch return self.fail("out of memory", .{});
+            if (self.route.failingWhere(dst, a, upd_table, kq, rexpr)) |e| {
+                self.err = e;
                 return error.Dml;
             }
             var kr: c.duckdb_result = undefined;
-            try self.query(dst, std.fmt.allocPrint(a, "SELECT DISTINCT CAST({s} AS VARCHAR) FROM {s}", .{ kq, upd_table }) catch return self.fail("out of memory", .{}), k, &kr);
+            try self.query(dst, std.fmt.allocPrint(a, "SELECT DISTINCT {s} FROM {s}", .{ rexpr, upd_table }) catch return self.fail("out of memory", .{}), k, &kr);
             const nk: usize = @intCast(c.duckdb_row_count(&kr));
             const moved = a.alloc([]const u8, nk) catch {
                 c.duckdb_destroy_result(&kr);
@@ -317,7 +330,7 @@ const Run = struct {
             c.duckdb_destroy_result(&kr);
             for (moved) |k2| {
                 if (!partmanager.validKey(k2)) return self.fail("value {s} = '{s}' is not valid", .{ self.key, k2 });
-                const filter = std.fmt.allocPrint(a, "SELECT * FROM {s} WHERE CAST({s} AS VARCHAR) = {s}", .{ upd_table, kq, writer.sqlString(a, k2) catch "''" }) catch return self.fail("out of memory", .{});
+                const filter = std.fmt.allocPrint(a, "SELECT * FROM {s} WHERE {s} = {s}", .{ upd_table, rexpr, writer.sqlString(a, k2) catch "''" }) catch return self.fail("out of memory", .{});
                 if (std.mem.eql(u8, k2, k)) {
                     try self.exec(dst, std.fmt.allocPrint(a, "INSERT INTO {s} {s}", .{ tq, filter }) catch return self.fail("out of memory", .{}), k);
                     continue;
@@ -362,19 +375,30 @@ pub fn handle(req: sqlendpoint.Request, w: []const u8) bool {
     const pi = repl.main.tables[ti].part orelse return reject(out, "partition: table has no partition writer");
     if (!repl.writable(repl.main.tables[ti])) return reject(out, "partition: writing directly to a partition table through the endpoint requires only=on for the database or the table");
     const key = repl.parts[pi].key;
-    if (d.where.len == 0) return rejectFmt(out, "{s} on partition table {s} needs WHERE {s} = constant or {s} IN (constants, ...); statements that touch every partition file are not supported", .{ w, d.table, key, key });
-    const sel = std.fmt.allocPrint(a, "SELECT 1 FROM {s} WHERE {s}", .{ d.target, d.where }) catch return reject(out, "partition: out of memory");
-    const keys = switch (partread.pinnedKeys(repl, req.conn, sel, a)) {
-        .ok => |p| blk: {
-            if (p.pi != pi) return reject(out, "partition: a statement can only use tables of the same partition");
-            break :blk p.keys;
-        },
-        .err => |e| return rejectFmt(out, "{s} on partition table {s} needs WHERE {s} = constant or {s} IN (constants, ...) combined with AND; statements that touch every partition file are not supported ({s})", .{ w, d.table, key, key, e }),
-    };
     const main_cols = writer.mainColumns(req.conn, d.table, a) orelse return reject(out, "partition: cannot read the column list");
     if (main_cols.len == 0) return rejectFmt(out, "table {s} does not exist in DuckDB yet", .{d.table});
+    const key_idx = writer.findMain(main_cols, key) orelse return rejectFmt(out, "table {s} has no key column {s}", .{ d.table, key });
+    const route = switch (partbounds.routeFor(a, req.desc, d.table, main_cols[key_idx].name, main_cols[key_idx].type_name)) {
+        .ok => |r| r,
+        .err => |e| return reject(out, e),
+    };
+    const keys = if (route.native) |t| blk: {
+        var list: std.ArrayList([]const u8) = .empty;
+        for (t.leaves) |l| if (l.scan) list.append(a, l.name) catch return reject(out, "partition: out of memory");
+        break :blk list.items;
+    } else blk: {
+        if (d.where.len == 0) return rejectFmt(out, "{s} on partition table {s} needs WHERE {s} = constant or {s} IN (constants, ...); statements that touch every partition file are not supported", .{ w, d.table, key, key });
+        const sel = std.fmt.allocPrint(a, "SELECT 1 FROM {s} WHERE {s}", .{ d.target, d.where }) catch return reject(out, "partition: out of memory");
+        break :blk switch (partread.pinnedKeys(repl, req.conn, sel, a)) {
+            .ok => |p| inner: {
+                if (p.pi != pi) return reject(out, "partition: a statement can only use tables of the same partition");
+                break :inner p.keys;
+            },
+            .err => |e| return rejectFmt(out, "{s} on partition table {s} needs WHERE {s} = constant or {s} IN (constants, ...) combined with AND; statements that touch every partition file are not supported ({s})", .{ w, d.table, key, key, e }),
+        };
+    };
 
-    var run: Run = .{ .out = out, .conn = req.conn, .repl = repl, .pi = pi, .d = d, .sql = req.sql, .txn = if (req.in_txn) req.parts else null, .a = a, .main_cols = main_cols, .key = key };
+    var run: Run = .{ .out = out, .conn = req.conn, .repl = repl, .pi = pi, .d = d, .sql = req.sql, .txn = if (req.in_txn) req.parts else null, .a = a, .main_cols = main_cols, .key = key, .route = route };
     var failed = false;
     for (keys) |k| {
         if (!partmanager.validKey(k)) {
@@ -386,6 +410,11 @@ pub fn handle(req: sqlendpoint.Request, w: []const u8) bool {
             failed = true;
             break;
         };
+        for (run.pending.items) |pu| run.finishUpdate(pu.dst, pu.fc, pu.k) catch {
+            failed = true;
+        };
+        run.pending.clearRetainingCapacity();
+        if (failed) break;
     }
     if (failed) {
         for (run.opened.items) |ps| {

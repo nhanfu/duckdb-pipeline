@@ -33,6 +33,12 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/fmgroids.h"
+#include "access/table.h"
+#include "catalog/partition.h"
+#include "partitioning/partdesc.h"
+#include "utils/partcache.h"
+#include "utils/rel.h"
+#include "utils/syscache.h"
 #include "duck.h"
 
 #include <arpa/inet.h>
@@ -47,6 +53,9 @@
 
 #define DUCK_PG_ERROR '\x02'
 #define DUCK_PG_DETAIL '\x1f'
+#define DUCK_DESC_MARK '\x01'
+#define DUCK_DESC_REC '\x1e'
+#define DUCK_DESC_FLD '\x1f'
 
 #ifdef WIN32
 #define MSG_NOSIGNAL 0
@@ -73,6 +82,12 @@ static ssize_t io_read_raw(int fd, char *buf, size_t n)
 }
 #define endpoint_close close
 #endif
+
+static List *plan_partition_parents(PlannedStmt *ps);
+static char *with_partition_desc(List *parents, const char *sql);
+static void append_partition_desc(StringInfo s, List *parents);
+static bool native_parent(Oid relid);
+static List *desc_note(List *parents, Oid parent, Oid leaf);
 
 static ExecutorRun_hook_type prev_ExecutorRun = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
@@ -776,11 +791,16 @@ static bool route_read(QueryDesc *qd)
 	char err[1024] = "";
 	int rc;
 
-	char *sql = bound_text(qd);
+	List *parents = plan_partition_parents(qd->plannedstmt);
+	char *sql = with_partition_desc(parents, bound_text(qd));
 
 	rc = endpoint_exec(sql, &res, err, sizeof err);
 	if (rc == 1)
 		report_pg_error(err);
+	if (rc == 1 && parents != NIL)
+		ereport(ERROR, (errmsg("duck: reading the partitioned table was rejected: %s", strncmp(err, "partition: ", 11) == 0 ? err + 11 : err)));
+	if (rc == -1 && parents != NIL)
+		ereport(ERROR, (errmsg("duck: cannot read the partitioned table: lost connection to the SQL endpoint")));
 	if (rc == 1 && strncmp(err, "partition: ", 11) == 0)
 		ereport(ERROR, (errmsg("duck: reading the partition table was rejected: %s", err + 11)));
 	if (txn_open && rc != 0)
@@ -790,7 +810,7 @@ static bool route_read(QueryDesc *qd)
 		elog(DEBUG1, "duck: read through DuckDB failed (%d), falling back to Postgres: %s", rc, err);
 		return false;
 	}
-	if (!deliver_rows(qd, &res, false))
+	if (!deliver_rows(qd, &res, parents != NIL))
 	{
 		elog(DEBUG1, "duck: cannot convert the DuckDB result to Postgres types, falling back to Postgres");
 		return false;
@@ -828,6 +848,212 @@ static bool insert_into_partition(QueryDesc *qd)
 	return relation_partitioned(rte->relid);
 }
 
+typedef struct DescParent
+{
+	Oid parent;
+	List *scan;
+} DescParent;
+
+static bool native_parent(Oid relid)
+{
+	return OidIsValid(relid) && get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE && relation_partitioned(relid);
+}
+
+static Oid native_leaf_parent(Oid relid)
+{
+	Oid parent;
+
+	if (!OidIsValid(relid) || !get_rel_relispartition(relid))
+		return InvalidOid;
+	parent = get_partition_parent(relid, true);
+	return native_parent(parent) ? parent : InvalidOid;
+}
+
+static List *desc_note(List *parents, Oid parent, Oid leaf)
+{
+	ListCell *lc;
+	DescParent *dp = NULL;
+
+	foreach (lc, parents)
+	{
+		DescParent *x = (DescParent *) lfirst(lc);
+
+		if (x->parent == parent)
+			dp = x;
+	}
+	if (dp == NULL)
+	{
+		dp = palloc0(sizeof(DescParent));
+		dp->parent = parent;
+		parents = lappend(parents, dp);
+	}
+	if (OidIsValid(leaf))
+		dp->scan = list_append_unique_oid(dp->scan, leaf);
+	return parents;
+}
+
+static void desc_text(StringInfo s, const char *text)
+{
+	const char *c;
+
+	for (c = text; *c != '\0'; c++)
+		if (*c == DUCK_DESC_MARK || *c == DUCK_DESC_REC || *c == DUCK_DESC_FLD)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: partition bound values and names cannot contain control characters")));
+	appendStringInfoString(s, text);
+}
+
+static void desc_const(StringInfo s, Node *node)
+{
+	Const *c = castNode(Const, node);
+	Oid typout;
+	bool varlena;
+
+	appendStringInfoChar(s, DUCK_DESC_FLD);
+	if (c->constisnull)
+	{
+		appendStringInfoChar(s, 'N');
+		return;
+	}
+	getTypeOutputInfo(c->consttype, &typout, &varlena);
+	appendStringInfoChar(s, 'v');
+	desc_text(s, OidOutputFunctionCall(typout, c->constvalue));
+}
+
+static void desc_range_datum(StringInfo s, Node *node)
+{
+	PartitionRangeDatum *d = castNode(PartitionRangeDatum, node);
+
+	if (d->kind == PARTITION_RANGE_DATUM_MINVALUE)
+		appendStringInfo(s, "%cm", DUCK_DESC_FLD);
+	else if (d->kind == PARTITION_RANGE_DATUM_MAXVALUE)
+		appendStringInfo(s, "%cM", DUCK_DESC_FLD);
+	else
+		desc_const(s, d->value);
+}
+
+static PartitionBoundSpec *leaf_bound(Oid leaf)
+{
+	HeapTuple tup = SearchSysCache1(RELOID, ObjectIdGetDatum(leaf));
+	PartitionBoundSpec *spec = NULL;
+	Datum d;
+	bool isnull;
+
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "duck: cache lookup failed for relation %u", leaf);
+	d = SysCacheGetAttr(RELOID, tup, Anum_pg_class_relpartbound, &isnull);
+	if (!isnull)
+		spec = castNode(PartitionBoundSpec, stringToNode(TextDatumGetCString(d)));
+	ReleaseSysCache(tup);
+	if (spec == NULL)
+		elog(ERROR, "duck: partition %u has no bound", leaf);
+	return spec;
+}
+
+static bool file_key_name(const char *name)
+{
+	const char *c;
+
+	if (*name == '\0' || strlen(name) > 64)
+		return false;
+	for (c = name; *c != '\0'; c++)
+		if (!(isalnum((unsigned char) *c) || *c == '_' || *c == '-'))
+			return false;
+	return true;
+}
+
+static void desc_parent(StringInfo s, DescParent *dp)
+{
+	Relation rel = table_open(dp->parent, AccessShareLock);
+	PartitionKey key = RelationGetPartitionKey(rel);
+	PartitionDesc pd = RelationGetPartitionDesc(rel, true);
+	const char *relname = RelationGetRelationName(rel);
+	int i;
+
+	if (key->partnatts != 1 || key->partattrs[0] == 0)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: partitioned table \"%s\" must be partitioned by one plain column", relname)));
+	appendStringInfo(s, "T%c%u%c", DUCK_DESC_FLD, dp->parent, DUCK_DESC_FLD);
+	desc_text(s, relname);
+	appendStringInfo(s, "%c%c%c", DUCK_DESC_FLD, (char) key->strategy, DUCK_DESC_FLD);
+	desc_text(s, get_attname(dp->parent, key->partattrs[0], false));
+	appendStringInfoChar(s, DUCK_DESC_FLD);
+	desc_text(s, format_type_be(key->parttypid[0]));
+	appendStringInfoChar(s, DUCK_DESC_REC);
+	for (i = 0; i < pd->nparts; i++)
+	{
+		Oid leaf = pd->oids[i];
+		char *name = get_rel_name(leaf);
+		PartitionBoundSpec *spec;
+		ListCell *lc;
+
+		if (!pd->is_leaf[i])
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: multi-level partitioning is not supported (partition \"%s\" of \"%s\" is partitioned)", name, relname)));
+		if (!file_key_name(name))
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: partition name \"%s\" cannot be used as a file name; use letters, digits, '_' or '-' and at most 64 characters", name)));
+		spec = leaf_bound(leaf);
+		appendStringInfo(s, "P%c%u%c%s%c%c", DUCK_DESC_FLD, leaf, DUCK_DESC_FLD, name, DUCK_DESC_FLD, list_member_oid(dp->scan, leaf) ? '1' : '0');
+		if (spec->is_default)
+			appendStringInfo(s, "%cD", DUCK_DESC_FLD);
+		else if (spec->strategy == PARTITION_STRATEGY_LIST)
+		{
+			appendStringInfo(s, "%cL", DUCK_DESC_FLD);
+			foreach (lc, spec->listdatums)
+				desc_const(s, lfirst(lc));
+		}
+		else if (spec->strategy == PARTITION_STRATEGY_RANGE)
+		{
+			appendStringInfo(s, "%cR", DUCK_DESC_FLD);
+			desc_range_datum(s, linitial(spec->lowerdatums));
+			desc_range_datum(s, linitial(spec->upperdatums));
+		}
+		else
+			appendStringInfo(s, "%cH%c%d%c%d", DUCK_DESC_FLD, DUCK_DESC_FLD, spec->modulus, DUCK_DESC_FLD, spec->remainder);
+		appendStringInfoChar(s, DUCK_DESC_REC);
+	}
+	table_close(rel, AccessShareLock);
+}
+
+static List *plan_partition_parents(PlannedStmt *ps)
+{
+	ListCell *lc;
+	List *parents = NIL;
+
+	foreach (lc, ps->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		Oid parent;
+
+		if (rte->rtekind != RTE_RELATION)
+			continue;
+		if (native_parent(rte->relid))
+			parents = desc_note(parents, rte->relid, InvalidOid);
+		else if (OidIsValid(parent = native_leaf_parent(rte->relid)))
+			parents = desc_note(parents, parent, rte->relid);
+	}
+	return parents;
+}
+
+static void append_partition_desc(StringInfo s, List *parents)
+{
+	ListCell *lc;
+
+	appendStringInfoChar(s, DUCK_DESC_MARK);
+	foreach (lc, parents)
+		desc_parent(s, (DescParent *) lfirst(lc));
+	appendStringInfoChar(s, DUCK_DESC_MARK);
+}
+
+static char *with_partition_desc(List *parents, const char *sql)
+{
+	StringInfoData s;
+
+	if (parents == NIL)
+		return (char *) sql;
+	initStringInfo(&s);
+	append_partition_desc(&s, parents);
+	appendStringInfoString(&s, sql);
+	return s.data;
+}
+
 static void exec_write(const char *sql, DuckResult *res, const char *what, bool partition)
 {
 	if (partition && !txn_open && !IsTransactionBlock())
@@ -848,7 +1074,7 @@ static void route_write(QueryDesc *qd)
 	bool partition;
 
 	partition = !txn_open && !IsTransactionBlock() && insert_into_partition(qd);
-	exec_write(bound_text(qd), &res, partition ? "write to a partition table" : "write to DuckDB", partition);
+	exec_write(with_partition_desc(plan_partition_parents(qd->plannedstmt), bound_text(qd)), &res, partition ? "write to a partition table" : "write to DuckDB", partition);
 
 	p = strrchr(res.tag, ' ');
 	n = p != NULL ? strtoull(p + 1, NULL, 10) : 0;
@@ -1523,6 +1749,8 @@ static void copy_stream(CopyStmt *stmt, Oid relid, const CopyCsvOpts *csv, bool 
 	const char *p;
 
 	initStringInfo(&req);
+	if (partition && native_parent(relid))
+		append_partition_desc(&req, desc_note(NIL, relid, InvalidOid));
 	copy_put_u16(&req, (uint16) strlen(relname));
 	appendStringInfoString(&req, relname);
 	copy_put_u16(&req, (uint16) list_length(stmt->attlist));
@@ -1797,6 +2025,163 @@ static char *duck_ddl_text(const char *src, Node *stmt, int stmt_loc, List **seq
 	return out.data;
 }
 
+static List *pending_file_drops = NIL;
+
+static void schedule_file_drop(Oid parent, Oid leaf)
+{
+	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+
+	pending_file_drops = lappend(pending_file_drops, psprintf("%s%c%s", get_rel_name(parent), DUCK_DESC_FLD, get_rel_name(leaf)));
+	MemoryContextSwitchTo(old);
+}
+
+static void schedule_parent_drops(Oid parent)
+{
+	Relation rel = table_open(parent, AccessShareLock);
+	PartitionDesc pd = RelationGetPartitionDesc(rel, false);
+	int i;
+
+	for (i = 0; i < pd->nparts; i++)
+		schedule_file_drop(parent, pd->oids[i]);
+	table_close(rel, AccessShareLock);
+}
+
+static void flush_file_drops(bool commit)
+{
+	ListCell *lc;
+	List *drops = pending_file_drops;
+
+	pending_file_drops = NIL;
+	foreach (lc, drops)
+	{
+		char *item = (char *) lfirst(lc);
+		DuckResult res;
+		char err[1024] = "";
+
+		if (commit && endpoint_request('K', item, (uint32) strlen(item), &res, err, sizeof err) != 0)
+			ereport(WARNING, (errmsg("duck: cannot remove the DuckDB file of dropped partition \"%s\": %s", strchr(item, DUCK_DESC_FLD) + 1, err[0] != '\0' ? err : endpoint_fail)));
+		pfree(item);
+	}
+	list_free(drops);
+}
+
+static void check_partition_spec(CreateStmt *cs, const char *key)
+{
+	PartitionElem *pe;
+
+	if (list_length(cs->partspec->partParams) != 1)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: table \"%s\" must be partitioned by exactly one column", cs->relation->relname)));
+	pe = linitial_node(PartitionElem, cs->partspec->partParams);
+	if (pe->name == NULL)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: table \"%s\" cannot be partitioned by an expression", cs->relation->relname)));
+	if (key == NULL || pg_strcasecmp(pe->name, key) != 0)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION), errmsg("duck: table \"%s\" must be partitioned by column \"%s\", the key of its duck partition", cs->relation->relname, key != NULL ? key : "")));
+}
+
+static char *native_partition_ddl(PlannedStmt *pstmt, const char *src, bool *skip_duck)
+{
+	Node *stmt = pstmt->utilityStmt;
+	const DuckDbCfg *d = current_cfg();
+	const char *db = d != NULL ? d->name : "";
+	ListCell *lc;
+
+	*skip_duck = false;
+	if (IsA(stmt, CreateStmt))
+	{
+		CreateStmt *cs = (CreateStmt *) stmt;
+
+		if (cs->partbound != NULL)
+		{
+			Oid parent = RangeVarGetRelid(linitial_node(RangeVar, cs->inhRelations), NoLock, true);
+
+			if (!OidIsValid(parent) || !relation_partitioned(parent))
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: CREATE TABLE \"%s\" PARTITION OF needs a parent table bound to a duck partition", cs->relation->relname)));
+			if (cs->partspec != NULL)
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: multi-level partitioning is not supported (partition \"%s\" cannot be partitioned)", cs->relation->relname)));
+			if (!file_key_name(cs->relation->relname))
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: partition name \"%s\" cannot be used as a file name; use letters, digits, '_' or '-' and at most 64 characters", cs->relation->relname)));
+			*skip_duck = true;
+			return NULL;
+		}
+		if (cs->partspec != NULL)
+		{
+			int off = cs->partspec->location - pstmt->stmt_location;
+
+			if (!duck_partition_table(db, cs->relation->relname))
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: PARTITION BY on table \"%s\" needs a table line with write=partition:... in duck.databases_file", cs->relation->relname)));
+			check_partition_spec(cs, duck_partition_key(db, cs->relation->relname));
+			if (pstmt->stmt_location < 0 || off <= 0 || (size_t) off > strlen(src))
+				ereport(ERROR, (errmsg("duck: cannot locate the PARTITION BY clause of table \"%s\"", cs->relation->relname)));
+			return pnstrdup(src, off);
+		}
+		return NULL;
+	}
+	if (IsA(stmt, DropStmt) && ((DropStmt *) stmt)->removeType == OBJECT_TABLE)
+	{
+		int leaves = 0;
+		int others = 0;
+
+		foreach (lc, ((DropStmt *) stmt)->objects)
+		{
+			Oid relid = RangeVarGetRelid(makeRangeVarFromNameList((List *) lfirst(lc)), NoLock, true);
+			Oid parent = native_leaf_parent(relid);
+
+			if (OidIsValid(parent))
+			{
+				schedule_file_drop(parent, relid);
+				leaves++;
+				continue;
+			}
+			others++;
+			if (native_parent(relid))
+				schedule_parent_drops(relid);
+		}
+		if (leaves > 0 && others > 0)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: drop partitions in a DROP TABLE statement of their own")));
+		*skip_duck = leaves > 0;
+		return NULL;
+	}
+	if (IsA(stmt, AlterTableStmt) || IsA(stmt, RenameStmt))
+	{
+		RangeVar *rv = IsA(stmt, AlterTableStmt) ? ((AlterTableStmt *) stmt)->relation : ((RenameStmt *) stmt)->relation;
+		Oid relid = rv != NULL ? RangeVarGetRelid(rv, NoLock, true) : InvalidOid;
+
+		if (OidIsValid(native_leaf_parent(relid)))
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: ALTER TABLE and RENAME are not supported on partition \"%s\"; its rows live in a DuckDB file named after it", rv->relname)));
+		if (IsA(stmt, AlterTableStmt) && native_parent(relid))
+			foreach (lc, ((AlterTableStmt *) stmt)->cmds)
+			{
+				AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+				if (cmd->subtype == AT_AttachPartition || cmd->subtype == AT_DetachPartition || cmd->subtype == AT_DetachPartitionFinalize)
+					ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: ATTACH PARTITION and DETACH PARTITION are not supported on \"%s\"; use CREATE TABLE ... PARTITION OF and DROP TABLE", rv->relname)));
+			}
+	}
+	return NULL;
+}
+
+static void check_default_partition(Oid parent)
+{
+	StringInfoData s;
+	DuckResult res;
+	char err[1024] = "";
+	int rc;
+
+	CommandCounterIncrement();
+	if (!OidIsValid(get_default_partition_oid(parent)))
+		return;
+	initStringInfo(&s);
+	append_partition_desc(&s, desc_note(NIL, parent, InvalidOid));
+	rc = endpoint_request('V', s.data, (uint32) s.len, &res, err, sizeof err);
+	if (rc == -1)
+		ereport(ERROR, (errmsg("duck: cannot connect to the SQL endpoint while checking the default partition (%s)", endpoint_fail)));
+	if (rc == 1)
+	{
+		report_pg_error(err);
+		ereport(ERROR, (errmsg("duck: checking the default partition failed: %s", err)));
+	}
+}
+
 static int utility_depth = 0;
 
 static void run_utility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
@@ -1816,6 +2201,8 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 	bool ddl;
 	char *repl_sql = NULL;
 	List *repl_seqs = NIL;
+	bool skip_duck = false;
+	char *duck_src = NULL;
 
 	if (!db_only && duck_multi_db() && !replicator_session())
 	{
@@ -1842,11 +2229,21 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 	if (db_only && !ddl && !utility_allowed(stmt) && !replica_identity_stmt(stmt))
 		ereport(ERROR, (errmsg("duck: this statement writes data but duck.duckdb_only = on only allows INSERT/UPDATE/DELETE and DDL")));
 
-	if (ddl)
+	if (ddl && db_only)
+	{
+		char *src = stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len);
+
+		duck_src = native_partition_ddl(pstmt, src, &skip_duck);
+		if (duck_src == NULL)
+			duck_src = src;
+	}
+	else if (schema_ddl && IsA(stmt, CreateStmt) && ((CreateStmt *) stmt)->partspec != NULL && ddl_targets_replicated(stmt))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: PARTITION BY on a replicated table needs duck.duckdb_only = on")));
+	if (ddl && !skip_duck)
 	{
 		DuckResult res;
 		List *seqs;
-		char *sql = duck_ddl_text(stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len), pstmt->utilityStmt, pstmt->stmt_location, &seqs);
+		char *sql = duck_ddl_text(duck_src != NULL ? duck_src : stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len), pstmt->utilityStmt, pstmt->stmt_location, &seqs);
 		ListCell *sc;
 
 		txn_begin_if_needed();
@@ -1858,6 +2255,8 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 	if (!db_only && !table_ddl && schema_ddl && ddl_targets_replicated(stmt))
 		repl_sql = duck_ddl_text(stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len), pstmt->utilityStmt, pstmt->stmt_location, &repl_seqs);
 	run_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	if (skip_duck && IsA(stmt, CreateStmt) && !((CreateStmt *) stmt)->partbound->is_default)
+		check_default_partition(RangeVarGetRelid(linitial_node(RangeVar, ((CreateStmt *) stmt)->inhRelations), NoLock, false));
 	if (repl_sql != NULL)
 	{
 		ListCell *rc;
@@ -1928,7 +2327,11 @@ static void duck_xact_cb(XactEvent event, void *arg)
 			if (rc != 0)
 				ereport(ERROR, (errmsg("duck: DuckDB commit failed: %s", rc == 1 ? err : "lost connection to the SQL endpoint")));
 			break;
+		case XACT_EVENT_COMMIT:
+			flush_file_drops(true);
+			break;
 		case XACT_EVENT_ABORT:
+			flush_file_drops(false);
 			if (txn_open)
 				endpoint_exec("ROLLBACK", &res, err, sizeof err);
 			txn_open = false;
