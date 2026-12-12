@@ -40,6 +40,7 @@
 #include "utils/rel.h"
 #include "utils/syscache.h"
 #include "utils/catcache.h"
+#include "utils/pg_locale.h"
 #include "catalog/objectaccess.h"
 #include "duck.h"
 
@@ -973,6 +974,35 @@ static bool file_key_name(const char *name)
 	return true;
 }
 
+static bool collation_is_c(Oid coll)
+{
+#if PG_VERSION_NUM >= 180000
+	return pg_newlocale_from_collation(coll)->collate_is_c;
+#else
+	return lc_collate_is_c(coll);
+#endif
+}
+
+static void check_key_collation(PartitionKey key, const char *relname)
+{
+	Oid coll = key->partcollation[0];
+
+	if (!OidIsValid(coll))
+		return;
+	if (!get_collation_isdeterministic(coll))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: partitioned table \"%s\" cannot use the nondeterministic collation \"%s\" on its key; duck compares key values byte by byte", relname, get_collation_name(coll))));
+	if (key->strategy == PARTITION_STRATEGY_RANGE && !collation_is_c(coll))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: RANGE partitioning of \"%s\" by a text key needs COLLATE \"C\" or \"POSIX\" on the key column; duck compares bounds byte by byte, and collation \"%s\" orders text differently", relname, get_collation_name(coll))));
+}
+
+static void check_partitioned_table(Oid relid)
+{
+	Relation rel = table_open(relid, AccessShareLock);
+
+	check_key_collation(RelationGetPartitionKey(rel), RelationGetRelationName(rel));
+	table_close(rel, AccessShareLock);
+}
+
 static void desc_parent(StringInfo s, DescParent *dp)
 {
 	Relation rel = table_open(dp->parent, AccessShareLock);
@@ -983,6 +1013,7 @@ static void desc_parent(StringInfo s, DescParent *dp)
 
 	if (key->partnatts != 1 || key->partattrs[0] == 0)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: partitioned table \"%s\" must be partitioned by one plain column", relname)));
+	check_key_collation(key, relname);
 	appendStringInfo(s, "T%c%u%c", DUCK_DESC_FLD, dp->parent, DUCK_DESC_FLD);
 	desc_text(s, relname);
 	appendStringInfo(s, "%c%c%c", DUCK_DESC_FLD, (char) key->strategy, DUCK_DESC_FLD);
@@ -2335,6 +2366,11 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 	if (!db_only && !table_ddl && schema_ddl && ddl_targets_replicated(stmt))
 		repl_sql = duck_ddl_text(stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len), pstmt->utilityStmt, pstmt->stmt_location, &repl_seqs);
 	run_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	if (ddl && db_only && IsA(stmt, CreateStmt) && ((CreateStmt *) stmt)->partspec != NULL && ((CreateStmt *) stmt)->partbound == NULL)
+	{
+		CommandCounterIncrement();
+		check_partitioned_table(RangeVarGetRelid(((CreateStmt *) stmt)->relation, NoLock, false));
+	}
 	if (skip_duck && IsA(stmt, CreateStmt))
 	{
 		CreateStmt *cs = (CreateStmt *) stmt;
