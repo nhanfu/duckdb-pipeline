@@ -2035,14 +2035,44 @@ static char *duck_ddl_text(const char *src, Node *stmt, int stmt_loc, List **seq
 	return out.data;
 }
 
+typedef struct FileDrop
+{
+	char *item;
+	SubTransactionId subid;
+} FileDrop;
+
 static List *pending_file_drops = NIL;
 
 static void schedule_file_drop(Oid parent, Oid leaf)
 {
 	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+	FileDrop *fd = palloc(sizeof(FileDrop));
 
-	pending_file_drops = lappend(pending_file_drops, psprintf("%s%c%s", get_rel_name(parent), DUCK_DESC_FLD, get_rel_name(leaf)));
+	fd->item = psprintf("%s%c%s", get_rel_name(parent), DUCK_DESC_FLD, get_rel_name(leaf));
+	fd->subid = GetCurrentSubTransactionId();
+	pending_file_drops = lappend(pending_file_drops, fd);
 	MemoryContextSwitchTo(old);
+}
+
+static void subxact_file_drops(bool commit, SubTransactionId sub, SubTransactionId parent)
+{
+	ListCell *lc;
+
+	foreach (lc, pending_file_drops)
+	{
+		FileDrop *fd = (FileDrop *) lfirst(lc);
+
+		if (fd->subid != sub)
+			continue;
+		if (commit)
+		{
+			fd->subid = parent;
+			continue;
+		}
+		pending_file_drops = foreach_delete_current(pending_file_drops, lc);
+		pfree(fd->item);
+		pfree(fd);
+	}
 }
 
 static void schedule_parent_drops(Oid parent)
@@ -2064,13 +2094,15 @@ static void flush_file_drops(bool commit)
 	pending_file_drops = NIL;
 	foreach (lc, drops)
 	{
-		char *item = (char *) lfirst(lc);
+		FileDrop *fd = (FileDrop *) lfirst(lc);
+		char *item = fd->item;
 		DuckResult res;
 		char err[1024] = "";
 
 		if (commit && endpoint_request('K', item, (uint32) strlen(item), &res, err, sizeof err) != 0)
 			ereport(WARNING, (errmsg("duck: cannot remove the DuckDB file of dropped partition \"%s\": %s", strchr(item, DUCK_DESC_FLD) + 1, err[0] != '\0' ? err : endpoint_fail)));
 		pfree(item);
+		pfree(fd);
 	}
 	list_free(drops);
 }
@@ -2357,6 +2389,8 @@ static void duck_subxact_cb(SubXactEvent event, SubTransactionId mySubid, SubTra
 {
 	if (event == SUBXACT_EVENT_ABORT_SUB && txn_wrote)
 		txn_poisoned = true;
+	if (event == SUBXACT_EVENT_ABORT_SUB || event == SUBXACT_EVENT_COMMIT_SUB)
+		subxact_file_drops(event == SUBXACT_EVENT_COMMIT_SUB, mySubid, parentSubid);
 }
 
 void duck_route_init(void)
