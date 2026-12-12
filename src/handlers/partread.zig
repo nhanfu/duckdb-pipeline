@@ -7,7 +7,6 @@ const sqllex = @import("../common/sqllex.zig");
 const Value = std.json.Value;
 
 const read_threads = "2";
-const max_keys: usize = 64;
 
 const Base = struct { ti: usize, qual: []const u8 };
 
@@ -369,7 +368,6 @@ pub fn pinnedKeys(repl: *partmanager.Ctx, conn: c.duckdb_connection, select_sql:
     walk(&st, field(root, "statements") orelse return .{ .err = "partition: cannot read the syntax tree" });
     if (st.err) |e| return .{ .err = e };
     if (st.refs.items.len == 0) return .{ .err = "partition: the statement does not reference a partition table" };
-    if (st.keys.items.len > max_keys) return .{ .err = std.fmt.allocPrint(a, "partition: at most {d} key values per statement", .{max_keys}) catch "partition: too many key values" };
     const pi = repl.main.tables[st.refs.items[0]].read_part.?;
     for (st.refs.items) |ti| if (repl.main.tables[ti].read_part.? != pi) return .{ .err = "partition: a statement can only use tables of the same partition" };
     return .{ .ok = .{ .pi = pi, .keys = st.keys.items } };
@@ -392,7 +390,6 @@ pub fn read(req: sqlendpoint.Request, w: []const u8) bool {
     walk(&st, field(root, "statements") orelse return false);
     if (st.err) |e| return reject(out, e);
     if (st.refs.items.len == 0) return false;
-    if (st.keys.items.len > max_keys) return rejectFmt(out, "at most {d} key values per query", .{max_keys});
     const pi = repl.main.tables[st.refs.items[0]].read_part.?;
     for (st.refs.items) |ti| if (repl.main.tables[ti].read_part.? != pi) return reject(out, "partition: a query can only read tables of the same partition");
     const main_cols = a.alloc([]Col, st.refs.items.len) catch return false;

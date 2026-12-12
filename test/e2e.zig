@@ -34,6 +34,7 @@ test {
     _ = @import("e2e/partition_name_literal.zig");
     _ = @import("e2e/partition_read.zig");
     _ = @import("e2e/partition_multi_key_read.zig");
+    _ = @import("e2e/partition_many_keys.zig");
     _ = @import("e2e/endpoint_socket_limits.zig");
     _ = @import("e2e/memory_budget.zig");
     _ = @import("e2e/partition_write.zig");

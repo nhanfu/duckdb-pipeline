@@ -17,20 +17,16 @@ test "COPY into a non-partition DuckDB table streams in batches and is all-or-no
     try c.waitEndpoint("SELECT count(*) FROM np_t", "0", 60);
 
     const bin = try c.path("batch_binary.bin");
-    _ = try c.psqlRaw("postgres", try std.fmt.allocPrint(a,
-        "\\copy (SELECT g::bigint AS id, (g % 100)::int4 AS qty, CASE WHEN g % 7 = 0 THEN NULL ELSE 'n' || g END AS note FROM generate_series(1, 25000) g) TO '{s}' (FORMAT binary)", .{bin}));
+    _ = try c.psqlRaw("postgres", try std.fmt.allocPrint(a, "\\copy (SELECT g::bigint AS id, (g % 100)::int4 AS qty, CASE WHEN g % 7 = 0 THEN NULL ELSE 'n' || g END AS note FROM generate_series(1, 25000) g) TO '{s}' (FORMAT binary)", .{bin}));
 
     const csv_more = try c.path("batch_csv.csv");
-    _ = try c.psqlRaw("postgres", try std.fmt.allocPrint(a,
-        "\\copy (SELECT g + 25000 AS id, (g % 100)::text AS qty, CASE WHEN g % 7 = 0 THEN NULL ELSE 'n' || (g + 25000) END AS note FROM generate_series(1, 25000) g) TO '{s}' (FORMAT csv)", .{csv_more}));
+    _ = try c.psqlRaw("postgres", try std.fmt.allocPrint(a, "\\copy (SELECT g + 25000 AS id, (g % 100)::text AS qty, CASE WHEN g % 7 = 0 THEN NULL ELSE 'n' || (g + 25000) END AS note FROM generate_series(1, 25000) g) TO '{s}' (FORMAT csv)", .{csv_more}));
 
     const bad = try c.path("bad_row.csv");
-    _ = try c.psqlRaw("postgres", try std.fmt.allocPrint(a,
-        "\\copy (SELECT g + 50000 AS id, CASE WHEN g = 15000 THEN 'abc' ELSE (g % 100)::text END AS qty, 'x' AS note FROM generate_series(1, 20000) g) TO '{s}' (FORMAT csv)", .{bad}));
+    _ = try c.psqlRaw("postgres", try std.fmt.allocPrint(a, "\\copy (SELECT g + 50000 AS id, CASE WHEN g = 15000 THEN 'abc' ELSE (g % 100)::text END AS qty, 'x' AS note FROM generate_series(1, 20000) g) TO '{s}' (FORMAT csv)", .{bad}));
 
     const good_txn = try c.path("txn_rows.csv");
-    _ = try c.psqlRaw("postgres", try std.fmt.allocPrint(a,
-        "\\copy (SELECT g + 100000 AS id, (g % 100)::text AS qty, 't' AS note FROM generate_series(1, 3000) g) TO '{s}' (FORMAT csv)", .{good_txn}));
+    _ = try c.psqlRaw("postgres", try std.fmt.allocPrint(a, "\\copy (SELECT g + 100000 AS id, (g % 100)::text AS qty, 't' AS note FROM generate_series(1, 3000) g) TO '{s}' (FORMAT csv)", .{good_txn}));
 
     _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");

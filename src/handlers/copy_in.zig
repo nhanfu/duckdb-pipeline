@@ -17,7 +17,6 @@ const PartSink = partmanager.PartSink;
 const ParquetSink = parquet_sink.ParquetSink;
 const Feed = row_feed.Feed;
 
-const max_keys: usize = 64;
 const decode_rows: usize = 2048;
 const cell_flush_bytes: usize = 8 * 1024 * 1024;
 const signature = "PGCOPY\n\xff\r\n\x00";
@@ -626,7 +625,7 @@ fn projSql(cp: *CopyIn, path: []const u8, a: std.mem.Allocator) ![]const u8 {
 }
 
 fn keyList(conn: c.duckdb_connection, src: []const u8, kname: []const u8, a: std.mem.Allocator) ?[][]const u8 {
-    const q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT CAST({s} AS VARCHAR) AS k FROM ({s}) AS __p ORDER BY k LIMIT {d}", .{ dw.qi(a, kname), src, max_keys + 1 }, 0) catch return null;
+    const q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT CAST({s} AS VARCHAR) AS k FROM ({s}) AS __p ORDER BY k", .{ dw.qi(a, kname), src }, 0) catch return null;
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
     if (c.duckdb_query(conn, q.ptr, &r) != c.DuckDBSuccess) return null;
@@ -669,7 +668,6 @@ fn load(out: Out, conn: c.duckdb_connection, cp: *CopyIn, path: []const u8, tota
     const nulls = dw.scalarText(conn, nulls_q, a) orelse return partread.reject(out, "partition: cannot check the key column");
     if (!std.mem.eql(u8, nulls, "0")) return partread.rejectFmt(out, "{s} rows have NULL {s}", .{ nulls, kname });
     const keys = keyList(conn, src, kname, a) orelse return partread.reject(out, "partition: cannot read the key list");
-    if (keys.len > max_keys) return partread.rejectFmt(out, "at most {d} values of {s} per COPY", .{ max_keys, kname });
     for (keys) |k| if (!partmanager.validKey(k)) return partread.rejectFmt(out, "value {s} = '{s}' is not valid", .{ kname, k });
 
     var cols: std.ArrayList(u8) = .empty;

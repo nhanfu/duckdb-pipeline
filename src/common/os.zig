@@ -107,6 +107,18 @@ pub fn killSelf() void {
     _ = std.c.kill(std.c.getpid(), .KILL);
 }
 
+pub fn raiseOpenFileLimit() void {
+    if (windows) return;
+    var lim: std.c.rlimit = undefined;
+    if (std.c.getrlimit(.NOFILE, &lim) != 0) return;
+    for ([_]std.c.rlim_t{ lim.max, 1 << 20, 10240 }) |want| {
+        if (want <= lim.cur or want > lim.max) continue;
+        var next = lim;
+        next.cur = want;
+        if (std.c.setrlimit(.NOFILE, &next) == 0) return;
+    }
+}
+
 pub fn connRead(fd: c_int, buf: []u8) isize {
     if (windows) return @intCast(c._read(fd, buf.ptr, @intCast(@min(buf.len, 32768))));
     return c.recv(fd, @ptrCast(buf.ptr), buf.len, 0);

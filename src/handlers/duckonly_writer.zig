@@ -14,7 +14,6 @@ const Tok = sqllex.Tok;
 const Out = sqlendpoint.Out;
 const Col = partread.Col;
 
-const max_keys: usize = 64;
 const insert_batch_rows: usize = 1000;
 const src_table = "temp.main.__duck_part_src";
 const stage_table = "temp.main.__duck_part_stage";
@@ -375,7 +374,7 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
     const nulls_q = std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ stage_table, qi(a, kname) }) catch return false;
     const nulls = scalarText(conn, nulls_q, a) orelse return reject(out, "partition: cannot check the key column");
     if (!std.mem.eql(u8, nulls, "0")) return rejectFmt(out, "{s} rows have NULL {s}", .{ nulls, kname });
-    const keys_q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT CAST({s} AS VARCHAR) AS k FROM {s} ORDER BY k LIMIT {d}", .{ qi(a, kname), stage_table, max_keys + 1 }, 0) catch return false;
+    const keys_q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT CAST({s} AS VARCHAR) AS k FROM {s} ORDER BY k", .{ qi(a, kname), stage_table }, 0) catch return false;
     var kr: c.duckdb_result = undefined;
     if (c.duckdb_query(conn, keys_q.ptr, &kr) != c.DuckDBSuccess) {
         defer c.duckdb_destroy_result(&kr);
@@ -388,7 +387,6 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
     };
     for (keys, 0..) |*k, i| k.* = valueText(&kr, 0, i, a) orelse "";
     c.duckdb_destroy_result(&kr);
-    if (nk > max_keys) return rejectFmt(out, "at most {d} values of {s} per INSERT statement", .{ max_keys, kname });
     for (keys) |k| if (!partmanager.validKey(k)) return rejectFmt(out, "value {s} = '{s}' is not valid", .{ kname, k });
     var ret_r: c.duckdb_result = undefined;
     var have_ret = false;
@@ -714,7 +712,7 @@ fn stageSql(s: Stream, nsrc: usize, path: []const u8) ![]const u8 {
 }
 
 fn stageKeys(conn: c.duckdb_connection, src: []const u8, a: std.mem.Allocator) ?[][]const u8 {
-    const q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT {s} FROM {s} ORDER BY 1 LIMIT {d}", .{ qi(a, stage_key), src, max_keys + 1 }, 0) catch return null;
+    const q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT {s} FROM {s} ORDER BY 1", .{ qi(a, stage_key), src }, 0) catch return null;
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
     if (c.duckdb_query(conn, q.ptr, &r) != c.DuckDBSuccess) return null;
@@ -744,6 +742,7 @@ fn insertWorker(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     while (i < w.jobs.len) : (i += w.step) {
         const j = &w.jobs[i];
         j.err = partread.execOn(j.conn, j.sql, std.heap.c_allocator);
+        restoreLimits(j.ps);
     }
     return null;
 }
@@ -804,7 +803,6 @@ fn streamCsv(s: Stream) bool {
         if (!std.mem.eql(u8, nulls, "0")) return rejectFmt(out, "partition: rows have NULL {s}", .{kname});
         keys = stageKeys(s.conn, src, a) orelse return reject(out, "partition: cannot read the key list");
     }
-    if (keys.len > max_keys) return rejectFmt(out, "at most {d} values of {s} per INSERT statement", .{ max_keys, kname });
     for (keys) |k| if (!partmanager.validKey(k)) return rejectFmt(out, "partition: value {s} = '{s}' is not valid", .{ kname, k });
     const total_text = scalarText(s.conn, std.fmt.allocPrint(a, "SELECT count(*) FROM {s}", .{src}) catch return reject(out, "partition: out of memory"), a) orelse "0";
     if (keys.len == 0) return out.frame('C', "INSERT 0 0");

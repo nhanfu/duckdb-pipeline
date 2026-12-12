@@ -82,8 +82,8 @@ test "queries that need several partitions of one table return the same rows as 
         if (k > 1) try many.appendSlice(a, ", ");
         try many.print(a, "{d}", .{k});
     }
-    const too_many = try c.query(try std.fmt.allocPrint(a, "SELECT count(*) FROM readings WHERE test_id IN ({s})", .{many.items}));
-    try cl.expect(std.mem.startsWith(u8, cl.lastLine(too_many), "E ") and std.mem.indexOf(u8, too_many, "at most 64") != null, "65 keys must be rejected with the limit, got '{s}'", .{too_many});
+    try expectSameAsPg(&c, try std.fmt.allocPrint(a, "SELECT count(*) FROM readings WHERE test_id IN ({s})", .{many.items}));
+    try expectScalar(&c, try std.fmt.allocPrint(a, "SELECT count(*) FROM readings WHERE test_id IN ({s})", .{many.items}), "65");
 
     failed = false;
 }

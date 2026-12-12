@@ -759,6 +759,7 @@ fn sleepUnlessStopped(cfg: Config, seconds: u32) void {
 
 pub fn run(cfg: Config) !void {
     dblock.init();
+    os.raiseOpenFileLimit();
     if (cfg.enc_key.len > 0 and !partmanager.setKey(cfg.enc_key)) return fail("the encryption key is not 64 hex characters");
     partmanager.mem_temp_base = cfg.db_path;
     var db: c.duckdb_database = undefined;
