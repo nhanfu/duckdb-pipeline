@@ -410,12 +410,13 @@ pub fn handle(req: sqlendpoint.Request, w: []const u8) bool {
             failed = true;
             break;
         };
-        for (run.pending.items) |pu| run.finishUpdate(pu.dst, pu.fc, pu.k) catch {
-            failed = true;
-        };
-        run.pending.clearRetainingCapacity();
-        if (failed) break;
     }
+    if (!failed) for (run.pending.items) |pu| {
+        run.finishUpdate(pu.dst, pu.fc, pu.k) catch {
+            failed = true;
+            break;
+        };
+    };
     if (failed) {
         for (run.opened.items) |ps| {
             _ = partsink.endPart(ps, false);
