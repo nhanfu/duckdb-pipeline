@@ -188,6 +188,50 @@ fn findCol(cols: []const Col, name: []const u8) ?usize {
     return null;
 }
 
+fn isIdentChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+fn wordAt(text: []const u8, i: usize, w: []const u8) bool {
+    if (i + w.len > text.len) return false;
+    if (i > 0 and isIdentChar(text[i - 1])) return false;
+    if (i + w.len < text.len and isIdentChar(text[i + w.len])) return false;
+    return std.ascii.eqlIgnoreCase(text[i .. i + w.len], w);
+}
+
+fn skipSpaces(text: []const u8, i: usize) usize {
+    var j = i;
+    while (j < text.len and text[j] == ' ') j += 1;
+    return j;
+}
+
+fn rewriteTableoid(a: std.mem.Allocator, text: []const u8, repl: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (wordAt(text, i, "tableoid")) {
+            var j = i + "tableoid".len;
+            const k = skipSpaces(text, j);
+            if (k + 1 < text.len and text[k] == ':' and text[k + 1] == ':') {
+                const m = skipSpaces(text, k + 2);
+                if (wordAt(text, m, "regclass")) j = m + "regclass".len;
+            }
+            try out.appendSlice(a, repl);
+            i = j;
+            continue;
+        }
+        try out.append(a, text[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
+fn returningFor(a: std.mem.Allocator, sql: []const u8, ret_start: usize, repl: []const u8) ![]const u8 {
+    const head = sql[0..ret_start];
+    const tail = try rewriteTableoid(a, sql[ret_start..], repl);
+    return std.fmt.allocPrint(a, "{s}{s}", .{ head, tail });
+}
+
 const Run = struct {
     out: Out,
     conn: c.duckdb_connection,
@@ -247,6 +291,26 @@ const Run = struct {
         if (!sqlendpoint.sendRowFrames(self.out, r)) return self.fail("out of memory", .{});
     }
 
+    fn routedName(self: *Run, kq: []const u8) error{Dml}![]const u8 {
+        const e = self.route.expr(self.a, kq) catch return self.fail("out of memory", .{});
+        return std.fmt.allocPrint(self.a, "({s})", .{e}) catch self.fail("out of memory", .{});
+    }
+
+    fn leafRet(self: *Run, ret: []const u8, repl: []const u8) error{Dml}![]const u8 {
+        if (self.route.native == null) return ret;
+        return rewriteTableoid(self.a, ret, repl) catch self.fail("out of memory", .{});
+    }
+
+    fn sqlFor(self: *Run, k: []const u8) error{Dml}![]const u8 {
+        const ret = self.d.returning orelse return self.sql;
+        if (self.route.native == null) return self.sql;
+        const base = @intFromPtr(self.sql.ptr);
+        const at = @intFromPtr(ret.ptr);
+        if (at < base or at > base + self.sql.len) return self.sql;
+        const lit = std.fmt.allocPrint(self.a, "'{s}'", .{k}) catch return self.fail("out of memory", .{});
+        return returningFor(self.a, self.sql, at - base, lit) catch self.fail("out of memory", .{});
+    }
+
     fn writeConn(self: *Run, ps: *PartSink) error{Dml}!c.duckdb_connection {
         return writer.writeConn(ps, self.txn, self.a) catch |e| self.fail("{s}", .{writer.errText(e)});
     }
@@ -261,7 +325,7 @@ const Run = struct {
         const dst = try self.writeConn(ps);
         if (self.d.update) return self.updateKey(dst, fc, k);
         var r: c.duckdb_result = undefined;
-        try self.query(dst, self.sql, k, &r);
+        try self.query(dst, try self.sqlFor(k), k, &r);
         defer c.duckdb_destroy_result(&r);
         if (self.d.returning != null) {
             self.count += c.duckdb_row_count(&r);
@@ -340,7 +404,7 @@ const Run = struct {
         }
         if (self.d.returning) |ret| {
             var r: c.duckdb_result = undefined;
-            try self.query(dst, std.fmt.allocPrint(a, "SELECT {s} FROM {s} AS {s}", .{ ret, upd_table, writer.qi(a, self.d.alias) }) catch return self.fail("out of memory", .{}), k, &r);
+            try self.query(dst, std.fmt.allocPrint(a, "SELECT {s} FROM {s} AS {s}", .{ try self.leafRet(ret, try self.routedName(kq)), upd_table, writer.qi(a, self.d.alias) }) catch return self.fail("out of memory", .{}), k, &r);
             defer c.duckdb_destroy_result(&r);
             try self.emit(&r);
         }
@@ -354,7 +418,7 @@ const Run = struct {
         var r: c.duckdb_result = undefined;
         try self.query(src, filter, k, &r);
         defer c.duckdb_destroy_result(&r);
-        _ = writer.insertRows(dst2, self.d.table, fc, &r, self.a) catch |e| return self.fail("moving rows to file {s} = {s} failed: {s}", .{ self.key, k2, writer.errText(e) });
+        _ = writer.insertRows(dst2, self.d.table, fc, &r, null, self.a) catch |e| return self.fail("moving rows to file {s} = {s} failed: {s}", .{ self.key, k2, writer.errText(e) });
     }
 };
 
@@ -464,7 +528,8 @@ pub fn handle(req: sqlendpoint.Request, w: []const u8) bool {
     if (d.returning != null and !run.sent_header) {
         var r: c.duckdb_result = undefined;
         defer c.duckdb_destroy_result(&r);
-        const q = std.fmt.allocPrintSentinel(a, "SELECT {s} FROM (SELECT * FROM {s} LIMIT 0) AS {s}", .{ d.returning.?, d.table, writer.qi(a, d.alias) }, 0) catch return reject(out, "partition: out of memory");
+        const hdr_ret = if (run.route.native != null) (rewriteTableoid(a, d.returning.?, "''") catch d.returning.?) else d.returning.?;
+        const q = std.fmt.allocPrintSentinel(a, "SELECT {s} FROM (SELECT * FROM {s} LIMIT 0) AS {s}", .{ hdr_ret, d.table, writer.qi(a, d.alias) }, 0) catch return reject(out, "partition: out of memory");
         if (c.duckdb_query(req.conn, q.ptr, &r) == c.DuckDBSuccess) _ = sqlendpoint.sendHeader(out, &r);
     }
     return out.frame('C', tag);
