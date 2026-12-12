@@ -9,6 +9,7 @@ For the architecture, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The full
 - **Replication:** Postgres keeps accepting writes, and duck syncs the changes into a DuckDB file through logical replication.
 - **DuckDB-only:** Postgres accepts INSERT/UPDATE/DELETE/COPY from clients but forwards them all to DuckDB, which does the work. Postgres does not store the rows. DDL runs on DuckDB first and then on Postgres, in the same transaction.
 - **Partitioned tables:** one DuckDB file per partition key (for example `test_id`). Several tables can write into the same file.
+- **Postgres declarative partitioning:** a partition table with `only=on` can be declared with `PARTITION BY LIST`, `RANGE` or `HASH` on its key column and `CREATE TABLE ... PARTITION OF`; each partition gets its own DuckDB file and rows are routed, pruned and moved like Postgres. See `docs/ARCHITECTURE.md` for what is supported.
 - **SQL endpoint:** a Unix socket (`<database_file>.sock`) for reading and writing DuckDB directly. Only the server's own OS user can connect.
 - **Encryption at rest:** new DuckDB files and temporary Parquet files are AES-encrypted. Each database has its own random key.
 - **Multiple databases:** one cluster can serve several databases, configured through a `databases.conf` file.

@@ -40,6 +40,7 @@ test {
     _ = @import("e2e/partition_pg_range.zig");
     _ = @import("e2e/partition_pg_hash.zig");
     _ = @import("e2e/partition_pg_row_move.zig");
+    _ = @import("e2e/partition_pg_unsupported.zig");
     _ = @import("e2e/endpoint_socket_limits.zig");
     _ = @import("e2e/memory_budget.zig");
     _ = @import("e2e/partition_write.zig");
