@@ -71,4 +71,5 @@ test {
     _ = @import("e2e/encryption_key_bootstrap.zig");
     _ = @import("e2e/endpoint_forbidden_statements.zig");
     _ = @import("e2e/partition_pg_identifiers.zig");
+    _ = @import("e2e/partition_concurrent_writers.zig");
 }

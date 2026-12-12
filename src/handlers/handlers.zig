@@ -45,14 +45,13 @@ pub fn serve(fd: c_int, conn: c.duckdb_connection, sql: []const u8, desc: ?[]con
     const out: sqlendpoint.Out = .{ .fd = fd, .buf = &buf, .a = a };
     const seen = partmanager.g_ctx orelse return null;
     if (desc == null and !partread.mentions(seen, sql)) return null;
-    const locked = partread.mentionsOnlyOff(seen, sql);
-    if (locked) dblock.lock();
+    dblock.lock();
     const handled = blk: {
         const ctx = partmanager.g_ctx orelse break :blk false;
         if (desc == null and !partread.mentions(ctx, sql)) break :blk false;
         break :blk route(.{ .out = out, .conn = conn, .sql = sql, .desc = desc, .a = a, .in_txn = in_txn, .ctx = ctx, .parts = parts });
     };
-    if (locked) dblock.unlock();
+    dblock.unlock();
     if (!handled) return null;
     return sqlendpoint.writeAll(fd, buf.items);
 }

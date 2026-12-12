@@ -68,17 +68,6 @@ pub fn mentions(repl: *partmanager.Ctx, sql: []const u8) bool {
     return false;
 }
 
-pub fn mentionsOnlyOff(repl: *partmanager.Ctx, sql: []const u8) bool {
-    var lx: sqllex.Lexer = .{ .sql = sql };
-    while (lx.next()) |tok| {
-        if (!tok.word) continue;
-        for (repl.main.tables) |t| {
-            if (t.read_part != null and !t.only and sqllex.identIs(tok, t.name)) return true;
-        }
-    }
-    return false;
-}
-
 pub fn refsPartition(repl: *partmanager.Ctx, sql: []const u8) bool {
     for (repl.main.tables) |t| {
         if (t.read_part != null and sqllex.tableRef(sql, t.name)) return true;
@@ -613,6 +602,8 @@ pub fn checkDefault(fd: c_int, conn: c.duckdb_connection, payload: []const u8, a
     const out: sqlendpoint.Out = .{ .fd = fd, .a = a };
     const parts = partbounds.split(payload);
     const desc = partbounds.parse(a, parts.desc orelse return out.frame('E', "partition: invalid request")) catch return out.frame('E', "partition: invalid partition descriptor");
+    dblock.lock();
+    defer dblock.unlock();
     const repl = partmanager.g_ctx orelse return out.frame('E', "partition: the replicator is not running");
     for (desc.tables) |*t| {
         const d = t.defaultLeaf() orelse continue;

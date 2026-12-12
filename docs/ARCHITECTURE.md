@@ -20,7 +20,7 @@ duck is a PostgreSQL extension. It replicates data from Postgres into a local Du
 | DuckDB-only writes | `src/handlers/duckonly_writer.zig` | Writes INSERT, UPDATE and DELETE on partition tables through the SQL endpoint when duckdb_only is on |
 | COPY ingest | `src/handlers/copy_in.zig` | Parses binary and CSV COPY streams record by record and loads them into partition files or normal tables |
 | SQL lexer | `src/common/sqllex.zig` | Tokenises SQL and recognises DDL for the replicator and partsink |
-| Lock | `src/common/dblock.zig` | pthread mutex, held for a whole replicator group and for each endpoint command |
+| Lock | `src/common/dblock.zig` | pthread mutex, held for a whole replicator group and for each endpoint command that touches a partition table (reads, writes, COPY, the DEFAULT check and partition file drops), whatever its `only=` setting |
 | Bridge | `src/ffi.zig` | The C function `duck_replicator_run`, called from `ext/duck.c` |
 | C header | `src/common/c.h` | C declarations used by the `c` module |
 
@@ -160,6 +160,7 @@ Each test creates its own Postgres cluster in a temporary directory, loads `libd
 | `partition_pg_row_move` | UPDATE of the key moves rows between LIST and RANGE partition files with the same tags, rows and `tableoid` as Postgres; a row moved into a later file is not updated twice; a move with no target partition, or onto an existing primary key, changes nothing in any file; ROLLBACK undoes a move |
 | `partition_pg_unsupported` | A wrong key column, multi-column or expression keys, PARTITION BY without a table line, multi-level partitioning, partition names that cannot be file names, DETACH PARTITION, ALTER/RENAME of a partition, DROP of a partition with other tables and INSERT into a partition by name are refused with a clear error and leave no rows or catalog entries behind |
 | `partition_pg_identifiers` | Column names containing `"` are quoted everywhere (replicator DDL, partition reads, the DEFAULT check), so a table owner without superuser rights cannot read server files through them; the temporary read DuckDBs run with `enable_external_access = false` and a locked configuration |
+| `partition_concurrent_writers` | 8 concurrent sessions writing and reading a partition table that is `only=on` on its own table line: no crash, every row kept |
 | `partition_multi_key_read` | Queries that need rows from several partition keys (IN, GROUP BY, ORDER BY LIMIT, UNION, self-join, subqueries) match Postgres; queries that cannot be routed are rejected with a partition error |
 | `stream_retry` | A stream error is retried by the worker and the endpoint keeps serving |
 

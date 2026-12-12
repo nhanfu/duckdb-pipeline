@@ -77,7 +77,6 @@ pub const CopyIn = struct {
     table: []const u8 = "",
     names: []const []const u8 = &.{},
     pi: usize = 0,
-    locked: bool = false,
     main_cols: []const dw.MainCol = &.{},
     slots: []const ?usize = &.{},
     key_idx: usize = 0,
@@ -316,9 +315,8 @@ fn preparePartition(cp: *CopyIn, out: Out, conn: c.duckdb_connection, cols: []co
     const repl = partmanager.g_ctx orelse return refuse(out, "partition: the replicator is not running");
     const ti = partread.partTable(repl, cp.table) orelse return refuseFmt(out, "table {s} is not a partition table", .{cp.table});
     const mt = repl.main.tables[ti];
-    cp.locked = !mt.only;
-    if (cp.locked) dblock.lock();
-    defer if (cp.locked) dblock.unlock();
+    dblock.lock();
+    defer dblock.unlock();
     cp.pi = mt.part orelse return refuse(out, "partition: table has no partition writer");
     if (!repl.writable(mt)) return refuse(out, "partition: writing directly to a partition table through the endpoint requires only=on for the database or the table");
     cp.main_cols = dw.mainColumns(conn, cp.table, a) orelse return refuse(out, "partition: cannot read the column list");
@@ -666,8 +664,8 @@ pub fn end(out: Out, conn: c.duckdb_connection, cp: *CopyIn, a: std.mem.Allocato
             const path = s.close() catch return partread.rejectFmt(out, "cannot write the temporary parquet file: {s}", .{s.errorText()});
             const total = s.rows;
             if (total == 0) return out.frame('C', "COPY 0");
-            if (cp.locked) dblock.lock();
-            defer if (cp.locked) dblock.unlock();
+            dblock.lock();
+            defer dblock.unlock();
             return load(out, conn, cp, path, total, a, txn);
         },
     }
