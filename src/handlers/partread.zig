@@ -394,6 +394,32 @@ pub fn pinnedKeys(repl: *partmanager.Ctx, conn: c.duckdb_connection, select_sql:
     return .{ .ok = .{ .pi = pi, .keys = st.keys.items } };
 }
 
+fn countRefs(v: Value, repl: *partmanager.Ctx, desc: ?partbounds.Desc, n: *usize) void {
+    switch (v) {
+        .object => |o| {
+            if (std.mem.eql(u8, str(o.get("type")), "BASE_TABLE")) {
+                const name = str(o.get("table_name"));
+                const view = if (desc) |d| isView(d, name) else false;
+                if (view or partTable(repl, name) != null) n.* += 1;
+            }
+            var it = o.iterator();
+            while (it.next()) |e| countRefs(e.value_ptr.*, repl, desc, n);
+        },
+        .array => |arr| for (arr.items) |x| countRefs(x, repl, desc, n),
+        else => {},
+    }
+}
+
+pub fn partitionRefs(repl: *partmanager.Ctx, conn: c.duckdb_connection, sql: []const u8, desc_text: ?[]const u8, a: std.mem.Allocator) ?usize {
+    const desc = if (desc_text) |t| (partbounds.parse(a, t) catch return null) else null;
+    const json = serialize(conn, sql, a) orelse return null;
+    const root = std.json.parseFromSliceLeaky(Value, a, json, .{}) catch return null;
+    if (field(root, "error")) |e| if (e == .bool and e.bool) return null;
+    var n: usize = 0;
+    countRefs(field(root, "statements") orelse return null, repl, desc, &n);
+    return n;
+}
+
 fn mentionsWord(sql: []const u8, word: []const u8) bool {
     var lx: sqllex.Lexer = .{ .sql = sql };
     while (lx.next()) |tok| {

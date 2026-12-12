@@ -358,6 +358,22 @@ const Run = struct {
     }
 };
 
+fn readsPartition(req: sqlendpoint.Request, d: Dml, a: std.mem.Allocator) bool {
+    var q: std.ArrayList(u8) = .empty;
+    q.appendSlice(a, "SELECT 1") catch return false;
+    if (d.update) {
+        var why: []const u8 = "";
+        if (parseSets(d.sets, a, &why)) |sets| for (sets) |st| {
+            q.print(a, ", ({s})", .{st.expr}) catch return false;
+        };
+    }
+    if (d.returning) |r| q.print(a, ", {s}", .{r}) catch return false;
+    q.print(a, " FROM {s}", .{d.target}) catch return false;
+    if (d.where.len > 0) q.print(a, " WHERE {s}", .{d.where}) catch return false;
+    const n = partread.partitionRefs(req.ctx, req.conn, q.items, req.desc, a) orelse return false;
+    return n > 1;
+}
+
 pub fn handle(req: sqlendpoint.Request, w: []const u8) bool {
     const repl = req.ctx;
     const out = req.out;
@@ -375,6 +391,7 @@ pub fn handle(req: sqlendpoint.Request, w: []const u8) bool {
     const pi = repl.main.tables[ti].part orelse return reject(out, "partition: table has no partition writer");
     if (!repl.writable(repl.main.tables[ti])) return reject(out, "partition: writing directly to a partition table through the endpoint requires only=on for the database or the table");
     const key = repl.parts[pi].key;
+    if (readsPartition(req, d, a)) return reject(out, pgerr.make(a, pgerr.feature_not_supported, std.fmt.allocPrint(a, "duck: {s} on partition table \"{s}\" cannot read a partition table in a subquery; each partition file is changed on its own and would see only its own rows", .{ w, d.table }) catch "duck: UPDATE and DELETE on partition tables cannot read a partition table in a subquery", null));
     const main_cols = writer.mainColumns(req.conn, d.table, a) orelse return reject(out, "partition: cannot read the column list");
     if (main_cols.len == 0) return rejectFmt(out, "table {s} does not exist in DuckDB yet", .{d.table});
     const key_idx = writer.findMain(main_cols, key) orelse return rejectFmt(out, "table {s} has no key column {s}", .{ d.table, key });
