@@ -267,10 +267,20 @@ static int endpoint_connect(void)
 	}
 	memset(&sa, 0, sizeof sa);
 	sa.sun_family = AF_UNIX;
+#ifdef __APPLE__
+	sa.sun_len = sizeof sa;
+#endif
 	snprintf(sa.sun_path, sizeof sa.sun_path, "%s.sock", db_file);
 	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
 		return -1;
+#ifdef SO_NOSIGPIPE
+	{
+		int one = 1;
+
+		setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+	}
+#endif
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 	if (connect(fd, (struct sockaddr *) &sa, sizeof sa) != 0)

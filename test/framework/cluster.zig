@@ -1,9 +1,11 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Dir = Io.Dir;
 const net = Io.net;
 
-const default_pg_bin = "/usr/lib/postgresql/18/bin";
+const default_pg_bin = if (builtin.os.tag == .macos) "/opt/homebrew/opt/postgresql@18/bin" else "/usr/lib/postgresql/18/bin";
+const dl_suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
 const default_pg_port: u16 = 5439;
 
 pub const Cluster = struct {
@@ -29,9 +31,9 @@ pub const Cluster = struct {
         try Dir.cwd().createDirPath(io, try std.fmt.allocPrint(gpa, "{s}/sock", .{work}));
         try Dir.cwd().createDirPath(io, try std.fmt.allocPrint(gpa, "{s}/extlib", .{work}));
         const root = try Dir.cwd().realPathFileAlloc(io, projectRoot(), gpa);
-        const lib = try std.fmt.allocPrint(gpa, "{s}/zig-out/lib/libduck.so", .{root});
+        const lib = try std.fmt.allocPrint(gpa, "{s}/zig-out/lib/libduck" ++ dl_suffix, .{root});
         try Dir.cwd().access(io, lib, .{});
-        try Dir.cwd().symLink(io, lib, try std.fmt.allocPrint(gpa, "{s}/extlib/duck.so", .{work}), .{});
+        try Dir.cwd().symLink(io, lib, try std.fmt.allocPrint(gpa, "{s}/extlib/duck" ++ dl_suffix, .{work}), .{});
         return .{
             .gpa = gpa,
             .io = io,
