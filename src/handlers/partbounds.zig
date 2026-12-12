@@ -113,6 +113,10 @@ pub fn parse(a: std.mem.Allocator, text: []const u8) !Desc {
 }
 
 fn literal(q: *std.ArrayList(u8), a: std.mem.Allocator, v: []const u8, ty: []const u8) !void {
+    if (std.ascii.eqlIgnoreCase(ty, "BLOB") and std.mem.startsWith(u8, v, "\\x")) {
+        for (v[2..]) |ch| if (!std.ascii.isHex(ch)) return error.BadDesc;
+        return q.print(a, "from_hex('{s}')", .{v[2..]});
+    }
     try q.appendSlice(a, "CAST('");
     for (v) |ch| {
         if (ch == '\'') try q.append(a, '\'');

@@ -983,7 +983,7 @@ static bool collation_is_c(Oid coll)
 #endif
 }
 
-static void check_key_collation(PartitionKey key, const char *relname)
+static void check_partition_key(PartitionKey key, const char *relname)
 {
 	Oid coll = key->partcollation[0];
 
@@ -999,7 +999,7 @@ static void check_partitioned_table(Oid relid)
 {
 	Relation rel = table_open(relid, AccessShareLock);
 
-	check_key_collation(RelationGetPartitionKey(rel), RelationGetRelationName(rel));
+	check_partition_key(RelationGetPartitionKey(rel), RelationGetRelationName(rel));
 	table_close(rel, AccessShareLock);
 }
 
@@ -1013,7 +1013,7 @@ static void desc_parent(StringInfo s, DescParent *dp)
 
 	if (key->partnatts != 1 || key->partattrs[0] == 0)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: partitioned table \"%s\" must be partitioned by one plain column", relname)));
-	check_key_collation(key, relname);
+	check_partition_key(key, relname);
 	appendStringInfo(s, "T%c%u%c", DUCK_DESC_FLD, dp->parent, DUCK_DESC_FLD);
 	desc_text(s, relname);
 	appendStringInfo(s, "%c%c%c", DUCK_DESC_FLD, (char) key->strategy, DUCK_DESC_FLD);
@@ -1078,11 +1078,17 @@ static List *plan_partition_parents(PlannedStmt *ps)
 static void append_partition_desc(StringInfo s, List *parents)
 {
 	ListCell *lc;
+	int nest = NewGUCNestLevel();
 
+	(void) set_config_option("datestyle", "ISO, YMD", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	(void) set_config_option("intervalstyle", "postgres", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	(void) set_config_option("bytea_output", "hex", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	(void) set_config_option("extra_float_digits", "3", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
 	appendStringInfoChar(s, DUCK_DESC_MARK);
 	foreach (lc, parents)
 		desc_parent(s, (DescParent *) lfirst(lc));
 	appendStringInfoChar(s, DUCK_DESC_MARK);
+	AtEOXact_GUC(true, nest);
 }
 
 static char *with_partition_desc(List *parents, const char *sql)

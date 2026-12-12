@@ -76,4 +76,5 @@ test {
     _ = @import("e2e/partition_pg_files.zig");
     _ = @import("e2e/partition_pg_text_range.zig");
     _ = @import("e2e/partition_pg_dml_subquery.zig");
+    _ = @import("e2e/partition_pg_key_types.zig");
 }
