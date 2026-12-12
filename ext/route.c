@@ -39,6 +39,8 @@
 #include "utils/partcache.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
+#include "utils/catcache.h"
+#include "catalog/objectaccess.h"
 #include "duck.h"
 
 #include <arpa/inet.h>
@@ -2075,15 +2077,54 @@ static void subxact_file_drops(bool commit, SubTransactionId sub, SubTransaction
 	}
 }
 
-static void schedule_parent_drops(Oid parent)
+static object_access_hook_type prev_object_access = NULL;
+
+static void duck_object_access(ObjectAccessType access, Oid classId, Oid objectId, int subId, void *arg)
 {
-	Relation rel = table_open(parent, AccessShareLock);
-	PartitionDesc pd = RelationGetPartitionDesc(rel, false);
+	Oid parent;
+
+	if (prev_object_access)
+		prev_object_access(access, classId, objectId, subId, arg);
+	if (access != OAT_DROP || classId != RelationRelationId || subId != 0)
+		return;
+	parent = native_leaf_parent(objectId);
+	if (OidIsValid(parent))
+		schedule_file_drop(parent, objectId);
+}
+
+static void check_partition_name(Oid leaf)
+{
+	char *name = get_rel_name(leaf);
+	CatCList *list = SearchSysCacheList1(RELNAMENSP, CStringGetDatum(name));
 	int i;
 
-	for (i = 0; i < pd->nparts; i++)
-		schedule_file_drop(parent, pd->oids[i]);
-	table_close(rel, AccessShareLock);
+	for (i = 0; i < list->n_members; i++)
+	{
+		Form_pg_class rc = (Form_pg_class) GETSTRUCT(&list->members[i]->tuple);
+		char *nsp;
+
+		if (rc->oid == leaf || !OidIsValid(native_leaf_parent(rc->oid)))
+			continue;
+		nsp = get_namespace_name(rc->relnamespace);
+		ReleaseSysCacheList(list);
+		ereport(ERROR, (errcode(ERRCODE_DUPLICATE_TABLE), errmsg("duck: a partition named \"%s\" already exists in schema \"%s\"; each partition file is named after its partition, so partition names must be unique across schemas", name, nsp)));
+	}
+	ReleaseSysCacheList(list);
+}
+
+static void clear_leftover_file(Oid parent, Oid leaf)
+{
+	char *item = psprintf("%s%c%s", get_rel_name(parent), DUCK_DESC_FLD, get_rel_name(leaf));
+	ListCell *lc;
+	DuckResult res;
+	char err[1024] = "";
+
+	foreach (lc, pending_file_drops)
+		if (strcmp(((FileDrop *) lfirst(lc))->item, item) == 0)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: partition \"%s\" was dropped earlier in this transaction; commit the DROP before creating a partition with the same name", get_rel_name(leaf))));
+	if (endpoint_request('K', item, (uint32) strlen(item), &res, err, sizeof err) != 0)
+		ereport(ERROR, (errmsg("duck: cannot remove the leftover DuckDB file of partition \"%s\": %s", get_rel_name(leaf), err[0] != '\0' ? err : endpoint_fail)));
+	pfree(item);
 }
 
 static void flush_file_drops(bool commit)
@@ -2170,13 +2211,10 @@ static char *native_partition_ddl(PlannedStmt *pstmt, const char *src, bool *ski
 
 			if (OidIsValid(parent))
 			{
-				schedule_file_drop(parent, relid);
 				leaves++;
 				continue;
 			}
 			others++;
-			if (native_parent(relid))
-				schedule_parent_drops(relid);
 		}
 		if (leaves > 0 && others > 0)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: drop partitions in a DROP TABLE statement of their own")));
@@ -2297,8 +2335,19 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 	if (!db_only && !table_ddl && schema_ddl && ddl_targets_replicated(stmt))
 		repl_sql = duck_ddl_text(stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len), pstmt->utilityStmt, pstmt->stmt_location, &repl_seqs);
 	run_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
-	if (skip_duck && IsA(stmt, CreateStmt) && !((CreateStmt *) stmt)->partbound->is_default)
-		check_default_partition(RangeVarGetRelid(linitial_node(RangeVar, ((CreateStmt *) stmt)->inhRelations), NoLock, false));
+	if (skip_duck && IsA(stmt, CreateStmt))
+	{
+		CreateStmt *cs = (CreateStmt *) stmt;
+		Oid parent = RangeVarGetRelid(linitial_node(RangeVar, cs->inhRelations), NoLock, false);
+		Oid leaf;
+
+		CommandCounterIncrement();
+		leaf = RangeVarGetRelid(cs->relation, NoLock, false);
+		check_partition_name(leaf);
+		clear_leftover_file(parent, leaf);
+		if (!cs->partbound->is_default)
+			check_default_partition(parent);
+	}
 	if (repl_sql != NULL)
 	{
 		ListCell *rc;
@@ -2401,4 +2450,6 @@ void duck_route_init(void)
 	ProcessUtility_hook = duck_ProcessUtility;
 	RegisterXactCallback(duck_xact_cb, NULL);
 	RegisterSubXactCallback(duck_subxact_cb, NULL);
+	prev_object_access = object_access_hook;
+	object_access_hook = duck_object_access;
 }
