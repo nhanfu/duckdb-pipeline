@@ -2202,6 +2202,32 @@ static void check_partition_spec(CreateStmt *cs, const char *key)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION), errmsg("duck: table \"%s\" must be partitioned by column \"%s\", the key of its duck partition", cs->relation->relname, key != NULL ? key : "")));
 }
 
+#define DUCK_DECLARED_TABLE "_duck_pg_partitioned"
+
+static List *declared_marks = NIL;
+
+static void note_declared(const char *name, bool declared)
+{
+	if (declared)
+		declared_marks = lappend(declared_marks, psprintf("INSERT OR REPLACE INTO " DUCK_DECLARED_TABLE " VALUES (%s)", quote_literal_cstr(name)));
+	else
+		declared_marks = lappend(declared_marks, psprintf("DELETE FROM " DUCK_DECLARED_TABLE " WHERE name = %s", quote_literal_cstr(name)));
+}
+
+static void apply_declared_marks(void)
+{
+	List *marks = declared_marks;
+	ListCell *lc;
+	DuckResult res;
+
+	declared_marks = NIL;
+	if (marks == NIL)
+		return;
+	duck_exec_or_error("CREATE TABLE IF NOT EXISTS " DUCK_DECLARED_TABLE "(name VARCHAR PRIMARY KEY)", &res, "record the partitioned tables in DuckDB");
+	foreach (lc, marks)
+		duck_exec_or_error((char *) lfirst(lc), &res, "record the partitioned tables in DuckDB");
+}
+
 static char *native_partition_ddl(PlannedStmt *pstmt, const char *src, bool *skip_duck)
 {
 	Node *stmt = pstmt->utilityStmt;
@@ -2236,6 +2262,7 @@ static char *native_partition_ddl(PlannedStmt *pstmt, const char *src, bool *ski
 			check_partition_spec(cs, duck_partition_key(db, cs->relation->relname));
 			if (pstmt->stmt_location < 0 || off <= 0 || (size_t) off > strlen(src))
 				ereport(ERROR, (errmsg("duck: cannot locate the PARTITION BY clause of table \"%s\"", cs->relation->relname)));
+			note_declared(cs->relation->relname, true);
 			return pnstrdup(src, off);
 		}
 		return NULL;
@@ -2256,6 +2283,8 @@ static char *native_partition_ddl(PlannedStmt *pstmt, const char *src, bool *ski
 				continue;
 			}
 			others++;
+			if (native_parent(relid))
+				note_declared(get_rel_name(relid), false);
 		}
 		if (leaves > 0 && others > 0)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: drop partitions in a DROP TABLE statement of their own")));
@@ -2350,6 +2379,7 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 	if (db_only && !ddl && !utility_allowed(stmt) && !replica_identity_stmt(stmt))
 		ereport(ERROR, (errmsg("duck: this statement writes data but duck.duckdb_only = on only allows INSERT/UPDATE/DELETE and DDL")));
 
+	declared_marks = NIL;
 	if (ddl && db_only)
 	{
 		char *src = stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len);
@@ -2372,6 +2402,7 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 		foreach (sc, seqs)
 			duck_exec_or_error((char *) lfirst(sc), &res, "create a sequence in DuckDB");
 		duck_exec_or_error(sql, &res, "apply DDL to DuckDB");
+		apply_declared_marks();
 	}
 	if (!db_only && !table_ddl && schema_ddl && ddl_targets_replicated(stmt))
 		repl_sql = duck_ddl_text(stmt_slice(queryString, pstmt->stmt_location, pstmt->stmt_len), pstmt->utilityStmt, pstmt->stmt_location, &repl_seqs);

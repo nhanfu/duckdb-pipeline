@@ -68,6 +68,25 @@ pub fn mentions(repl: *partmanager.Ctx, sql: []const u8) bool {
     return false;
 }
 
+pub fn declaredTable(repl: *partmanager.Ctx, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) ?[]const u8 {
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_query(conn, "SELECT name FROM _duck_pg_partitioned", &r) != c.DuckDBSuccess) return null;
+    const n: usize = @intCast(c.duckdb_row_count(&r));
+    for (0..n) |i| {
+        const v = c.duckdb_value_varchar(&r, 0, i);
+        if (v == null) continue;
+        defer c.duckdb_free(v);
+        const name = std.mem.span(v);
+        if (partTable(repl, name) == null) continue;
+        var lx: sqllex.Lexer = .{ .sql = sql };
+        while (lx.next()) |tok| {
+            if (tok.word and sqllex.identIs(tok, name)) return a.dupe(u8, name) catch name[0..0];
+        }
+    }
+    return null;
+}
+
 pub fn refsPartition(repl: *partmanager.Ctx, sql: []const u8) bool {
     for (repl.main.tables) |t| {
         if (t.read_part != null and sqllex.tableRef(sql, t.name)) return true;

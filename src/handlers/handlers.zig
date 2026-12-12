@@ -58,6 +58,9 @@ pub fn serve(fd: c_int, conn: c.duckdb_connection, sql: []const u8, desc: ?[]con
 
 fn route(req: sqlendpoint.Request) bool {
     const w = sqlendpoint.firstWord(req.sql);
+    if (req.desc == null and !sqlendpoint.anyOf(w, &.{ "CREATE", "ALTER", "DROP", "COMMENT", "DESCRIBE", "SHOW", "PRAGMA", "SUMMARIZE" })) {
+        if (partread.declaredTable(req.ctx, req.conn, req.sql, req.a)) |name| return partread.rejectFmt(req.out, "table {s} is partitioned in Postgres; read and write it through Postgres so that its partition bounds apply", .{name});
+    }
     if (std.ascii.eqlIgnoreCase(w, "INSERT")) return duckonly_writer.handle(req);
     if (sqlendpoint.anyOf(w, &.{ "UPDATE", "DELETE" })) return partition_dml.handle(req, w);
     if (sqlendpoint.anyOf(w, &.{ "MERGE", "COPY", "TRUNCATE" })) {

@@ -317,6 +317,7 @@ fn preparePartition(cp: *CopyIn, out: Out, conn: c.duckdb_connection, cols: []co
     const mt = repl.main.tables[ti];
     dblock.lock();
     defer dblock.unlock();
+    if (cp.desc == null) if (partread.declaredTable(repl, conn, cp.table, a)) |name| return refuseFmt(out, "table {s} is partitioned in Postgres; read and write it through Postgres so that its partition bounds apply", .{name});
     cp.pi = mt.part orelse return refuse(out, "partition: table has no partition writer");
     if (!repl.writable(mt)) return refuse(out, "partition: writing directly to a partition table through the endpoint requires only=on for the database or the table");
     cp.main_cols = dw.mainColumns(conn, cp.table, a) orelse return refuse(out, "partition: cannot read the column list");
