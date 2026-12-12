@@ -549,6 +549,14 @@ fn writeKey(repl: *partmanager.Ctx, conn: c.duckdb_connection, ps: *PartSink, pi
     const dst = try writeConn(ps, txn, a);
     const writer = repl.parts[pi].writer;
     const q = fetchSql(fc, main_cols, rexpr, key, writer == .insert, a) catch return setErr(a, "out of memory");
+    if (writer == .appender) {
+        var st: partread.Streamed = .{};
+        defer st.deinit();
+        if (st.start(conn, q, a)) |e| return setErr(a, e);
+        const n = try appendRows(dst, table, &st.res, a);
+        if (st.failure(a)) |e| return setErr(a, e);
+        return n;
+    }
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
     if (c.duckdb_query(conn, q.ptr, &r) != c.DuckDBSuccess) return setErr(a, std.mem.span(c.duckdb_result_error(&r)));
