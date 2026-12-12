@@ -3,6 +3,7 @@ const c = @import("c");
 const partmanager = @import("../common/partmanager.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
 const sqllex = @import("../common/sqllex.zig");
+const qi = sqllex.ident;
 const dblock = @import("../common/dblock.zig");
 const os = @import("../common/os.zig");
 const pgerr = @import("../common/pgerr.zig");
@@ -309,6 +310,10 @@ fn runOn(out: sqlendpoint.Out, conn: c.duckdb_connection, sql_in: []const u8) bo
     return true;
 }
 
+fn lockDown(conn: c.duckdb_connection, a: std.mem.Allocator) ?[]const u8 {
+    return execOn(conn, "SET enable_external_access = false; SET lock_configuration = true", a);
+}
+
 pub fn execOn(conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) ?[]const u8 {
     const z = std.fmt.allocPrintSentinel(a, "{s}", .{sql}, 0) catch return "out of memory";
     var r: c.duckdb_result = undefined;
@@ -360,11 +365,11 @@ fn scratchPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, pi: usize, keys: []
             for (mc, 0..) |col, i| {
                 if (i > 0) v.appendSlice(a, ", ") catch return false;
                 if (hasCol(fc, col.name))
-                    v.print(a, "\"{s}\"", .{col.name}) catch return false
+                    v.print(a, "{f}", .{qi(col.name)}) catch return false
                 else
-                    v.print(a, "NULL::{s} AS \"{s}\"", .{ col.type_name, col.name }) catch return false;
+                    v.print(a, "NULL::{s} AS {f}", .{ col.type_name, qi(col.name) }) catch return false;
             }
-            v.print(a, " FROM {s}.main.\"{s}\"", .{ alias, name }) catch return false;
+            v.print(a, " FROM {s}.main.{f}", .{ alias, qi(name) }) catch return false;
         }
     }
     for (refs, main_cols, views) |ti, mc, *v| {
@@ -372,13 +377,14 @@ fn scratchPath(out: sqlendpoint.Out, repl: *partmanager.Ctx, pi: usize, keys: []
             v.appendSlice(a, "SELECT ") catch return false;
             for (mc, 0..) |col, i| {
                 if (i > 0) v.appendSlice(a, ", ") catch return false;
-                v.print(a, "NULL::{s} AS \"{s}\"", .{ col.type_name, col.name }) catch return false;
+                v.print(a, "NULL::{s} AS {f}", .{ col.type_name, qi(col.name) }) catch return false;
             }
             v.appendSlice(a, " WHERE false") catch return false;
         }
-        const ddl = std.fmt.allocPrint(a, "CREATE VIEW \"{s}\" AS {s}", .{ repl.main.tables[ti].name, v.items }) catch return false;
+        const ddl = std.fmt.allocPrint(a, "CREATE VIEW {f} AS {s}", .{ qi(repl.main.tables[ti].name), v.items }) catch return false;
         if (execOn(sc, ddl, a)) |e| return rejectFmt(out, "cannot build the read view: {s}", .{e});
     }
+    if (lockDown(sc, a)) |e| return rejectFmt(out, "cannot restrict the temporary DuckDB: {s}", .{e});
     return runOn(out, sc, sql);
 }
 
@@ -412,9 +418,9 @@ fn leafSelect(v: *std.ArrayList(u8), a: std.mem.Allocator, mc: []const Col, fc: 
     for (mc, 0..) |col, i| {
         if (i > 0) try v.appendSlice(a, ", ");
         if (fc != null and hasCol(fc.?, col.name))
-            try v.print(a, "\"{s}\"", .{col.name})
+            try v.print(a, "{f}", .{qi(col.name)})
         else
-            try v.print(a, "NULL::{s} AS \"{s}\"", .{ col.type_name, col.name });
+            try v.print(a, "NULL::{s} AS {f}", .{ col.type_name, qi(col.name) });
     }
     if (oid) |o| try v.print(a, ", CAST('{s}' AS regclass) AS tableoid", .{o});
     if (fc != null) try v.print(a, " FROM {s}", .{src}) else try v.appendSlice(a, " WHERE false");
@@ -564,20 +570,21 @@ fn readNative(req: sqlendpoint.Request, text: []const u8) bool {
                 n += 1;
                 const cols = columns(sc, alias, t.name, a) orelse return reject(out, "partition: cannot read the column list");
                 if (cols.len > 0) fc = cols;
-                src = std.fmt.allocPrint(a, "{s}.main.\"{s}\"", .{ alias, t.name }) catch return reject(out, "partition: out of memory");
+                src = std.fmt.allocPrint(a, "{s}.main.{f}", .{ alias, qi(t.name) }) catch return reject(out, "partition: out of memory");
             }
             var v: std.ArrayList(u8) = .empty;
             leafSelect(&v, a, mc, fc, src, if (with_oid) l.name else null) catch return reject(out, "partition: out of memory");
-            const ddl = std.fmt.allocPrint(a, "CREATE VIEW \"{s}\" AS {s}", .{ l.name, v.items }) catch return reject(out, "partition: out of memory");
+            const ddl = std.fmt.allocPrint(a, "CREATE VIEW {f} AS {s}", .{ qi(l.name), v.items }) catch return reject(out, "partition: out of memory");
             if (execOn(sc, ddl, a)) |e| return rejectFmt(out, "cannot build the read view: {s}", .{e});
             if (parent.items.len > 0) parent.appendSlice(a, " UNION ALL ") catch return reject(out, "partition: out of memory");
             parent.appendSlice(a, v.items) catch return reject(out, "partition: out of memory");
         }
         if (parent.items.len == 0) leafSelect(&parent, a, mc, null, "", if (with_oid) t.name else null) catch return reject(out, "partition: out of memory");
-        const ddl = std.fmt.allocPrint(a, "CREATE VIEW \"{s}\" AS {s}", .{ t.name, parent.items }) catch return reject(out, "partition: out of memory");
+        const ddl = std.fmt.allocPrint(a, "CREATE VIEW {f} AS {s}", .{ qi(t.name), parent.items }) catch return reject(out, "partition: out of memory");
         if (execOn(sc, ddl, a)) |e| return rejectFmt(out, "cannot build the read view: {s}", .{e});
     }
     const sql = if (with_oid) withoutTableoidStar(req.conn, req.sql, desc, a) orelse req.sql else req.sql;
+    if (lockDown(sc, a)) |e| return rejectFmt(out, "cannot restrict the temporary DuckDB: {s}", .{e});
     return runOn(out, sc, sql);
 }
 
@@ -629,9 +636,10 @@ pub fn checkDefault(fd: c_int, conn: c.duckdb_connection, payload: []const u8, a
         if (partmanager.attachFile(sc, path, "pdef", true)) |e| return out.frame('E', e);
         const fc = columns(sc, "pdef", t.name, a) orelse return out.frame('E', "partition: cannot read the column list");
         if (fc.len == 0) continue;
-        const col = std.fmt.allocPrint(a, "\"{s}\"", .{t.key}) catch return out.frame('E', "partition: out of memory");
+        if (lockDown(sc, a)) |e| return out.frame('E', e);
+        const col = std.fmt.allocPrint(a, "{f}", .{qi(t.key)}) catch return out.frame('E', "partition: out of memory");
         const routed = partbounds.routeExpr(a, t, col, key_type) catch return out.frame('E', "partition: out of memory");
-        const q = std.fmt.allocPrintSentinel(a, "SELECT count(*) FROM pdef.main.\"{s}\" WHERE {s} IS DISTINCT FROM '{s}'", .{ t.name, routed, d.name }, 0) catch return out.frame('E', "partition: out of memory");
+        const q = std.fmt.allocPrintSentinel(a, "SELECT count(*) FROM pdef.main.{f} WHERE {s} IS DISTINCT FROM '{s}'", .{ qi(t.name), routed, d.name }, 0) catch return out.frame('E', "partition: out of memory");
         var r: c.duckdb_result = undefined;
         defer c.duckdb_destroy_result(&r);
         if (c.duckdb_query(sc, q.ptr, &r) != c.DuckDBSuccess) return out.frame('E', std.mem.span(c.duckdb_result_error(&r)));

@@ -28,6 +28,7 @@ const c = @import("c");
 const pgo = @import("../common/pgoutput.zig");
 
 const sqllex = @import("../common/sqllex.zig");
+const qi = sqllex.ident;
 
 pub const vec_rows: usize = 2048;
 
@@ -324,7 +325,7 @@ pub fn setupTable(s: *Sink, ti: usize, cols: []const pgo.Column, cat: []const pg
     const kinds = try gpa.alloc(Kind, cols.len);
     const names = try gpa.alloc([]const u8, cols.len);
     var ddl: std.ArrayList(u8) = .empty;
-    try ddl.print(gpa, "CREATE TABLE IF NOT EXISTS \"{s}\"(", .{t.name});
+    try ddl.print(gpa, "CREATE TABLE IF NOT EXISTS {f}(", .{qi(t.name)});
     var key: std.ArrayList(usize) = .empty;
     for (cols, 0..) |col, i| {
         kinds[i] = kindOf(col.type_oid, col.typmod) orelse {
@@ -334,9 +335,9 @@ pub fn setupTable(s: *Sink, ti: usize, cols: []const pgo.Column, cat: []const pg
         names[i] = try gpa.dupe(u8, col.name);
         if (catKey(cat, col.name)) try key.append(gpa, i);
         if (i > 0) try ddl.appendSlice(gpa, ", ");
-        try ddl.print(gpa, "\"{s}\" {s}", .{ col.name, sqlType(kinds[i]) });
+        try ddl.print(gpa, "{f} {s}", .{ qi(col.name), sqlType(kinds[i]) });
         if (seqOf(cat, col.name)) |seq| {
-            try exec(s, try std.fmt.allocPrint(gpa, "CREATE SEQUENCE IF NOT EXISTS \"{s}\"", .{seq}));
+            try exec(s, try std.fmt.allocPrint(gpa, "CREATE SEQUENCE IF NOT EXISTS {f}", .{qi(seq)}));
             try ddl.print(gpa, " DEFAULT nextval('{s}')", .{seq});
         }
     }
@@ -345,7 +346,7 @@ pub fn setupTable(s: *Sink, ti: usize, cols: []const pgo.Column, cat: []const pg
         try ddl.appendSlice(gpa, ", PRIMARY KEY(");
         for (key.items, 0..) |ki, n| {
             if (n > 0) try ddl.appendSlice(gpa, ", ");
-            try ddl.print(gpa, "\"{s}\"", .{cols[ki].name});
+            try ddl.print(gpa, "{f}", .{qi(cols[ki].name)});
         }
         try ddl.appendSlice(gpa, ")");
     } else {
@@ -387,28 +388,28 @@ fn bagDeleteSql(name: []const u8, del_table: []const u8, cols: []const pgo.Colum
             try tcond.appendSlice(gpa, " AND ");
             try t2dg.appendSlice(gpa, " AND ");
         }
-        try plain.print(gpa, "\"{s}\"", .{cn});
-        try tq.print(gpa, "t.\"{s}\" AS \"{s}\"", .{ cn, cn });
-        try part.print(gpa, "t.\"{s}\"", .{cn});
-        try tcond.print(gpa, "tg.\"{s}\" IS NOT DISTINCT FROM dg.\"{s}\"", .{ cn, cn });
-        try t2dg.print(gpa, "t.\"{s}\" IS NOT DISTINCT FROM dg.\"{s}\"", .{ cn, cn });
+        try plain.print(gpa, "{f}", .{qi(cn)});
+        try tq.print(gpa, "t.{f} AS {f}", .{ qi(cn), qi(cn) });
+        try part.print(gpa, "t.{f}", .{qi(cn)});
+        try tcond.print(gpa, "tg.{f} IS NOT DISTINCT FROM dg.{f}", .{ qi(cn), qi(cn) });
+        try t2dg.print(gpa, "t.{f} IS NOT DISTINCT FROM dg.{f}", .{ qi(cn), qi(cn) });
     }
-    return std.fmt.allocPrint(gpa, "DELETE FROM \"{s}\" WHERE rowid IN (WITH dg AS (SELECT {s}, count(*) AS k FROM \"{s}\" GROUP BY {s}), tg AS (SELECT t.rowid AS rid, {s}, row_number() OVER (PARTITION BY {s}) AS rn FROM \"{s}\" t JOIN dg ON {s}) SELECT tg.rid FROM tg JOIN dg ON {s} WHERE tg.rn <= dg.k)", .{ name, plain.items, del_table, plain.items, tq.items, part.items, name, t2dg.items, tcond.items });
+    return std.fmt.allocPrint(gpa, "DELETE FROM {f} WHERE rowid IN (WITH dg AS (SELECT {s}, count(*) AS k FROM {f} GROUP BY {s}), tg AS (SELECT t.rowid AS rid, {s}, row_number() OVER (PARTITION BY {s}) AS rn FROM {f} t JOIN dg ON {s}) SELECT tg.rid FROM tg JOIN dg ON {s} WHERE tg.rn <= dg.k)", .{ qi(name), plain.items, qi(del_table), plain.items, tq.items, part.items, qi(name), t2dg.items, tcond.items });
 }
 
 fn setupDeleteTable(s: *Sink, t: *Table, cols: []const pgo.Column, kinds: []const Kind, key: []const usize) !void {
     const del_table = try std.fmt.allocPrintSentinel(gpa, "__duck_del_{s}", .{t.name}, 0);
     var ddl: std.ArrayList(u8) = .empty;
     var cond: std.ArrayList(u8) = .empty;
-    try ddl.print(gpa, "CREATE OR REPLACE TEMP TABLE \"{s}\"(", .{del_table});
+    try ddl.print(gpa, "CREATE OR REPLACE TEMP TABLE {f}(", .{qi(del_table)});
     const types = try gpa.alloc(c.duckdb_logical_type, key.len);
     for (key, 0..) |ki, n| {
         if (n > 0) {
             try ddl.appendSlice(gpa, ", ");
             try cond.appendSlice(gpa, " AND ");
         }
-        try ddl.print(gpa, "\"{s}\" {s}", .{ cols[ki].name, sqlType(kinds[ki]) });
-        try cond.print(gpa, "d.\"{s}\" = \"{s}\".\"{s}\"", .{ cols[ki].name, t.name, cols[ki].name });
+        try ddl.print(gpa, "{f} {s}", .{ qi(cols[ki].name), sqlType(kinds[ki]) });
+        try cond.print(gpa, "d.{f} = {f}.{f}", .{ qi(cols[ki].name), qi(t.name), qi(cols[ki].name) });
         types[n] = c.duckdb_create_logical_type(duckId(kinds[ki]));
     }
     try ddl.appendSlice(gpa, ")");
@@ -421,8 +422,8 @@ fn setupDeleteTable(s: *Sink, t: *Table, cols: []const pgo.Column, kinds: []cons
     t.del_sql = if (t.bag)
         try bagDeleteSql(t.name, del_table, cols, key)
     else
-        try std.fmt.allocPrint(gpa, "DELETE FROM \"{s}\" WHERE EXISTS (SELECT 1 FROM \"{s}\" d WHERE {s})", .{ t.name, del_table, cond.items });
-    t.del_clear = try std.fmt.allocPrint(gpa, "DELETE FROM \"{s}\"", .{del_table});
+        try std.fmt.allocPrint(gpa, "DELETE FROM {f} WHERE EXISTS (SELECT 1 FROM {f} d WHERE {s})", .{ qi(t.name), qi(del_table), cond.items });
+    t.del_clear = try std.fmt.allocPrint(gpa, "DELETE FROM {f}", .{qi(del_table)});
     t.del_chunk = chunk;
     t.del_vecs = vecs;
     t.del_types = types;

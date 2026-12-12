@@ -3,6 +3,7 @@ const c = @import("c");
 const pgo = @import("../common/pgoutput.zig");
 const dblock = @import("../common/dblock.zig");
 const os = @import("../common/os.zig");
+const sqllex = @import("../common/sqllex.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
 const build_options = @import("build_options");
 
@@ -648,7 +649,7 @@ fn copyColumnList(cols: []const pgo.Column) ![]const u8 {
     var list: std.ArrayList(u8) = .empty;
     for (cols, 0..) |col, i| {
         if (i > 0) try list.appendSlice(gpa, ", ");
-        try list.print(gpa, "\"{s}\"", .{col.name});
+        try list.print(gpa, "{f}", .{sqllex.ident(col.name)});
     }
     return list.items;
 }

@@ -213,3 +213,20 @@ pub fn ddlTargets(sql: []const u8, table: []const u8) bool {
     }
     return false;
 }
+
+pub const Ident = struct {
+    name: []const u8,
+
+    pub fn format(self: Ident, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeByte('"');
+        for (self.name) |ch| {
+            if (ch == '"') try w.writeByte('"');
+            try w.writeByte(ch);
+        }
+        try w.writeByte('"');
+    }
+};
+
+pub fn ident(name: []const u8) Ident {
+    return .{ .name = name };
+}
