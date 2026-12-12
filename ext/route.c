@@ -45,6 +45,9 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#define DUCK_PG_ERROR '\x02'
+#define DUCK_PG_DETAIL '\x1f'
+
 #ifdef WIN32
 #define MSG_NOSIGNAL 0
 #include <fcntl.h>
@@ -395,15 +398,32 @@ static int endpoint_exec(const char *sql, DuckResult *res, char *err, size_t err
 	return endpoint_request('Q', sql, (uint32) strlen(sql), res, err, errlen);
 }
 
+static void report_pg_error(const char *err)
+{
+	char *msg;
+	char *detail;
+
+	if (err[0] != DUCK_PG_ERROR || strlen(err) < 6)
+		return;
+	msg = pstrdup(err + 6);
+	detail = strchr(msg, DUCK_PG_DETAIL);
+	if (detail != NULL)
+		*detail++ = '\0';
+	ereport(ERROR, (errcode(MAKE_SQLSTATE(err[1], err[2], err[3], err[4], err[5])), errmsg_internal("%s", msg), detail != NULL ? errdetail_internal("%s", detail) : 0));
+}
+
 static void duck_exec_or_error(const char *sql, DuckResult *res, const char *what)
 {
-	char err[512] = "";
+	char err[1024] = "";
 	int rc = endpoint_exec(sql, res, err, sizeof err);
 
 	if (rc == -1)
 		ereport(ERROR, (errmsg("duck: cannot connect to the SQL endpoint while %s (%s)", what, endpoint_fail)));
 	if (rc == 1)
+	{
+		report_pg_error(err);
 		ereport(ERROR, (errmsg("duck: %s was rejected by DuckDB: %s", what, err)));
+	}
 }
 
 static void txn_begin_if_needed(void)
@@ -753,12 +773,14 @@ static bool deliver_rows(QueryDesc *qd, DuckResult *res, bool strict)
 static bool route_read(QueryDesc *qd)
 {
 	DuckResult res;
-	char err[512] = "";
+	char err[1024] = "";
 	int rc;
 
 	char *sql = bound_text(qd);
 
 	rc = endpoint_exec(sql, &res, err, sizeof err);
+	if (rc == 1)
+		report_pg_error(err);
 	if (rc == 1 && strncmp(err, "partition: ", 11) == 0)
 		ereport(ERROR, (errmsg("duck: reading the partition table was rejected: %s", err + 11)));
 	if (txn_open && rc != 0)
@@ -1481,7 +1503,10 @@ static void copy_check(int rc, const char *err, const char *what)
 	if (rc == -1)
 		ereport(ERROR, (errmsg("duck: cannot connect to the SQL endpoint while running %s (%s)", what, endpoint_fail)));
 	if (rc == 1)
+	{
+		report_pg_error(err);
 		ereport(ERROR, (errmsg("duck: %s was rejected by DuckDB: %s", what, err)));
+	}
 }
 
 static void copy_stream(CopyStmt *stmt, Oid relid, const CopyCsvOpts *csv, bool partition, QueryCompletion *qc)
@@ -1493,7 +1518,7 @@ static void copy_stream(CopyStmt *stmt, Oid relid, const CopyCsvOpts *csv, bool 
 	const char *what = partition ? "COPY into a partition table" : (csv != NULL ? "COPY CSV into DuckDB" : "COPY into DuckDB");
 	ListCell *lc;
 	DuckResult res;
-	char err[512] = "";
+	char err[1024] = "";
 	volatile int rc = -1;
 	const char *p;
 
@@ -1877,7 +1902,7 @@ static void duck_ProcessUtility(PlannedStmt *pstmt, const char *queryString, boo
 static void duck_xact_cb(XactEvent event, void *arg)
 {
 	DuckResult res;
-	char err[512] = "";
+	char err[1024] = "";
 	int rc;
 
 	switch (event)

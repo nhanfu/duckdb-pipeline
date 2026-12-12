@@ -5,6 +5,7 @@ const partsink = @import("../sink/partsink.zig");
 const partmanager = @import("../common/partmanager.zig");
 const partread = @import("partread.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
+const pgerr = @import("../common/pgerr.zig");
 const writer = @import("duckonly_writer.zig");
 
 const PartSink = partmanager.PartSink;
@@ -297,7 +298,10 @@ const Run = struct {
             try self.exec(dst, std.fmt.allocPrint(a, "INSERT INTO {s} SELECT * FROM {s}", .{ tq, upd_table }) catch return self.fail("out of memory", .{}), k);
         } else {
             const nulls = writer.scalarText(dst, std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ upd_table, kq }) catch return self.fail("out of memory", .{}), a) orelse "?";
-            if (!std.mem.eql(u8, nulls, "0")) return self.fail("UPDATE cannot set {s} to NULL", .{self.key});
+            if (!std.mem.eql(u8, nulls, "0")) {
+                self.err = pgerr.noPartition(a, self.d.table, self.key, null);
+                return error.Dml;
+            }
             var kr: c.duckdb_result = undefined;
             try self.query(dst, std.fmt.allocPrint(a, "SELECT DISTINCT CAST({s} AS VARCHAR) FROM {s}", .{ kq, upd_table }) catch return self.fail("out of memory", .{}), k, &kr);
             const nk: usize = @intCast(c.duckdb_row_count(&kr));

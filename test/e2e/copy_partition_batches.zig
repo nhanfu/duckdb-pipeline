@@ -44,7 +44,7 @@ test "binary COPY of 25000 rows into a partition table spans several batches and
     _ = try c.psqlRaw("postgres", try std.fmt.allocPrint(a, "\\copy (SELECT CASE WHEN g = 15000 THEN NULL ELSE 1 END::int4 AS test_id, g::int4 AS seq, 0.5::float8 AS v, 'x' AS note FROM generate_series(1, 20000) g) TO '{s}' (FORMAT binary)", .{bad}));
     const script = try c.writeWork("bad_copy.sql", try std.fmt.allocPrint(a, "\\copy readings (test_id, seq, v, note) FROM '{s}' (FORMAT binary)\n", .{bad}));
     const r = try c.psqlFileOutcome(db, script);
-    try cl.expect(!r.ok and std.mem.indexOf(u8, r.err, "NULL") != null, "COPY with a NULL key was not rejected: {s}", .{r.err});
+    try cl.expect(!r.ok and std.mem.indexOf(u8, r.err, "no partition of relation \"readings\" found for row") != null, "COPY with a NULL key was not rejected: {s}", .{r.err});
     const after = try c.query("SELECT count(*), sum(seq) FROM readings WHERE test_id = 1");
     try cl.expect(std.mem.eql(u8, cl.Cluster.line(after, 2), "12500\t156262500"), "rejected COPY changed test 1: '{s}'", .{cl.Cluster.line(after, 2)});
     const left_bad = try c.duckdbCli(":memory:", leftover);

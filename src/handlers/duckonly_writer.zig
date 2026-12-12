@@ -7,6 +7,7 @@ const partsink = @import("../sink/partsink.zig");
 const partmanager = @import("../common/partmanager.zig");
 const partread = @import("partread.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
+const pgerr = @import("../common/pgerr.zig");
 
 const gpa = std.heap.c_allocator;
 const PartSink = partmanager.PartSink;
@@ -373,7 +374,7 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Alloc
     const kname = main_cols[key_idx].name;
     const nulls_q = std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ stage_table, qi(a, kname) }) catch return false;
     const nulls = scalarText(conn, nulls_q, a) orelse return reject(out, "partition: cannot check the key column");
-    if (!std.mem.eql(u8, nulls, "0")) return rejectFmt(out, "{s} rows have NULL {s}", .{ nulls, kname });
+    if (!std.mem.eql(u8, nulls, "0")) return reject(out, pgerr.noPartition(a, table, kname, null));
     const keys_q = std.fmt.allocPrintSentinel(a, "SELECT DISTINCT CAST({s} AS VARCHAR) AS k FROM {s} ORDER BY k", .{ qi(a, kname), stage_table }, 0) catch return false;
     var kr: c.duckdb_result = undefined;
     if (c.duckdb_query(conn, keys_q.ptr, &kr) != c.DuckDBSuccess) {
@@ -800,7 +801,7 @@ fn streamCsv(s: Stream) bool {
         if (partread.execOn(s.conn, stage_q, a)) |e| return reject(out, e);
         src = std.fmt.allocPrint(a, "read_parquet({s}{s})", .{ sqlString(a, path) catch return reject(out, "partition: out of memory"), partmanager.parquetReadOpts() }) catch return reject(out, "partition: out of memory");
         const nulls = scalarText(s.conn, std.fmt.allocPrint(a, "SELECT count(*) FROM {s} WHERE {s} IS NULL", .{ src, qi(a, stage_key) }) catch return reject(out, "partition: out of memory"), a) orelse return reject(out, "partition: cannot check the key column");
-        if (!std.mem.eql(u8, nulls, "0")) return rejectFmt(out, "partition: rows have NULL {s}", .{kname});
+        if (!std.mem.eql(u8, nulls, "0")) return reject(out, pgerr.noPartition(a, s.table, kname, null));
         keys = stageKeys(s.conn, src, a) orelse return reject(out, "partition: cannot read the key list");
     }
     for (keys) |k| if (!partmanager.validKey(k)) return rejectFmt(out, "partition: value {s} = '{s}' is not valid", .{ kname, k });

@@ -4,6 +4,7 @@ const dblock = @import("../common/dblock.zig");
 const partmanager = @import("../common/partmanager.zig");
 const pgo = @import("../common/pgoutput.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
+const pgerr = @import("../common/pgerr.zig");
 const partsink = @import("../sink/partsink.zig");
 const parquet_sink = @import("../sink/parquet_sink.zig");
 const row_feed = @import("../sink/row_feed.zig");
@@ -666,7 +667,7 @@ fn load(out: Out, conn: c.duckdb_connection, cp: *CopyIn, path: []const u8, tota
     const src = projSql(cp, path, a) catch return partread.reject(out, "partition: out of memory");
     const nulls_q = std.fmt.allocPrint(a, "SELECT count(*) FROM ({s}) AS __p WHERE {s} IS NULL", .{ src, dw.qi(a, kname) }) catch return partread.reject(out, "partition: out of memory");
     const nulls = dw.scalarText(conn, nulls_q, a) orelse return partread.reject(out, "partition: cannot check the key column");
-    if (!std.mem.eql(u8, nulls, "0")) return partread.rejectFmt(out, "{s} rows have NULL {s}", .{ nulls, kname });
+    if (!std.mem.eql(u8, nulls, "0")) return partread.reject(out, pgerr.noPartition(a, cp.table, kname, null));
     const keys = keyList(conn, src, kname, a) orelse return partread.reject(out, "partition: cannot read the key list");
     for (keys) |k| if (!partmanager.validKey(k)) return partread.rejectFmt(out, "value {s} = '{s}' is not valid", .{ kname, k });
 

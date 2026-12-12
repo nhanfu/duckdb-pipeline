@@ -63,7 +63,8 @@ fn checkCase(c: *cl.Cluster, db: []const u8, port: []const u8, mode: []const u8)
     _ = try c.psql(db, "BEGIN; INSERT INTO readings VALUES (1, 901, 0); ROLLBACK;");
 
     try rejectedEp(c, port, "INSERT INTO readings VALUES (1, 902, 0) RETURNING", mode);
-    try rejectedEp(c, port, "INSERT INTO readings VALUES (NULL, 903, 0)", mode);
+    const null_key = try c.queryAt(port, "INSERT INTO readings VALUES (NULL, 903, 0)");
+    try cl.expect(std.mem.startsWith(u8, null_key, "E ") and std.mem.indexOf(u8, null_key, "no partition of relation \"readings\" found for row") != null, "{s}: a NULL key must be rejected, got '{s}'", .{ mode, null_key });
     try rejectedEp(c, port, "INSERT INTO readings VALUES (1, 904, 0) ON CONFLICT DO NOTHING", mode);
     try rejectedEp(c, port, "INSERT INTO readings DEFAULT VALUES", mode);
     try rejectedEp(c, port, "UPDATE readings SET v = 1 WHERE seq = 1", mode);
