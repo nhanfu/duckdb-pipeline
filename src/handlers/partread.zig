@@ -70,6 +70,10 @@ pub fn mentions(repl: *partmanager.Ctx, sql: []const u8) bool {
 }
 
 pub fn declaredTable(repl: *partmanager.Ctx, conn: c.duckdb_connection, sql: []const u8, a: std.mem.Allocator) ?[]const u8 {
+    var e: c.duckdb_result = undefined;
+    const known = c.duckdb_query(conn, "SELECT 1 FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = 'main' AND table_name = '_duck_pg_partitioned'", &e) == c.DuckDBSuccess and c.duckdb_row_count(&e) > 0;
+    c.duckdb_destroy_result(&e);
+    if (!known) return null;
     var r: c.duckdb_result = undefined;
     defer c.duckdb_destroy_result(&r);
     if (c.duckdb_query(conn, "SELECT name FROM _duck_pg_partitioned", &r) != c.DuckDBSuccess) return null;
