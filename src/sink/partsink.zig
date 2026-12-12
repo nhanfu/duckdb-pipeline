@@ -22,6 +22,7 @@ const validKey = pm.validKey;
 const zstr = pm.zstr;
 
 const std = @import("std");
+const build_options = @import("build_options");
 
 const c = @import("c");
 
@@ -741,9 +742,28 @@ pub fn beginPart(ps: *PartSink) !void {
     ps.in_group = true;
 }
 
+fn failCommitHook(ps: *PartSink) bool {
+    const marker = std.c.getenv("DUCK_TEST_FAIL_COMMIT") orelse return false;
+    const fd = std.c.open(marker, .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return false;
+    var buf: [256]u8 = undefined;
+    const n = std.c.read(fd, &buf, buf.len);
+    _ = std.c.close(fd);
+    if (n <= 0) return false;
+    const name = std.mem.trim(u8, buf[0..@intCast(n)], " \r\n");
+    if (!std.mem.endsWith(u8, ps.path, name)) return false;
+    _ = os.unlink(marker);
+    std.debug.print("duck: test hook fails the commit of {s}\n", .{ps.path});
+    return true;
+}
+
 pub fn endPart(ps: *PartSink, commit: bool) bool {
     if (!ps.in_group) return true;
     ps.in_group = false;
+    if (build_options.test_hooks and commit and failCommitHook(ps)) {
+        execDb(ps.sink.db, "ROLLBACK") catch {};
+        return false;
+    }
     execDb(ps.sink.db, if (commit) "COMMIT" else "ROLLBACK") catch {
         if (commit) execDb(ps.sink.db, "ROLLBACK") catch {};
         return false;

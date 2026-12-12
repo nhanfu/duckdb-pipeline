@@ -741,11 +741,15 @@ fn load(out: Out, conn: c.duckdb_connection, cp: *CopyIn, path: []const u8, tota
     }
     var done: std.ArrayList(u8) = .empty;
     for (opened.items, keys[0..opened.items.len]) |ps, k| {
-        const committed = partsink.endPart(ps, true);
+        const committed = partsink.endPart(ps, failed == null);
         dw.restoreLimits(ps);
+        if (failed != null) {
+            partmanager.releaseTables(ps);
+            continue;
+        }
         if (!committed) {
-            failed = std.fmt.allocPrint(a, "partition: commit of file {s} = {s} failed; files already committed: [{s}]", .{ kname, k, done.items }) catch "partition: commit failed";
-            break;
+            failed = std.fmt.allocPrint(a, "partition: commit of file {s} = {s} failed; files already committed: [{s}]; the other files were rolled back", .{ kname, k, done.items }) catch "partition: commit failed";
+            continue;
         }
         if (done.items.len > 0) done.appendSlice(a, ", ") catch {};
         done.appendSlice(a, k) catch {};

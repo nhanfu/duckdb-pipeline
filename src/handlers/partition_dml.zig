@@ -451,7 +451,7 @@ pub fn handle(req: sqlendpoint.Request, w: []const u8) bool {
             continue;
         }
         if (!partsink.endPart(ps, true)) {
-            commit_err = std.fmt.allocPrint(a, "partition: commit of file {s} failed; files already committed: [{s}]", .{ ps.path, done.items }) catch "partition: commit failed";
+            commit_err = std.fmt.allocPrint(a, "partition: commit of file {s} failed; files already committed: [{s}]; the other files were rolled back", .{ ps.path, done.items }) catch "partition: commit failed";
             continue;
         }
         if (done.items.len > 0) done.appendSlice(a, ", ") catch {};
