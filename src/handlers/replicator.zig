@@ -5,6 +5,8 @@ const dblock = @import("../common/dblock.zig");
 const os = @import("../common/os.zig");
 const sqllex = @import("../common/sqllex.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
+const replog = @import("../common/replog.zig");
+const wlog = @import("../common/wlog.zig");
 const build_options = @import("build_options");
 
 const max_group_age_ms: i64 = 1000;
@@ -796,6 +798,10 @@ pub fn run(cfg: Config) !void {
         dblock.unlock();
     }
     partmanager.g_ctx = &repl.ctx;
+    if (os.windows and replog.settings.log) return fail("duck.log is not supported on Windows");
+    if (!os.windows and replog.settings.log and !replog.settings.standby) {
+        if (!wlog.openPrimary(cfg.db_path, cfg.enc_key)) return fail("cannot open the duck log (duck.log = on)");
+    }
     const sock_path = std.fmt.allocPrint(gpa, "{s}.sock", .{cfg.db_path}) catch return fail("out of memory");
     _ = sqlendpoint.start(.{ .path = sock_path, .db = db, .dir = db_dir });
     defer sqlendpoint.stop();

@@ -7,6 +7,9 @@ const os = @import("os.zig");
 const handlers = @import("../handlers/handlers.zig");
 const parquet_sink = @import("../sink/parquet_sink.zig");
 const row_feed = @import("../sink/row_feed.zig");
+const dlog = @import("dlog.zig");
+const replog = @import("replog.zig");
+const wlog = @import("wlog.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -15,6 +18,8 @@ const max_frame: u32 = 256 * 1024 * 1024;
 var g_db: c.duckdb_database = null;
 var g_lfd: c_int = -1;
 var g_path: ?[:0]u8 = null;
+/// Set on a replica: the endpoint answers reads and refuses writes.
+pub var g_readonly = false;
 
 const Session = struct {
     conn: c.duckdb_connection,
@@ -22,6 +27,13 @@ const Session = struct {
     pending_ddl: handlers.Pending = .empty,
     parts: handlers.PartTxns = .{},
     copy: ?*handlers.CopyIn = null,
+    /// Duck log: the session's id in the log (0 until it logs something), whether it holds the
+    /// write lock for a logged transaction, whether that transaction was opened by the endpoint
+    /// around one statement or one COPY, and the file its responses are captured in.
+    id: u64 = 0,
+    wtxn: bool = false,
+    auto: bool = false,
+    cap_fd: c_int = -1,
 
     fn dropCopy(self: *Session) void {
         if (self.copy) |cp| handlers.copyAbort(cp);
@@ -328,6 +340,7 @@ fn clientMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
             _ = c.duckdb_query(sess.conn, "ROLLBACK", &r);
             c.duckdb_destroy_result(&r);
         }
+        endLoggedSession(&sess);
         c.duckdb_disconnect(&sess.conn);
         handlers.dropPending(&sess.pending_ddl);
         sess.pending_ddl.deinit(gpa);
@@ -355,33 +368,297 @@ fn serve(fd: c_int, arena: *std.heap.ArenaAllocator, sess: *Session) !void {
     while (true) {
         _ = arena.reset(.retain_capacity);
         const req = try recvFrame(fd, a);
-        switch (req.kind) {
-            'D' => if (sess.copy) |cp| handlers.copyData(cp, req.payload),
-            'F' => {
-                const cp = sess.copy orelse {
-                    if (!sendFrame(fd, 'E', "no COPY is in progress")) return;
-                    continue;
-                };
-                sess.copy = null;
-                if (!handlers.copyEnd(fd, sess.conn, cp, a, sess.in_txn, &sess.parts)) return;
-            },
-            'P' => {
-                sess.dropCopy();
-                sess.copy = handlers.copyBegin(fd, sess.conn, req.payload, a);
-            },
-            'Q' => {
-                sess.dropCopy();
-                if (!query(fd, sess, req.payload, a)) return;
-            },
-            'K' => if (!handlers.dropLeafFile(fd, req.payload, a)) return,
-            'V' => if (!handlers.checkDefault(fd, sess.conn, req.payload, a)) return,
-            'X' => return,
-            else => {
-                _ = sendFrame(fd, 'E', "unknown command");
-                return;
-            },
-        }
+        const keep = if (g_readonly)
+            readonlyRequest(fd, sess, req.kind, req.payload, a)
+        else if (!os.windows and wlog.g_log != null)
+            loggedRequest(fd, sess, req.kind, req.payload, a)
+        else
+            exec(fd, sess, req.kind, req.payload, a);
+        if (!keep) return;
     }
+}
+
+/// Runs one request of a session and writes its response to `fd`. False ends the session.
+pub fn exec(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: std.mem.Allocator) bool {
+    switch (kind) {
+        'D' => if (sess.copy) |cp| handlers.copyData(cp, payload),
+        'F' => {
+            const cp = sess.copy orelse return sendFrame(fd, 'E', "no COPY is in progress");
+            sess.copy = null;
+            return handlers.copyEnd(fd, sess.conn, cp, a, sess.in_txn, &sess.parts);
+        },
+        'P' => {
+            sess.dropCopy();
+            sess.copy = handlers.copyBegin(fd, sess.conn, payload, a);
+        },
+        'Q' => {
+            sess.dropCopy();
+            return query(fd, sess, payload, a);
+        },
+        'K' => return handlers.dropLeafFile(fd, payload, a),
+        'V' => return handlers.checkDefault(fd, sess.conn, payload, a),
+        'X' => return false,
+        else => {
+            _ = sendFrame(fd, 'E', "unknown command");
+            return false;
+        },
+    }
+    return true;
+}
+
+pub const readonly_msg = "this DuckDB file is a read-only replica; send writes to the primary";
+
+fn readonlyRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: std.mem.Allocator) bool {
+    switch (kind) {
+        'P', 'K' => return sendFrame(fd, 'E', readonly_msg),
+        'D', 'F' => return exec(fd, sess, kind, payload, a),
+        'Q' => {
+            const sql = handlers.splitDesc(payload).rest;
+            if (replog.classify(sql) == .write) return sendFrame(fd, 'E', readonly_msg);
+            return exec(fd, sess, kind, payload, a);
+        },
+        else => return exec(fd, sess, kind, payload, a),
+    }
+}
+
+// ------------------------------------------------------------------ duck log (primary)
+
+const Captured = struct { bytes: []u8, err: bool, tag: []const u8, keep: bool };
+
+fn captureFd(sess: *Session) ?c_int {
+    if (sess.cap_fd >= 0) return sess.cap_fd;
+    var fd: c_int = -1;
+    if (comptime @hasDecl(c, "memfd_create")) fd = c.memfd_create("duck-capture", 0);
+    if (fd < 0) {
+        var tmpl = "/tmp/duck-capture-XXXXXX".*;
+        fd = c.mkstemp(&tmpl);
+        if (fd >= 0) _ = c.unlink(&tmpl);
+    }
+    if (fd < 0) return null;
+    sess.cap_fd = fd;
+    return fd;
+}
+
+/// Runs a request with its response captured, so it can be logged with its outcome before
+/// the client sees it.
+fn runCaptured(sess: *Session, kind: u8, payload: []const u8, a: std.mem.Allocator) ?Captured {
+    const cfd = captureFd(sess) orelse return null;
+    if (c.ftruncate(cfd, 0) != 0) return null;
+    _ = c.lseek(cfd, 0, c.SEEK_SET);
+    const keep = exec(cfd, sess, kind, payload, a);
+    const size = c.lseek(cfd, 0, c.SEEK_END);
+    if (size < 0) return null;
+    const bytes = a.alloc(u8, @intCast(size)) catch return null;
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = c.pread(cfd, bytes[off..].ptr, bytes.len - off, @intCast(off));
+        if (n <= 0) return null;
+        off += @intCast(n);
+    }
+    var last_kind: u8 = 0;
+    var last: []const u8 = "";
+    var i: usize = 0;
+    while (i + 5 <= bytes.len) {
+        const len = std.mem.readInt(u32, bytes[i + 1 ..][0..4], .big);
+        if (i + 5 + len > bytes.len) break;
+        last_kind = bytes[i];
+        last = bytes[i + 5 .. i + 5 + len];
+        i += 5 + len;
+    }
+    return .{ .bytes = bytes, .err = last_kind == 'E', .tag = if (last_kind == 'C') last else "", .keep = keep };
+}
+
+fn sessionId(sess: *Session) u64 {
+    if (sess.id == 0) sess.id = wlog.newSession();
+    return sess.id;
+}
+
+fn logRecord(sess: *Session, kind: dlog.Kind, flags: u8, req: u8, payload: []const u8) bool {
+    const log = wlog.g_log orelse return false;
+    _ = log.append(kind, flags, req, sessionId(sess), payload) catch {
+        std.debug.print("duck: cannot write to the duck log; closing the session\n", .{});
+        return false;
+    };
+    return true;
+}
+
+fn logFrame(sess: *Session, req: u8, cap: Captured, payload: []const u8, a: std.mem.Allocator) bool {
+    const p = wlog.framePayload(a, cap.tag, payload) catch return false;
+    return logRecord(sess, .frame, if (cap.err) dlog.flag_error else 0, req, p);
+}
+
+fn lockFor(fd: c_int, sess: *Session) bool {
+    if (wlog.lockWrites(sessionId(sess), replog.settings.lock_timeout_ms)) return true;
+    _ = sendFrame(fd, 'E', "duck log: timed out waiting for another write transaction to finish (duck.write_lock_timeout)");
+    return false;
+}
+
+fn releaseTxn(sess: *Session) void {
+    sess.wtxn = false;
+    sess.auto = false;
+    wlog.unlockWrites(sess.id);
+}
+
+/// Opens a logged transaction (the client's BEGIN, or one the endpoint opens around a write).
+fn beginLogged(sess: *Session, payload: []const u8, auto: bool, a: std.mem.Allocator) ?Captured {
+    const cap = runCaptured(sess, 'Q', payload, a) orelse return null;
+    if (cap.err) return cap;
+    if (!logFrame(sess, 'Q', cap, payload, a)) return null;
+    sess.wtxn = true;
+    sess.auto = auto;
+    return cap;
+}
+
+/// Commits the logged transaction: the commit is logged (and fsynced) as an intent before it
+/// runs, then marked committed, or in doubt when DuckDB refused it.
+fn commitLogged(sess: *Session, payload: []const u8, a: std.mem.Allocator) ?Captured {
+    const log = wlog.g_log.?;
+    const p = wlog.framePayload(a, "", payload) catch return null;
+    if (!logRecord(sess, .frame, dlog.flag_intent, 'Q', p)) return null;
+    log.sync() catch return null;
+    const cap = runCaptured(sess, 'Q', payload, a) orelse {
+        _ = logRecord(sess, .in_doubt, 0, 0, "");
+        releaseTxn(sess);
+        return null;
+    };
+    if (!logRecord(sess, if (cap.err) .in_doubt else .commit, 0, 0, "")) return null;
+    releaseTxn(sess);
+    return cap;
+}
+
+fn rollbackLogged(sess: *Session, a: std.mem.Allocator) ?Captured {
+    const cap = runCaptured(sess, 'Q', "ROLLBACK", a) orelse return null;
+    if (!logRecord(sess, .abort, 0, 0, "")) return null;
+    releaseTxn(sess);
+    return cap;
+}
+
+/// A COPY the endpoint opened a transaction for was left without its end: drop it.
+fn abandonAuto(sess: *Session, a: std.mem.Allocator) bool {
+    if (!sess.wtxn or !sess.auto) return true;
+    sess.dropCopy();
+    return rollbackLogged(sess, a) != null;
+}
+
+fn forward(fd: c_int, cap: Captured) bool {
+    return writeAll(fd, cap.bytes) and cap.keep;
+}
+
+fn guardMessage(a: std.mem.Allocator, sql: []const u8) ?[]const u8 {
+    const f = replog.nondeterministic(sql) orelse return null;
+    return std.fmt.allocPrint(a, "duck log: {s}() gives another value on each replica, so a write that uses it cannot be replicated; compute the value in the client and pass it as a literal", .{f}) catch "duck log: a write uses a function whose value differs on each replica";
+}
+
+fn loggedRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: std.mem.Allocator) bool {
+    switch (kind) {
+        'V', 'X' => return exec(fd, sess, kind, payload, a),
+        'D' => {
+            if (sess.copy == null or !sess.wtxn) return exec(fd, sess, kind, payload, a);
+            _ = exec(fd, sess, kind, payload, a);
+            return logRecord(sess, .frame, 0, 'D', wlog.framePayload(a, "", payload) catch return false);
+        },
+        'K' => {
+            if (sess.wtxn) return sendFrame(fd, 'E', "duck log: dropping a partition file is not allowed inside a transaction");
+            if (!lockFor(fd, sess)) return true;
+            defer wlog.unlockWrites(sess.id);
+            const cap = runCaptured(sess, kind, payload, a) orelse return false;
+            if (!logFrame(sess, kind, cap, payload, a)) return false;
+            if (!logRecord(sess, if (cap.err) .abort else .commit, 0, 0, "")) return false;
+            return forward(fd, cap);
+        },
+        'P' => {
+            if (!abandonAuto(sess, a)) return false;
+            if (guardMessage(a, handlers.splitDesc(payload).rest)) |m| return sendFrame(fd, 'E', m);
+            if (!sess.wtxn) {
+                if (sess.in_txn) return sendFrame(fd, 'E', "duck log: COPY in a transaction that was opened before the duck log was on");
+                if (!lockFor(fd, sess)) return true;
+                const b = beginLogged(sess, "BEGIN", true, a) orelse return false;
+                if (b.err) {
+                    wlog.unlockWrites(sess.id);
+                    return forward(fd, b);
+                }
+            }
+            const cap = runCaptured(sess, kind, payload, a) orelse return false;
+            if (!logFrame(sess, kind, cap, payload, a)) return false;
+            if (sess.copy == null and sess.auto) _ = rollbackLogged(sess, a) orelse return false;
+            return forward(fd, cap);
+        },
+        'F' => {
+            if (sess.copy == null or !sess.wtxn) return exec(fd, sess, kind, payload, a);
+            const cap = runCaptured(sess, kind, payload, a) orelse return false;
+            if (!logFrame(sess, kind, cap, payload, a)) return false;
+            if (!sess.auto) return forward(fd, cap);
+            if (cap.err) {
+                _ = rollbackLogged(sess, a) orelse return false;
+                return forward(fd, cap);
+            }
+            const cc = commitLogged(sess, "COMMIT", a) orelse return false;
+            return forward(fd, if (cc.err) cc else cap);
+        },
+        'Q' => {},
+        else => return exec(fd, sess, kind, payload, a),
+    }
+    if (!abandonAuto(sess, a)) return false;
+    const sql = handlers.splitDesc(payload).rest;
+    switch (replog.classify(sql)) {
+        .read => return exec(fd, sess, kind, payload, a),
+        .begin => {
+            if (sess.in_txn) return exec(fd, sess, kind, payload, a);
+            if (!lockFor(fd, sess)) return true;
+            const cap = beginLogged(sess, payload, false, a) orelse return false;
+            if (cap.err) wlog.unlockWrites(sess.id);
+            return forward(fd, cap);
+        },
+        .commit => {
+            if (!sess.wtxn) return exec(fd, sess, kind, payload, a);
+            const cap = commitLogged(sess, payload, a) orelse return false;
+            return forward(fd, cap);
+        },
+        .rollback => {
+            if (!sess.wtxn) return exec(fd, sess, kind, payload, a);
+            const cap = rollbackLogged(sess, a) orelse return false;
+            return forward(fd, cap);
+        },
+        .write => {
+            if (guardMessage(a, sql)) |m| return sendFrame(fd, 'E', m);
+            if (sess.wtxn) {
+                const cap = runCaptured(sess, kind, payload, a) orelse return false;
+                if (!logFrame(sess, kind, cap, payload, a)) return false;
+                return forward(fd, cap);
+            }
+            if (sess.in_txn) return sendFrame(fd, 'E', "duck log: write in a transaction that was opened before the duck log was on");
+            if (!lockFor(fd, sess)) return true;
+            const b = beginLogged(sess, "BEGIN", true, a) orelse return false;
+            if (b.err) {
+                wlog.unlockWrites(sess.id);
+                return forward(fd, b);
+            }
+            const cap = runCaptured(sess, kind, payload, a) orelse return false;
+            if (!logFrame(sess, kind, cap, payload, a)) return false;
+            if (cap.err) {
+                _ = rollbackLogged(sess, a) orelse return false;
+                return forward(fd, cap);
+            }
+            const cc = commitLogged(sess, "COMMIT", a) orelse return false;
+            return forward(fd, if (cc.err) cc else cap);
+        },
+    }
+}
+
+/// The client went away: a logged transaction it left open is rolled back (the caller already
+/// ran ROLLBACK in DuckDB) and its session is closed in the log.
+fn endLoggedSession(sess: *Session) void {
+    if (comptime os.windows) return;
+    if (sess.cap_fd >= 0) {
+        _ = c.close(sess.cap_fd);
+        sess.cap_fd = -1;
+    }
+    if (sess.id == 0 or wlog.g_log == null) return;
+    if (sess.wtxn) {
+        _ = logRecord(sess, .abort, 0, 0, "");
+        releaseTxn(sess);
+    }
+    _ = logRecord(sess, .close, 0, 0, "");
 }
 
 fn singleStatement(sql: []const u8) bool {

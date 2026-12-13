@@ -49,4 +49,5 @@ static inline int pthread_sigmask(int how, const sigset_t *set, sigset_t *old)
 #include <fcntl.h>
 #include <sys/file.h>
 #include <dirent.h>
+#include <stdlib.h>
 #endif
