@@ -162,6 +162,40 @@ const StateFile = struct {
     }
 };
 
+/// What a replica that is being promoted leaves for the new primary: its applied state and
+/// the epoch history it followed. Null when this database was not a replica.
+pub const Promotion = struct { st: State, history: dlog.History };
+
+pub fn promotionInfo(db_path: []const u8) ?Promotion {
+    const st = loadState(db_path) orelse return null;
+    const hp = std.fmt.allocPrint(gpa, "{s}.repl/history", .{db_path}) catch return null;
+    defer gpa.free(hp);
+    return .{ .st = st, .history = dlog.History.load(hp) };
+}
+
+/// Drops the replica's own files once the database runs as a primary (the partition files it
+/// installed stay: they are the primary's now).
+pub fn finishPromotion(db_path: []const u8) void {
+    const rdir = replDir(gpa, db_path) catch return;
+    defer gpa.free(rdir);
+    replsrc.removeTree(rdir);
+}
+
+/// Adds an epoch the replica crossed to its copy of the primary's history.
+fn noteEpoch(db_path: []const u8, epoch: u64, fork: u64) !void {
+    const hp = try std.fmt.allocPrint(gpa, "{s}.repl/history", .{db_path});
+    defer gpa.free(hp);
+    var h = dlog.History.load(hp);
+    if (h.current() >= epoch) return;
+    try h.items.append(gpa, .{ epoch, fork });
+    if (!h.save(hp)) return error.HistoryWrite;
+}
+
+pub fn decodeEpoch(payload: []const u8) ?[2]u64 {
+    if (payload.len < 16) return null;
+    return .{ std.mem.readInt(u64, payload[0..8], .little), std.mem.readInt(u64, payload[8..16], .little) };
+}
+
 /// Removes the state so that the next start copies a new snapshot.
 pub fn forgetState(db_path: []const u8) void {
     const p = statePath(gpa, db_path) catch return;
@@ -412,6 +446,7 @@ const Applier = struct {
     key: dlog.Key,
     sf: StateFile,
     sessions: std.AutoHashMap(u64, *sqlendpoint.Replay),
+    db_path: []const u8,
     plain: std.ArrayList(u8) = .empty,
     arena: std.heap.ArenaAllocator,
 
@@ -446,6 +481,9 @@ const Applier = struct {
             while (off < buf.items.len) {
                 const h = dlog.Header.decode(buf.items[off..]) orelse return error.LogBadRecord;
                 if (h.kind == .restart) return .in_doubt;
+                // A promotion ends the old primary's history here: a commit it had not
+                // finished by then was not kept by the new primary.
+                if (h.kind == .epoch) return .abort;
                 if (h.session == session) return h.kind;
                 off += @intCast(h.size());
             }
@@ -544,7 +582,18 @@ const Applier = struct {
                 self.closeAll();
                 return true;
             },
-            .epoch => return true,
+            .epoch => {
+                const e = decodeEpoch(rec.payload) orelse return error.LogBadRecord;
+                // Sessions of the old primary end at a promotion, like at a restart.
+                self.closeAll();
+                try noteEpoch(self.db_path, e[0], e[1]);
+                self.sf.st.epoch = e[0];
+                self.sf.st.applied = next;
+                try self.sf.write();
+                setStatus("epoch", e[0]);
+                std.debug.print("duck: replica follows epoch {d} (promoted at log position {d})\n", .{ e[0], e[1] });
+                return true;
+            },
             _ => return error.LogBadRecord,
         }
     }
@@ -608,6 +657,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         .key = key,
         .sf = try StateFile.open(db_path, start),
         .sessions = std.AutoHashMap(u64, *sqlendpoint.Replay).init(gpa),
+        .db_path = db_path,
         .arena = std.heap.ArenaAllocator.init(gpa),
     };
     defer {
@@ -626,6 +676,8 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         },
         else => return e,
     };
+    // The epoch of the newest record received: what the primary checks against its history.
+    var recv_epoch = ap.sf.st.epoch;
     var at: ApplyThread = .{ .ap = &ap };
     const thread = try std.Thread.spawn(.{}, ApplyThread.main, .{&at});
     var joined = false;
@@ -699,7 +751,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         const a = arena.allocator();
         const params = [_][:0]const u8{
             num(a, log.end),            num(a, read_chunk),        num(a, 500),
-            num(a, log.flushedPos()),   num(a, appliedPos()),      num(a, start.epoch),
+            num(a, log.flushedPos()),   num(a, appliedPos()),      num(a, recv_epoch),
             name_z,
         };
         if (!callBytes(conn.?, "SELECT duck.log_read($1::bigint, $2::int, $3::int, $4::bigint, $5::bigint, $6::bigint, $7)", &params, &buf, gpa) or buf.items.len < 9) {
@@ -726,6 +778,9 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
             const rec = dlog.decodeRecord(recs[off..], pos, key, &check_plain, gpa) orelse {
                 std.debug.print("duck: replica got a log record it cannot read at position {d}; asking again\n", .{pos});
                 break;
+            };
+            if (rec.h.kind == .epoch) if (decodeEpoch(rec.payload)) |e| {
+                recv_epoch = e[0];
             };
             off += @intCast(rec.h.size());
             pos += rec.h.size();
