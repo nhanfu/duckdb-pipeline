@@ -24,6 +24,9 @@ pub const Settings = struct {
 
 pub var settings: Settings = .{};
 
+/// Set by the extension: 1 while the server is a hot standby, 0 once it is promoted.
+pub var in_recovery: ?*const fn () callconv(.c) c_int = null;
+
 pub const Class = enum { read, write, begin, commit, rollback };
 
 fn sym(t: sqllex.Tok, s: []const u8) bool {

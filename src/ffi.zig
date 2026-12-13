@@ -33,6 +33,12 @@ pub export fn duck_repl_configure(
     };
 }
 
+/// The extension's check for "still a hot standby" (RecoveryInProgress), used by replicas to
+/// notice a promotion.
+pub export fn duck_repl_set_recovery_check(f: ?*const fn () callconv(.c) c_int) void {
+    replog.in_recovery = f;
+}
+
 pub export fn duck_replicator_run(
     conn: [*:0]const u8,
     slot: [*:0]const u8,

@@ -55,3 +55,80 @@ endpoint, and read replicas replay it. This file describes the design and how to
 
 `zig build perf -Dtest_filter='duck log'` measures commits through one endpoint session with
 the log off and on. Each logged commit costs one extra fsync (the commit intent).
+
+## Read replicas (hot standby)
+
+A replica is an ordinary Postgres hot standby (`pg_basebackup -R`, streaming replication)
+with `duck.log = on` and `duck.primary_conninfo` set. Postgres replication carries the heap,
+the catalog and the encryption key; the duck worker on the standby carries the DuckDB file.
+
+```
+# postgresql.conf on the standby (the rest is copied from the primary)
+duck.log = on
+duck.primary_conninfo = 'host=primary.example port=5432 user=replicator'
+duck.database_file = '/var/lib/duck/replica.duckdb'
+```
+
+How it works:
+
+- The worker starts once the standby is consistent. It reads the encryption key from the
+  replicated `duck.encryption_key` table (it never creates one on a standby).
+- First start: it calls `duck.snapshot_begin()` on the primary. The primary waits for the
+  write lock, so no logged transaction is open, copies the DuckDB file, its WAL and the
+  partition files aside, and answers with a manifest and the log position of the copy. The
+  replica reads the files with `duck.snapshot_read()` in 8 MiB pieces, moves them into place
+  and calls `duck.snapshot_end()`. Writes on the primary wait while the files are copied
+  aside (not while the replica downloads them).
+- Then it calls `duck.log_read(from, ...)` in a loop. The primary answers with whole fsynced
+  records, waiting up to 500 ms for new ones. The replica checks each record (position and
+  authentication tag), appends it to its own `<database_file>.dlog/` at the same position,
+  fsyncs, and replays it.
+- Replay: one DuckDB connection per primary session, so session settings and open
+  transactions match. Each frame is run as the primary ran it and its outcome (error or not,
+  and the result tag such as `INSERT 0 3`) must match the logged one. A commit is only replayed
+  once its `C` record is in the local log; a `D` record, a different outcome or a commit that
+  fails here mean the replica diverged, and it copies a new snapshot.
+- State: `<database_file>.repl/state` holds the applied position and is synced before and
+  after each replayed commit. A replica that stops during a replayed commit copies a new
+  snapshot on its next start; any other restart resumes from its own log.
+- When the primary no longer has the position the replica needs (trimmed by
+  `duck.log_keep_size`, or from another history), the replica copies a new snapshot.
+- The standby's SQL endpoint is read-only: statements that would write are refused with
+  "this DuckDB file is a read-only replica", `SET`/`RESET` are allowed. Through Postgres, the
+  standby already refuses writes; reads of wtdo tables go to the replica's DuckDB file.
+- Promotion: when the standby is promoted, the worker finishes replaying what it has and
+  restarts as a primary on the same files and log.
+
+Functions on the primary (created by the worker when `duck.log = on`, `EXECUTE` revoked from
+`PUBLIC`, so the replica connects as a superuser or a role granted them):
+
+| Function | Use |
+| --- | --- |
+| `duck.snapshot_begin()` | Copies the DuckDB files aside; returns the manifest. |
+| `duck.snapshot_read(id, file, offset, length)` | One piece of a copied file. |
+| `duck.snapshot_end(id)` | Removes the copy. |
+| `duck.log_read(from, max, wait_ms, flushed, applied, epoch, name)` | Records from `from`; also reports the replica's progress. |
+| `duck.replication_status()` | JSON: on a primary its log position and each replica's progress and lag; on a replica what it received and applied. |
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `duck.primary_conninfo` | empty | libpq connection string to the primary, used by a standby. Without `dbname`, the worker's own database name is used. A standby without it keeps no DuckDB copy and waits to be promoted. |
+
+### Limits of this version
+
+- Only changes made through the SQL endpoint are logged. Tables outside wtdo that the
+  logical stream mirrors into DuckDB are not shipped; on a standby they are read from the
+  standby's Postgres heap instead.
+- Logged writes run one at a time per database.
+- Writes that call nondeterministic functions are refused (see above). A statement whose
+  result depends on row order without `ORDER BY` (for example `INSERT ... SELECT ... LIMIT`)
+  may give a replica other rows; the result tag check catches different row counts only.
+- A replica that restarts loses the `SET` state of the primary sessions that were open.
+- Not supported on Windows.
+- Fencing a failed primary is left to the HA manager (Patroni or similar).
+
+### Cost
+
+`zig build perf -Dtest_filter='replica'` starts a primary and a standby on one machine and
+measures the snapshot copy, the time from a commit on the primary to the row being visible on
+the standby, and how fast the standby keeps up with a burst of commits.

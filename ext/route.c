@@ -1,6 +1,7 @@
 #include "postgres.h"
 #include <sys/un.h>
 #include "access/xact.h"
+#include "access/xlog.h"
 #include "commands/dbcommands.h"
 #include "nodes/pg_list.h"
 #include "nodes/value.h"
@@ -705,6 +706,8 @@ static bool read_eligible(QueryDesc *qd)
 				return false;
 			if (relation_duckonly(rte->relid))
 				only = true;
+			else if (RecoveryInProgress() && !wtdo_active())
+				return false; /* on a standby only tables written through DuckDB are kept current there */
 			nrel++;
 		}
 		else if (rte->rtekind == RTE_FUNCTION || rte->rtekind == RTE_TABLEFUNC)
@@ -2529,4 +2532,142 @@ void duck_route_init(void)
 	RegisterSubXactCallback(duck_subxact_cb, NULL);
 	prev_object_access = object_access_hook;
 	object_access_hook = duck_object_access;
+}
+
+/*
+ * Replication functions (duck.log = on). Each opens its own connection to the SQL endpoint,
+ * so they never touch the session's DuckDB transaction. The worker creates them in the
+ * database at start; log_read and snapshot_* are revoked from PUBLIC.
+ */
+static void rpc_put_u16(StringInfo b, uint16 v)
+{
+	appendBinaryStringInfo(b, (char *) &v, 2);
+}
+
+static void rpc_put_u32(StringInfo b, uint32 v)
+{
+	appendBinaryStringInfo(b, (char *) &v, 4);
+}
+
+static void rpc_put_u64(StringInfo b, uint64 v)
+{
+	appendBinaryStringInfo(b, (char *) &v, 8);
+}
+
+static void rpc_put_str(StringInfo b, const char *s, size_t n)
+{
+	if (n > 65535)
+		n = 65535;
+	rpc_put_u16(b, (uint16) n);
+	appendBinaryStringInfo(b, s, (int) n);
+}
+
+/* Sends one replication request; returns the payload of the 'B' or 'C' answer. */
+static char *duck_rpc(char request, StringInfo req, uint32 *out_len)
+{
+	char kind;
+	char *pl = NULL;
+	uint32 len;
+	int fd;
+
+	fd = endpoint_connect();
+	if (fd < 0)
+		ereport(ERROR, (errmsg("duck: cannot reach the SQL endpoint: %s", endpoint_fail)));
+	if (!recv_frame(fd, &kind, &pl, &len) || kind != 'O')
+	{
+		endpoint_close(fd);
+		ereport(ERROR, (errmsg("duck: the SQL endpoint did not accept the connection")));
+	}
+	if (!send_frame(fd, request, req->data, (uint32) req->len) || !recv_frame(fd, &kind, &pl, &len))
+	{
+		endpoint_close(fd);
+		ereport(ERROR, (errmsg("duck: the SQL endpoint closed the connection")));
+	}
+	(void) send_frame(fd, 'X', "", 0);
+	endpoint_close(fd);
+	if (kind == 'E')
+		ereport(ERROR, (errmsg("duck: %s", pl)));
+	if (kind != 'B' && kind != 'C')
+		ereport(ERROR, (errmsg("duck: unexpected answer '%c' from the SQL endpoint", kind)));
+	*out_len = len;
+	return pl;
+}
+
+static bytea *duck_rpc_bytea(char request, StringInfo req)
+{
+	uint32 len;
+	char *pl = duck_rpc(request, req, &len);
+	bytea *out = (bytea *) palloc(VARHDRSZ + len);
+
+	SET_VARSIZE(out, VARHDRSZ + len);
+	memcpy(VARDATA(out), pl, len);
+	return out;
+}
+
+PG_FUNCTION_INFO_V1(duck_log_read);
+Datum duck_log_read(PG_FUNCTION_ARGS)
+{
+	StringInfoData b;
+	text *name = PG_GETARG_TEXT_PP(6);
+
+	initStringInfo(&b);
+	rpc_put_u64(&b, (uint64) PG_GETARG_INT64(0));
+	rpc_put_u32(&b, (uint32) PG_GETARG_INT32(1));
+	rpc_put_u32(&b, (uint32) PG_GETARG_INT32(2));
+	rpc_put_u64(&b, (uint64) PG_GETARG_INT64(3));
+	rpc_put_u64(&b, (uint64) PG_GETARG_INT64(4));
+	rpc_put_u64(&b, (uint64) PG_GETARG_INT64(5));
+	rpc_put_str(&b, VARDATA_ANY(name), VARSIZE_ANY_EXHDR(name));
+	PG_RETURN_BYTEA_P(duck_rpc_bytea('L', &b));
+}
+
+PG_FUNCTION_INFO_V1(duck_snapshot_begin);
+Datum duck_snapshot_begin(PG_FUNCTION_ARGS)
+{
+	StringInfoData b;
+	uint32 len;
+	char *pl;
+
+	initStringInfo(&b);
+	pl = duck_rpc('S', &b, &len);
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(pl, (int) len));
+}
+
+PG_FUNCTION_INFO_V1(duck_snapshot_read);
+Datum duck_snapshot_read(PG_FUNCTION_ARGS)
+{
+	StringInfoData b;
+	text *id = PG_GETARG_TEXT_PP(0);
+
+	initStringInfo(&b);
+	rpc_put_str(&b, VARDATA_ANY(id), VARSIZE_ANY_EXHDR(id));
+	rpc_put_u32(&b, (uint32) PG_GETARG_INT32(1));
+	rpc_put_u64(&b, (uint64) PG_GETARG_INT64(2));
+	rpc_put_u32(&b, (uint32) PG_GETARG_INT32(3));
+	PG_RETURN_BYTEA_P(duck_rpc_bytea('T', &b));
+}
+
+PG_FUNCTION_INFO_V1(duck_snapshot_end);
+Datum duck_snapshot_end(PG_FUNCTION_ARGS)
+{
+	StringInfoData b;
+	text *id = PG_GETARG_TEXT_PP(0);
+	uint32 len;
+
+	initStringInfo(&b);
+	rpc_put_str(&b, VARDATA_ANY(id), VARSIZE_ANY_EXHDR(id));
+	(void) duck_rpc('U', &b, &len);
+	PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(duck_replication_status);
+Datum duck_replication_status(PG_FUNCTION_ARGS)
+{
+	StringInfoData b;
+	uint32 len;
+	char *pl;
+
+	initStringInfo(&b);
+	pl = duck_rpc('Z', &b, &len);
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(pl, (int) len));
 }

@@ -815,6 +815,86 @@ static char *duck_primary_conninfo = NULL;
 
 extern void duck_repl_configure(int log, uint64 keep_mb, int lock_timeout_ms, int sync_replicas, int sync_timeout_ms, int standby, const char *primary_conninfo);
 
+/* On a hot standby the key table is read only: read the key, never create it. */
+static char *duck_load_key_readonly(const char *conninfo, bool *unreachable, bool quiet)
+{
+	const char *keys[] = {"dbname", "application_name", NULL};
+	const char *vals[] = {conninfo, "duck_replicator", NULL};
+	PGconn *conn;
+	PGresult *res;
+	char *key = NULL;
+	int i;
+
+	*unreachable = false;
+	conn = PQconnectdbParams(keys, vals, 1);
+	if (conn == NULL || PQstatus(conn) != CONNECTION_OK)
+	{
+		*unreachable = true;
+		if (!quiet)
+			ereport(LOG, (errmsg("duck: cannot connect to read the encryption key, retrying: %s", conn != NULL ? PQerrorMessage(conn) : "out of memory")));
+		PQfinish(conn);
+		return NULL;
+	}
+	for (i = 0; key_quiet_settings[i] != NULL; i++)
+		(void) key_exec(conn, key_quiet_settings[i]);
+	res = PQexec(conn, "SELECT k FROM duck.encryption_key");
+	if (res != NULL && PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 && key_valid(PQgetvalue(res, 0, 0)))
+		key = pstrdup(PQgetvalue(res, 0, 0));
+	else
+	{
+		/* The primary has not created the key yet, or it has not reached this standby. */
+		*unreachable = true;
+		if (!quiet)
+			ereport(LOG, (errmsg("duck: the encryption key is not on this standby yet, retrying")));
+	}
+	key_clear_result(res);
+	PQfinish(conn);
+	return key;
+}
+
+static const char *const repl_function_sql[] = {
+	"CREATE OR REPLACE FUNCTION duck.log_read(bigint, integer, integer, bigint, bigint, bigint, text) RETURNS bytea LANGUAGE C STRICT VOLATILE AS 'duck', 'duck_log_read'",
+	"CREATE OR REPLACE FUNCTION duck.snapshot_begin() RETURNS text LANGUAGE C STRICT VOLATILE AS 'duck', 'duck_snapshot_begin'",
+	"CREATE OR REPLACE FUNCTION duck.snapshot_read(text, integer, bigint, integer) RETURNS bytea LANGUAGE C STRICT VOLATILE AS 'duck', 'duck_snapshot_read'",
+	"CREATE OR REPLACE FUNCTION duck.snapshot_end(text) RETURNS void LANGUAGE C STRICT VOLATILE AS 'duck', 'duck_snapshot_end'",
+	"CREATE OR REPLACE FUNCTION duck.replication_status() RETURNS json LANGUAGE C STRICT VOLATILE AS 'duck', 'duck_replication_status'",
+	"REVOKE ALL ON FUNCTION duck.log_read(bigint, integer, integer, bigint, bigint, bigint, text), duck.snapshot_begin(), duck.snapshot_read(text, integer, bigint, integer), duck.snapshot_end(text) FROM PUBLIC",
+	NULL
+};
+
+/* Creates the SQL functions replicas call on the primary (duck.log = on). */
+static void duck_create_repl_functions(const char *conninfo)
+{
+	const char *keys[] = {"dbname", "application_name", NULL};
+	const char *vals[] = {conninfo, "duck_replicator", NULL};
+	PGconn *conn = PQconnectdbParams(keys, vals, 1);
+	int i;
+
+	if (conn == NULL || PQstatus(conn) != CONNECTION_OK)
+	{
+		ereport(LOG, (errmsg("duck: cannot connect to create the replication functions: %s", conn != NULL ? PQerrorMessage(conn) : "out of memory")));
+		PQfinish(conn);
+		return;
+	}
+	for (i = 0; repl_function_sql[i] != NULL; i++)
+	{
+		PGresult *res = PQexec(conn, repl_function_sql[i]);
+
+		if (res == NULL || PQresultStatus(res) != PGRES_COMMAND_OK)
+			ereport(LOG, (errmsg("duck: cannot create the replication functions: %s", PQerrorMessage(conn))));
+		PQclear(res);
+	}
+	PQfinish(conn);
+}
+
+extern void duck_repl_set_recovery_check(int (*f)(void));
+
+/* Called by the replica's apply loop: 0 once this server has been promoted. */
+static int duck_in_recovery(void)
+{
+	return RecoveryInProgress() ? 1 : 0;
+}
+
 PGDLLEXPORT void duck_worker_main(Datum arg);
 
 void duck_worker_main(Datum arg)
@@ -835,9 +915,22 @@ void duck_worker_main(Datum arg)
 	pqsignal(SIGTERM, duck_on_term);
 
 
+	if (RecoveryInProgress() && (duck_primary_conninfo == NULL || *duck_primary_conninfo == '\0'))
+	{
+		/* A standby without duck.primary_conninfo keeps no copy; wait to be promoted. */
+		ereport(LOG, (errmsg("duck: hot standby without duck.primary_conninfo; the DuckDB file is not replicated here, waiting for promotion")));
+		while (RecoveryInProgress())
+		{
+			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 1000L, PG_WAIT_EXTENSION);
+			ResetLatch(MyLatch);
+			if (duck_stop)
+				proc_exit(0);
+		}
+	}
+
 	for (tries = 0;; tries++)
 	{
-		enc_key = duck_load_key(conninfo, &unreachable, tries % 100 != 0);
+		enc_key = RecoveryInProgress() ? duck_load_key_readonly(conninfo, &unreachable, tries % 100 != 0) : duck_load_key(conninfo, &unreachable, tries % 100 != 0);
 		if (enc_key != NULL || !unreachable)
 			break;
 		if (duck_stop)
@@ -861,6 +954,9 @@ void duck_worker_main(Datum arg)
 		elog(ERROR, "duck: cannot determine the memory budget from duck.memory_limit");
 	if (duck_ndbs > 1)
 		budget /= (uint64) duck_ndbs;
+	if (duck_log && !RecoveryInProgress())
+		duck_create_repl_functions(conninfo);
+	duck_repl_set_recovery_check(duck_in_recovery);
 	duck_repl_configure(duck_log ? 1 : 0, (uint64) duck_log_keep_size, duck_write_lock_timeout, duck_sync_replicas, duck_sync_timeout, RecoveryInProgress() ? 1 : 0, duck_primary_conninfo);
 	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, duck_group_rows, (d != NULL ? d->only : (duck_wtdo_on() && duck_conninfo_in_scope(conninfo))) ? 1 : 0, enc_key, tries > 0 ? 1 : 0, budget);
 	elog(LOG, "duck: replicator stopped, code %d", rc);
@@ -875,7 +971,8 @@ static void duck_register_worker(Datum arg, const char *label)
 	snprintf(w.bgw_name, BGW_MAXLEN, "duck replicator %s", label);
 	snprintf(w.bgw_type, BGW_MAXLEN, "duck replicator");
 	w.bgw_flags = BGWORKER_SHMEM_ACCESS;
-	w.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	/* With the duck log on, the worker also runs on a hot standby, where it replays the log. */
+	w.bgw_start_time = duck_log ? BgWorkerStart_ConsistentState : BgWorkerStart_RecoveryFinished;
 	w.bgw_restart_time = 5;
 	snprintf(w.bgw_library_name, BGW_MAXLEN, "duck");
 	snprintf(w.bgw_function_name, BGW_MAXLEN, "duck_worker_main");

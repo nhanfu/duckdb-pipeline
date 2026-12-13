@@ -7,6 +7,8 @@ const sqllex = @import("../common/sqllex.zig");
 const sqlendpoint = @import("../common/sqlendpoint.zig");
 const replog = @import("../common/replog.zig");
 const wlog = @import("../common/wlog.zig");
+const replica = @import("../common/replica.zig");
+const replsrc = @import("../common/replsrc.zig");
 const build_options = @import("build_options");
 
 const max_group_age_ms: i64 = 1000;
@@ -771,6 +773,17 @@ pub fn run(cfg: Config) !void {
     for (parts) |p| slots += @as(u64, p.max_open);
     if (parts.len > 0) slots += @as(u64, duckonly_writer.bulk_workers);
     partmanager.configureMemory(cfg.memory_budget, slots);
+    if (os.windows and replog.settings.log) return fail("duck.log is not supported on Windows");
+    const standby = !os.windows and replog.settings.log and replog.settings.standby;
+    var replica_start: replica.State = .{};
+    if (standby) {
+        // A replica's DuckDB files come from the primary: copy a snapshot before opening them.
+        replica.setPrimaryInfo(cfg.conn);
+        replica_start = replica.prepare(cfg.db_path, cfg.should_stop) catch |e| {
+            if (e == error.Stopped) return;
+            return fail("the replica cannot copy a snapshot from the primary");
+        };
+    }
     if (!openDuck(cfg.db_path, partmanager.instanceLimit(), "", false, &db)) return fail("cannot open the duckdb file");
     var dbc: c.duckdb_connection = undefined;
     if (!partmanager.connectFile(db, &dbc)) return fail("cannot connect to duckdb");
@@ -798,13 +811,30 @@ pub fn run(cfg: Config) !void {
         dblock.unlock();
     }
     partmanager.g_ctx = &repl.ctx;
-    if (os.windows and replog.settings.log) return fail("duck.log is not supported on Windows");
-    if (!os.windows and replog.settings.log and !replog.settings.standby) {
+    if (!os.windows and replog.settings.log and !standby) {
+        replsrc.init();
+        wlog.g_db_path = cfg.db_path;
+        replsrc.cleanSnapshots();
         if (!wlog.openPrimary(cfg.db_path, cfg.enc_key)) return fail("cannot open the duck log (duck.log = on)");
     }
+    if (standby) sqlendpoint.g_readonly = true;
     const sock_path = std.fmt.allocPrint(gpa, "{s}.sock", .{cfg.db_path}) catch return fail("out of memory");
     _ = sqlendpoint.start(.{ .path = sock_path, .db = db, .dir = db_dir });
     defer sqlendpoint.stop();
+
+    if (standby) {
+        // A replica does not stream from Postgres: tables outside wtdo are read from the
+        // standby's own heap (route.c), and DuckDB follows the primary through the duck log.
+        const how = replica.run(cfg.db_path, cfg.enc_key, replica_start, cfg.should_stop) catch |e| {
+            std.debug.print("duck: replica stopped with error {s}\n", .{@errorName(e)});
+            return fail("the replica stopped");
+        };
+        return switch (how) {
+            .stopped => {},
+            .promoted => fail("promoted; restarting as the primary"),
+            .resnapshot => fail("restarting to copy a new snapshot"),
+        };
+    }
 
     if (cfg.delay_stream) sleepUnlessStopped(cfg, retry_seconds);
     while (true) {

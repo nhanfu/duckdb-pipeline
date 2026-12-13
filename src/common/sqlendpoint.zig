@@ -10,6 +10,8 @@ const row_feed = @import("../sink/row_feed.zig");
 const dlog = @import("dlog.zig");
 const replog = @import("replog.zig");
 const wlog = @import("wlog.zig");
+const replsrc = @import("replsrc.zig");
+const replica = @import("replica.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -270,7 +272,7 @@ pub fn writeAll(fd: c_int, buf: []const u8) bool {
     return true;
 }
 
-fn sendFrame(fd: c_int, kind: u8, payload: []const u8) bool {
+pub fn sendFrame(fd: c_int, kind: u8, payload: []const u8) bool {
     var hdr: [5]u8 = undefined;
     hdr[0] = kind;
     std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
@@ -368,7 +370,9 @@ fn serve(fd: c_int, arena: *std.heap.ArenaAllocator, sess: *Session) !void {
     while (true) {
         _ = arena.reset(.retain_capacity);
         const req = try recvFrame(fd, a);
-        const keep = if (g_readonly)
+        const keep = if (isReplRequest(req.kind))
+            replRequest(fd, sess, req.kind, req.payload, a)
+        else if (g_readonly)
             readonlyRequest(fd, sess, req.kind, req.payload, a)
         else if (!os.windows and wlog.g_log != null)
             loggedRequest(fd, sess, req.kind, req.payload, a)
@@ -408,13 +412,39 @@ pub fn exec(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: std.mem
 
 pub const readonly_msg = "this DuckDB file is a read-only replica; send writes to the primary";
 
+fn isReplRequest(kind: u8) bool {
+    return switch (kind) {
+        'L', 'S', 'T', 'U', 'Z' => true,
+        else => false,
+    };
+}
+
+/// Replication requests: served by the primary (replsrc); a replica only reports its status.
+fn replRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: std.mem.Allocator) bool {
+    if (comptime os.windows) return sendFrame(fd, 'E', "duck.log is not supported on Windows");
+    if (g_readonly) {
+        if (kind == 'Z') {
+            const js = replica.statusJson(a) catch return false;
+            return sendFrame(fd, 'B', js);
+        }
+        return sendFrame(fd, 'E', "this server is a replica; replicas copy from the primary");
+    }
+    return replsrc.handle(fd, sess.conn, kind, payload, a, sendFrame);
+}
+
+/// Session settings only change this connection, so a replica runs them.
+fn sessionSetting(sql: []const u8) bool {
+    const w = firstWord(sql);
+    return std.ascii.eqlIgnoreCase(w, "SET") or std.ascii.eqlIgnoreCase(w, "RESET");
+}
+
 fn readonlyRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: std.mem.Allocator) bool {
     switch (kind) {
         'P', 'K' => return sendFrame(fd, 'E', readonly_msg),
         'D', 'F' => return exec(fd, sess, kind, payload, a),
         'Q' => {
             const sql = handlers.splitDesc(payload).rest;
-            if (replog.classify(sql) == .write) return sendFrame(fd, 'E', readonly_msg);
+            if (replog.classify(sql) == .write and !sessionSetting(sql)) return sendFrame(fd, 'E', readonly_msg);
             return exec(fd, sess, kind, payload, a);
         },
         else => return exec(fd, sess, kind, payload, a),
@@ -985,3 +1015,58 @@ pub fn streamRows(buffered: Out, conn: c.duckdb_connection, sql: []const u8) boo
     if (!putFrame(&batch, a, 'C', std.fmt.bufPrint(&tag_buf, "SELECT {d}", .{total}) catch "SELECT")) return false;
     return writeAll(out.fd, batch.items);
 }
+
+// ------------------------------------------------------------------ replay (replica)
+
+/// A session on a replica that replays one primary session's logged frames.
+pub const Replay = struct {
+    sess: Session,
+
+    pub fn open() ?*Replay {
+        const r = gpa.create(Replay) catch return null;
+        r.* = .{ .sess = .{ .conn = undefined } };
+        if (!partmanager.connectFile(g_db, &r.sess.conn)) {
+            gpa.destroy(r);
+            return null;
+        }
+        return r;
+    }
+
+    pub const Outcome = struct { err: bool, tag: []const u8, message: []const u8 };
+
+    /// Runs one logged request and reports how it ended. Null when it could not run at all.
+    pub fn run(self: *Replay, kind: u8, req: []const u8, a: std.mem.Allocator) ?Outcome {
+        if (kind == 'D') {
+            _ = exec(-1, &self.sess, kind, req, a);
+            return .{ .err = false, .tag = "", .message = "" };
+        }
+        const cap = runCaptured(&self.sess, kind, req, a) orelse return null;
+        var msg: []const u8 = "";
+        if (cap.err) {
+            var i: usize = 0;
+            while (i + 5 <= cap.bytes.len) {
+                const len = std.mem.readInt(u32, cap.bytes[i + 1 ..][0..4], .big);
+                if (i + 5 + len > cap.bytes.len) break;
+                if (cap.bytes[i] == 'E') msg = cap.bytes[i + 5 .. i + 5 + len];
+                i += 5 + len;
+            }
+        }
+        return .{ .err = cap.err, .tag = cap.tag, .message = msg };
+    }
+
+    pub fn close(self: *Replay) void {
+        const sess = &self.sess;
+        sess.dropCopy();
+        handlers.finishPartTxns(&sess.parts, false);
+        if (sess.in_txn) {
+            var r: c.duckdb_result = undefined;
+            _ = c.duckdb_query(sess.conn, "ROLLBACK", &r);
+            c.duckdb_destroy_result(&r);
+        }
+        if (sess.cap_fd >= 0) _ = c.close(sess.cap_fd);
+        c.duckdb_disconnect(&sess.conn);
+        handlers.dropPending(&sess.pending_ddl);
+        sess.pending_ddl.deinit(gpa);
+        gpa.destroy(self);
+    }
+};

@@ -11,6 +11,8 @@ const gpa = std.heap.c_allocator;
 pub var g_log: ?*dlog.Log = null;
 /// Log directory and other files kept beside the DuckDB file.
 pub var g_db_path: []const u8 = "";
+/// Epoch history of this primary (empty until the first promotion).
+pub var g_history: dlog.History = .{};
 
 var g_wmu: c.pthread_mutex_t = undefined;
 var g_wcv: c.pthread_cond_t = undefined;
@@ -35,11 +37,19 @@ pub fn openPrimary(db_path: []const u8, key_hex: []const u8) bool {
     initLocks();
     g_db_path = db_path;
     const key = dlog.deriveKey(key_hex) orelse return refuse("the encryption key is not 64 hex characters");
+    if (std.c.getenv("DUCK_TEST_LOG_SEGMENT")) |v| {
+        // Test hook: small segments, and a log kept at two of them, so that tests can make the
+        // log drop old segments quickly.
+        replog.settings.seg_size = std.fmt.parseInt(u64, std.mem.span(v), 10) catch replog.settings.seg_size;
+        replog.settings.keep_bytes = 2 * replog.settings.seg_size;
+    }
     const dir = logDir(gpa, db_path) catch return refuse("out of memory");
     const log = dlog.Log.open(dir, key, replog.settings.seg_size, replog.settings.keep_bytes, 0) catch |e| {
         std.debug.print("duck: cannot open the duck log {s}: {s}\n", .{ dir, @errorName(e) });
         return false;
     };
+    const hist_path = std.fmt.allocPrint(gpa, "{s}/history", .{dir}) catch return refuse("out of memory");
+    g_history = dlog.History.load(hist_path);
     const gen_path = std.fmt.allocPrint(gpa, "{s}/gen", .{dir}) catch return refuse("out of memory");
     var gen: u32 = log.tail.last_gen;
     if (dlog.readFileSmall(gen_path, gpa)) |t| {
@@ -133,4 +143,21 @@ pub fn splitFramePayload(p: []const u8) ?struct { tag: []const u8, req: []const 
     const n = std.mem.readInt(u16, p[0..2], .little);
     if (p.len < 2 + n) return null;
     return .{ .tag = p[2 .. 2 + n], .req = p[2 + n ..] };
+}
+
+pub fn currentEpoch() u64 {
+    return g_history.current();
+}
+
+pub fn historyText(a: std.mem.Allocator) ![]u8 {
+    return g_history.text(a);
+}
+
+/// True when a replica that applied this primary's log in `epoch` up to `from` can go on
+/// reading from `from`: it is on the current epoch, or it stopped at or before the point where
+/// a later epoch forked off.
+pub fn historyAllows(epoch: u64, from: u64) bool {
+    if (epoch > g_history.current()) return false;
+    const fork = g_history.forkAfter(epoch) orelse return true;
+    return from <= fork;
 }

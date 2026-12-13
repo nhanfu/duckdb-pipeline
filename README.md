@@ -91,6 +91,7 @@ Main settings:
 | `duck.database_file` | DuckDB file. The SQL endpoint listens on `<database_file>.sock` (per database: `<data_dir>/<name>.duckdb.sock`). The path must be at most 102 bytes; a longer path disables the endpoint but replication continues. |
 | `duck.group_rows` | Number of rows grouped into one write. |
 | `duck.log` | `on`: log every change made through the SQL endpoint to `<database_file>.dlog/` so read replicas can replay it (see [docs/REPLICATION.md](docs/REPLICATION.md)). |
+| `duck.primary_conninfo` | On a hot standby with `duck.log = on`: libpq connection string to the primary. The standby copies a snapshot of the DuckDB file and replays the duck log (see [docs/REPLICATION.md](docs/REPLICATION.md)). |
 
 `duck.sql_listen`, `duck.token_file` and `listen=` in `duck.databases_file` were removed. Setting them only logs a WARNING at server start.
 
