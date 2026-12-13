@@ -17,7 +17,7 @@ test "the endpoint removes leftover COPY files at start, keeps files still in us
     defer c.deinit(failed);
 
     const db = c.db_name;
-    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender only=on\npartition db={s} name=tests1 key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender\ntable db={s} name=readings write=partition:tests1>appender read=partition:tests1\n", .{ db, db, db }));
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender wtdo=on\npartition db={s} name=tests1 key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender\ntable db={s} name=readings write=partition:tests1>appender read=partition:tests1\n", .{ db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
 
     const stale_parquet = try c.writeWork("duck_copy_99999999_0.parquet", "PAR1 leftover");

@@ -3,7 +3,7 @@ const cl = @import("../framework/cluster.zig");
 
 const base = 1000;
 
-test "GRANT and REVOKE run on Postgres while duckdb_only is on, and DuckDB changes only by the INSERT" {
+test "GRANT and REVOKE run on Postgres while wtdo is on, and DuckDB changes only by the INSERT" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -19,10 +19,10 @@ test "GRANT and REVOKE run on Postgres while duckdb_only is on, and DuckDB chang
     _ = try c.psql(db, try std.fmt.allocPrint(a, "INSERT INTO orders SELECT g, 'c', g::float8 FROM generate_series(1, {d}) g", .{base}));
     try c.waitEndpoint("SELECT count(*) AS n FROM orders", try std.fmt.allocPrint(a, "{d}", .{base}), 60);
 
-    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
+    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.wtdo = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");
     c.sleepSec(2);
-    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "on"), "duck.duckdb_only did not turn on", .{});
+    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.wtdo"), "on"), "duck.wtdo did not turn on", .{});
 
     _ = try c.psql("postgres", "CREATE ROLE ro NOLOGIN");
     _ = try c.psql(db, try std.fmt.allocPrint(a, "GRANT CONNECT ON DATABASE {s} TO ro", .{db}));

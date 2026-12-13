@@ -684,18 +684,18 @@ fn loadColumns(sqlc: *c.PGconn, table: []const u8) ![]pgo.Column {
     return cols;
 }
 
-fn parseTables(spec: []const u8, duckdb_only: bool) ![]Table {
+fn parseTables(spec: []const u8, wtdo: bool) ![]Table {
     var list: std.ArrayList(Table) = .empty;
     var it = std.mem.splitScalar(u8, spec, ',');
     while (it.next()) |item| {
         const colon = std.mem.indexOfScalar(u8, item, ':') orelse return fail("tables must have the form name:appender");
         const w = item[colon + 1 ..];
-        if (std.mem.eql(u8, w, "sql") and !duckdb_only) {
-            std.debug.print("warning: table {s} uses the sql writer while duck.duckdb_only is off, treated as appender\n", .{item[0..colon]});
+        if (std.mem.eql(u8, w, "sql") and !wtdo) {
+            std.debug.print("warning: table {s} uses the sql writer while duck.wtdo is off, treated as appender\n", .{item[0..colon]});
         } else if (std.mem.eql(u8, w, "bag")) {
             std.debug.print("warning: table {s} uses the removed bag writer, treated as appender\n", .{item[0..colon]});
         } else if (!std.mem.eql(u8, w, "appender") and !std.mem.eql(u8, w, "sql")) {
-            return fail("table writer must be appender, or sql when duck.duckdb_only = on");
+            return fail("table writer must be appender, or sql when duck.wtdo = on");
         }
         try list.append(gpa, .{ .name = item[0..colon] });
     }
@@ -744,7 +744,7 @@ pub const Config = struct {
     group_max: u64,
     endpos: u64,
     should_stop: ?*const fn () bool = null,
-    duckdb_only: bool = false,
+    wtdo: bool = false,
     enc_key: []const u8 = "",
     delay_stream: bool = false,
     memory_budget: u64 = 0,
@@ -774,7 +774,7 @@ pub fn run(cfg: Config) !void {
     if (!partmanager.connectFile(db, &dbc)) return fail("cannot connect to duckdb");
     const db_dir = std.fs.path.dirname(cfg.db_path) orelse ".";
     var repl = Repl{
-        .main = .{ .db = dbc, .tables = try parseTables(cfg.tables_spec, cfg.duckdb_only) },
+        .main = .{ .db = dbc, .tables = try parseTables(cfg.tables_spec, cfg.wtdo) },
         .parts = parts,
         .db_dir = db_dir,
         .main_path = try std.fs.path.join(gpa, &.{ db_dir, std.fs.path.basename(cfg.db_path) }),
@@ -784,7 +784,7 @@ pub fn run(cfg: Config) !void {
     };
     try parseBindings(&repl, cfg.bindings_spec);
     repl.ddl_enabled = repl.parts.len > 0;
-    repl.ctx = .{ .main = &repl.main, .parts = repl.parts, .open_parts = &repl.open_parts, .db_dir = repl.db_dir, .main_path = repl.main_path, .sql_part_writes = cfg.duckdb_only, .open_sql = sqlOpenHook };
+    repl.ctx = .{ .main = &repl.main, .parts = repl.parts, .open_parts = &repl.open_parts, .db_dir = repl.db_dir, .main_path = repl.main_path, .sql_part_writes = cfg.wtdo, .open_sql = sqlOpenHook };
     try repl.exec("CREATE TABLE IF NOT EXISTS _meta(lsn BIGINT)");
     try repl.exec("INSERT INTO _meta SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM _meta)");
     if (repl.ddl_enabled) try repl.exec("CREATE TABLE IF NOT EXISTS _ddl(seq BIGINT, lsn BIGINT, stmt VARCHAR)");

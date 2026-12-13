@@ -15,10 +15,10 @@ test "COPY CSV parses CRLF, custom QUOTE and ESCAPE, quoted NULL strings and fie
     _ = try c.psql(db, "CREATE TABLE d_t(id bigint PRIMARY KEY, note text, qty int4)");
     _ = try c.psql(db, "CREATE PUBLICATION duck_ext_pub FOR TABLE d_t");
     try c.waitEndpoint("SELECT count(*) FROM d_t", "0", 60);
-    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
+    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.wtdo = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");
     c.sleepSec(2);
-    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "on"), "duck.duckdb_only did not turn on", .{});
+    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.wtdo"), "on"), "duck.wtdo did not turn on", .{});
 
     const crlf = try c.writeWork("crlf.csv", "1,\"x,y\r\nz\",10\r\n2,plain,20\r\n");
     _ = try c.psqlRaw(db, try std.fmt.allocPrint(a, "\\copy d_t (id, note, qty) FROM '{s}' (FORMAT csv)", .{crlf}));
@@ -52,7 +52,7 @@ test "COPY CSV parses CRLF, custom QUOTE and ESCAPE, quoted NULL strings and fie
 
     try expectScalar(&c, "SELECT count(*) FROM d_t", "9");
     const pg = cl.lastLine(try c.psql(db, "SET duck.route_reads = off; SELECT count(*) FROM d_t"));
-    try cl.expect(std.mem.eql(u8, pg, "0"), "Postgres received rows although duckdb_only is on: {s}", .{pg});
+    try cl.expect(std.mem.eql(u8, pg, "0"), "Postgres received rows although wtdo is on: {s}", .{pg});
     failed = false;
 }
 

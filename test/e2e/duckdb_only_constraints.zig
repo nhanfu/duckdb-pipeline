@@ -3,7 +3,7 @@ const cl = @import("../framework/cluster.zig");
 
 const base = 1000;
 
-test "under duckdb_only the primary key is enforced, key-changing UPDATE moves the row, and keyless tables keep duplicates" {
+test "under wtdo the primary key is enforced, key-changing UPDATE moves the row, and keyless tables keep duplicates" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -20,14 +20,14 @@ test "under duckdb_only the primary key is enforced, key-changing UPDATE moves t
     _ = try c.psql(db, try std.fmt.allocPrint(a, "INSERT INTO kv SELECT g, 'base' FROM generate_series(1, {d}) g", .{base}));
     try c.waitEndpoint("SELECT count(*) FROM kv", try std.fmt.allocPrint(a, "{d}", .{base}), 60);
 
-    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
+    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.wtdo = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");
     c.sleepSec(2);
-    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "on"), "duck.duckdb_only did not turn on", .{});
+    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.wtdo"), "on"), "duck.wtdo did not turn on", .{});
 
     _ = try c.psql(db, "INSERT INTO kv VALUES (9001, 'a')");
     try c.waitEndpoint("SELECT count(*) FROM kv WHERE k = 9001", "1", 60);
-    try cl.expect(c.psqlFails(db, "INSERT INTO kv VALUES (9001, 'dup')"), "duplicate primary key under duckdb_only was not rejected", .{});
+    try cl.expect(c.psqlFails(db, "INSERT INTO kv VALUES (9001, 'dup')"), "duplicate primary key under wtdo was not rejected", .{});
     try c.waitEndpoint("SELECT v FROM kv WHERE k = 9001", "a", 60);
 
     _ = try c.psql(db, "UPDATE kv SET k = 9002 WHERE k = 9001");

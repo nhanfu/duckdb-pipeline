@@ -1,7 +1,7 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-test "invalid per-table only= options are skipped with a clear warning, and only=on also works on a partition table" {
+test "invalid per-table wtdo= options are skipped with a clear warning, and wtdo=on also works on a partition table" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -12,13 +12,13 @@ test "invalid per-table only= options are skipped with a clear warning, and only
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=orders:appender,events:appender,logs:appender,readings:appender only=off
+        \\db={s} tables=orders:appender,events:appender,logs:appender,readings:appender wtdo=off
         \\partition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb
-        \\table db={s} name=events only=maybe
-        \\table db={s} name=ghost only=on
+        \\table db={s} name=events wtdo=maybe
+        \\table db={s} name=ghost wtdo=on
         \\table db={s} name=logs
-        \\table db={s} name=logs only=on mode=fast
-        \\table db={s} name=readings write=partition:tests>appender read=partition:tests only=on
+        \\table db={s} name=logs wtdo=on mode=fast
+        \\table db={s} name=readings write=partition:tests>appender read=partition:tests wtdo=on
         \\
     , .{ db, db, db, db, db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
@@ -26,12 +26,12 @@ test "invalid per-table only= options are skipped with a clear warning, and only
     try c.waitListening(c.ep, 100);
 
     const log = try c.readLog();
-    try expectLog(log, "line 3 of duck.databases_file (table) is invalid: only= must be on or off; skipping");
+    try expectLog(log, "line 3 of duck.databases_file (table) is invalid: wtdo= must be on or off; skipping");
     try expectLog(log, "table ghost of db duck_test has an invalid configuration (the table is not in tables= of its db); skipping");
-    try expectLog(log, "line 5 of duck.databases_file (table) is invalid: write= or only= is required; skipping");
+    try expectLog(log, "line 5 of duck.databases_file (table) is invalid: write= or wtdo= is required; skipping");
     try expectLog(log, "line 6 of duck.databases_file (table) is invalid: unknown option; skipping");
-    try expectLog(log, "table readings of db duck_test is DuckDB-only (only=on)");
-    try cl.expect(std.mem.indexOf(u8, log, "table events of db duck_test is DuckDB-only") == null, "events became DuckDB-only from an invalid line", .{});
+    try expectLog(log, "table readings of db duck_test is wtdo (wtdo=on)");
+    try cl.expect(std.mem.indexOf(u8, log, "table events of db duck_test is wtdo") == null, "events became wtdo from an invalid line", .{});
 
     _ = try c.psql(db, "CREATE TABLE orders(id bigint PRIMARY KEY, amount float8)");
     _ = try c.psql(db, "CREATE TABLE events(id bigint PRIMARY KEY, kind text)");
@@ -48,7 +48,7 @@ test "invalid per-table only= options are skipped with a clear warning, and only
 
     _ = try c.psql(db, "INSERT INTO events VALUES (1, 'pg'), (2, 'pg')");
     _ = try c.psql(db, "INSERT INTO logs VALUES (1, 'pg')");
-    try cl.expect(std.mem.eql(u8, try c.psql(db, "SELECT count(*) FROM events"), "2"), "events with an invalid only= did not write to Postgres", .{});
+    try cl.expect(std.mem.eql(u8, try c.psql(db, "SELECT count(*) FROM events"), "2"), "events with an invalid wtdo= did not write to Postgres", .{});
     try cl.expect(std.mem.eql(u8, try c.psql(db, "SELECT count(*) FROM logs"), "1"), "logs with an invalid table line did not write to Postgres", .{});
     try c.waitEndpoint("SELECT count(*) FROM events", "2", 60);
     try c.waitEndpoint("SELECT count(*) FROM logs", "1", 60);

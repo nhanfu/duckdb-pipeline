@@ -2,7 +2,7 @@ const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 const sup = @import("support.zig");
 
-test "perf: COPY into Postgres replicated into partition files (only=off)" {
+test "perf: COPY into Postgres replicated into partition files (wtdo=off)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -20,7 +20,7 @@ test "perf: COPY into Postgres replicated into partition files (only=off)" {
     const db = c.db_name;
 
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=readings:appender only=off
+        \\db={s} tables=readings:appender wtdo=off
         \\partition db={s} name=tests1 key=test_id file=tests/test_{{key}}.duckdb max-open-files={d}
         \\table db={s} name=readings write=partition:tests1>appender read=partition:tests1
         \\
@@ -67,6 +67,6 @@ test "perf: COPY into Postgres replicated into partition files (only=off)" {
     try cl.expect(std.mem.eql(u8, main_rows, "0"), "main DuckDB holds {s} partition rows", .{main_rows});
 
     const rate = @as(f64, @floatFromInt(stream)) * 1000.0 / ms;
-    sup.perfLine("COPY CSV into the partition table through replication (only=off, {d} test_id, max-open-files={d}): {d} rows in {d:.0} ms, about {d:.0} rows/s (COPY into Postgres took {d:.0} ms, then waiting for the endpoint)", .{ keys, max_open, stream, ms, rate, copy_ms });
+    sup.perfLine("COPY CSV into the partition table through replication (wtdo=off, {d} test_id, max-open-files={d}): {d} rows in {d:.0} ms, about {d:.0} rows/s (COPY into Postgres took {d:.0} ms, then waiting for the endpoint)", .{ keys, max_open, stream, ms, rate, copy_ms });
     failed = false;
 }

@@ -58,7 +58,7 @@ fn release(fifo: []const u8) !void {
     _ = std.c.close(fd);
 }
 
-test "64 concurrent Postgres sessions writing INSERT and COPY into a duckdb_only database succeed while another endpoint session runs a long query" {
+test "64 concurrent Postgres sessions writing INSERT and COPY into a wtdo database succeed while another endpoint session runs a long query" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -70,7 +70,7 @@ test "64 concurrent Postgres sessions writing INSERT and COPY into a duckdb_only
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=load_t:appender only=on
+        \\db={s} tables=load_t:appender wtdo=on
         \\
     , .{db}));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'\nmax_connections = 300", .{ conf, c.work }));

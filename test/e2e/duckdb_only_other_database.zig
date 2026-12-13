@@ -3,7 +3,7 @@ const cl = @import("../framework/cluster.zig");
 
 const base = 1000;
 
-test "duckdb_only does not apply to a database other than duck.database, writes go through Postgres and replicate" {
+test "wtdo does not apply to a database other than duck.database, writes go through Postgres and replicate" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -11,7 +11,7 @@ test "duckdb_only does not apply to a database other than duck.database, writes 
     var failed = true;
     defer c.deinit(failed);
 
-    try c.init_db("duck.tables = 'orders:appender'\nduck.duckdb_only = on\nduck.database = 'database_khac'");
+    try c.init_db("duck.tables = 'orders:appender'\nduck.wtdo = on\nduck.database = 'database_khac'");
     try c.start();
     const db = c.db_name;
     _ = try c.psql(db, "CREATE TABLE orders(id bigint PRIMARY KEY, customer text, amount double precision, status text, updated_at timestamptz, paid boolean)");

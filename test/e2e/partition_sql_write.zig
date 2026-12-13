@@ -14,8 +14,8 @@ test "INSERT into a partition table through the endpoint routes by test_id for b
     const p1 = try c.dbSock(db1);
     const p2 = try c.dbSock(db2);
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=readings:appender only=on
-        \\db={s} tables=readings:appender only=on
+        \\db={s} tables=readings:appender wtdo=on
+        \\db={s} tables=readings:appender wtdo=on
         \\partition db={s} name=tests1 key=test_id file=tests_ins/test_{{key}}.duckdb max-open-files=2 writer=insert
         \\partition db={s} name=tests2 key=test_id file=tests_app/test_{{key}}.duckdb max-open-files=2 writer=appender
         \\table db={s} name=readings write=partition:tests1>appender read=partition:tests1

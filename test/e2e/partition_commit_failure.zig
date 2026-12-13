@@ -25,7 +25,7 @@ test "a partition file whose commit fails rolls back the files after it, so no l
 
     const marker = try c.path("fail_commit");
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=readings:appender only=on
+        \\db={s} tables=readings:appender wtdo=on
         \\partition db={s} name=parts key=test_id file=parts/p_{{key}}.duckdb max-open-files=8
         \\table db={s} name=readings write=partition:parts>appender read=partition:parts
         \\

@@ -2,7 +2,7 @@ const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 const sup = @import("support.zig");
 
-test "perf: COPY into a partition table under duckdb_only, per test_id files" {
+test "perf: COPY into a partition table under wtdo, per test_id files" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -22,7 +22,7 @@ test "perf: COPY into a partition table under duckdb_only, per test_id files" {
     const db = c.db_name;
 
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=readings:appender only=on
+        \\db={s} tables=readings:appender wtdo=on
         \\partition db={s} name=tests1 key=test_id file=tests/test_{{key}}.duckdb max-open-files={d} writer=appender
         \\table db={s} name=readings write=partition:tests1>appender read=partition:tests1
         \\
@@ -68,7 +68,7 @@ test "perf: COPY into a partition table under duckdb_only, per test_id files" {
     const pg_routed = std.mem.trimStart(u8, pg_raw, "SET\n");
     try cl.expect(sup.samePipeRows(pg_routed, ep), "Postgres route_reads and the endpoint differ by test_id", .{});
     const heap = cl.lastLine(try c.psql(db, "SET duck.route_reads = off; SELECT count(*) FROM readings"));
-    try cl.expect(std.mem.eql(u8, heap, "0"), "Postgres heap received {s} rows although only=on", .{heap});
+    try cl.expect(std.mem.eql(u8, heap, "0"), "Postgres heap received {s} rows although wtdo=on", .{heap});
 
     const ms = end - start;
     const rate = @as(f64, @floatFromInt(stream)) * 1000.0 / ms;
@@ -86,7 +86,7 @@ test "perf: COPY into a partition table under duckdb_only, per test_id files" {
         try cl.expect(std.mem.eql(u8, got, try std.fmt.allocPrint(a, "{d}", .{want})), "after binary COPY the endpoint counts {s}, want {d}", .{ got, want });
         const bms = bend - bstart;
         const brate = @as(f64, @floatFromInt(bin_rows)) * 1000.0 / bms;
-        sup.perfLine("COPY binary into the partition table (only=on, {d} test_id, max-open-files={d}): {d} rows in {d:.0} ms, about {d:.0} rows/s", .{ keys, max_open, bin_rows, bms, brate });
+        sup.perfLine("COPY binary into the partition table (wtdo=on, {d} test_id, max-open-files={d}): {d} rows in {d:.0} ms, about {d:.0} rows/s", .{ keys, max_open, bin_rows, bms, brate });
         total += bin_rows;
     }
 
@@ -101,6 +101,6 @@ test "perf: COPY into a partition table under duckdb_only, per test_id files" {
     const main_rows = try c.duckdbCli(try c.path(try std.fmt.allocPrint(a, "{s}.duckdb", .{db})), "SELECT count(*) FROM readings");
     try cl.expect(std.mem.eql(u8, main_rows, "0"), "main DuckDB holds {s} partition rows", .{main_rows});
 
-    sup.perfLine("COPY CSV into the partition table (only=on, {d} test_id, max-open-files={d}): {d} rows in {d:.0} ms, about {d:.0} rows/s (end to end, until the tag)", .{ keys, max_open, stream, ms, rate });
+    sup.perfLine("COPY CSV into the partition table (wtdo=on, {d} test_id, max-open-files={d}): {d} rows in {d:.0} ms, about {d:.0} rows/s (end to end, until the tag)", .{ keys, max_open, stream, ms, rate });
     failed = false;
 }

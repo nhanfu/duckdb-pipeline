@@ -1,7 +1,7 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-test "two databases each get their own DuckDB file and endpoint, with only=on and only=off side by side" {
+test "two databases each get their own DuckDB file and endpoint, with wtdo=on and wtdo=off side by side" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -14,7 +14,7 @@ test "two databases each get their own DuckDB file and endpoint, with only=on an
     const sock_a = try c.dbSock(db_a);
     const sock_b = try c.dbSock(db_b);
     c.ep = sock_a;
-    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=orders:appender only=on\ndb={s} tables=items:appender only=off\n", .{ db_a, db_b }));
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=orders:appender wtdo=on\ndb={s} tables=items:appender wtdo=off\n", .{ db_a, db_b }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'\nmax_worker_processes = 16", .{ conf, c.work }));
     try c.start();
     try c.waitListening(sock_a, 100);
@@ -38,12 +38,12 @@ test "two databases each get their own DuckDB file and endpoint, with only=on an
     const before = cl.lastLine(try c.psql(db_a, "SET duck.route_reads = off; SELECT count(*) FROM orders"));
     _ = try c.psql(db_a, "INSERT INTO orders VALUES (9000001, 1.5, 'api')");
     const after = cl.lastLine(try c.psql(db_a, "SET duck.route_reads = off; SELECT count(*) FROM orders"));
-    try cl.expect(std.mem.eql(u8, before, after), "database A (only=on) still wrote to Postgres: {s} -> {s}", .{ before, after });
+    try cl.expect(std.mem.eql(u8, before, after), "database A (wtdo=on) still wrote to Postgres: {s} -> {s}", .{ before, after });
     try waitSockCount(&c, sock_a, "SELECT count(*) FROM orders", "101");
 
     _ = try c.psql(db_b, "INSERT INTO items VALUES (9001, 'x')");
     const pg_b = cl.lastLine(try c.psql(db_b, "SET duck.route_reads = off; SELECT count(*) FROM items"));
-    try cl.expect(std.mem.eql(u8, pg_b, "51"), "database B (only=off) did not write to Postgres: {s}", .{pg_b});
+    try cl.expect(std.mem.eql(u8, pg_b, "51"), "database B (wtdo=off) did not write to Postgres: {s}", .{pg_b});
     try waitSockCount(&c, sock_b, "SELECT count(*) FROM items", "51");
     c.stop();
     failed = false;

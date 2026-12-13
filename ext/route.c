@@ -596,7 +596,7 @@ static bool replicator_session(void)
 	return application_name != NULL && strcmp(application_name, "duck_replicator") == 0;
 }
 
-static bool duckdb_only_active(void)
+static bool wtdo_active(void)
 {
 	const DuckDbCfg *d;
 
@@ -607,7 +607,7 @@ static bool duckdb_only_active(void)
 		d = current_cfg();
 		return d != NULL && d->only;
 	}
-	return duck_duckdb_only && db_in_scope();
+	return duck_wtdo_on() && db_in_scope();
 }
 
 static bool relation_duckonly(Oid relid)
@@ -1156,7 +1156,7 @@ static void duck_ExecutorRun(DUCK_RUN_PARAMS)
 
 		if (cmd == CMD_INSERT || cmd == CMD_UPDATE || cmd == CMD_DELETE || cmd == CMD_MERGE)
 		{
-			bool db_only = duckdb_only_active();
+			bool db_only = wtdo_active();
 
 			if (db_only || writes_duckonly(qd->plannedstmt))
 			{
@@ -2345,7 +2345,7 @@ static void run_utility(PlannedStmt *pstmt, const char *queryString, bool readOn
 static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
 {
 	Node *stmt = pstmt->utilityStmt;
-	bool db_only = duckdb_only_active();
+	bool db_only = wtdo_active();
 	bool schema_ddl = ddl_statement(stmt) && !replica_identity_stmt(stmt);
 	bool table_ddl = false;
 	bool ddl;
@@ -2377,7 +2377,7 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 		return;
 	}
 	if (db_only && !ddl && !utility_allowed(stmt) && !replica_identity_stmt(stmt))
-		ereport(ERROR, (errmsg("duck: this statement writes data but duck.duckdb_only = on only allows INSERT/UPDATE/DELETE and DDL")));
+		ereport(ERROR, (errmsg("duck: this statement writes data but duck.wtdo = on only allows INSERT/UPDATE/DELETE and DDL")));
 
 	declared_marks = NIL;
 	if (ddl && db_only)
@@ -2389,7 +2389,7 @@ static void duck_utility_top(PlannedStmt *pstmt, const char *queryString, bool r
 			duck_src = src;
 	}
 	else if (schema_ddl && IsA(stmt, CreateStmt) && ((CreateStmt *) stmt)->partspec != NULL && ddl_targets_replicated(stmt))
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: PARTITION BY on a replicated table needs duck.duckdb_only = on")));
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("duck: PARTITION BY on a replicated table needs duck.wtdo = on")));
 	if (ddl && !skip_duck)
 	{
 		DuckResult res;

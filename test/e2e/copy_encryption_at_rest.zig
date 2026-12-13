@@ -20,8 +20,8 @@ test "DuckDB files and COPY temp files are encrypted with a per-database key, an
     const sock_legacy = try c.dbSock(db_legacy);
     c.ep = sock_new;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=readings:appender,notes:appender only=on
-        \\db={s} tables=kv:appender only=off
+        \\db={s} tables=readings:appender,notes:appender wtdo=on
+        \\db={s} tables=kv:appender wtdo=off
         \\partition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender
         \\table db={s} name=readings write=partition:tests>appender read=partition:tests
         \\

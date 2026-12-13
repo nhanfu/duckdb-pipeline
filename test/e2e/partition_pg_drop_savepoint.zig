@@ -29,7 +29,7 @@ test "DROP TABLE of a partition undone by ROLLBACK TO SAVEPOINT keeps its file a
     _ = try env.same("SELECT tableoid::regclass, id, test_id FROM readings ORDER BY id");
 
     const refused = try c.psqlOutcome(db, "DO $$ BEGIN DROP TABLE readings_a; RAISE EXCEPTION 'undo'; EXCEPTION WHEN raise_exception THEN NULL; END $$");
-    try cl.expect(!refused.ok and std.mem.indexOf(u8, refused.err, "only allows INSERT/UPDATE/DELETE and DDL") != null, "a DO block ran in a duckdb_only database: {s}", .{refused.err});
+    try cl.expect(!refused.ok and std.mem.indexOf(u8, refused.err, "only allows INSERT/UPDATE/DELETE and DDL") != null, "a DO block ran in a wtdo database: {s}", .{refused.err});
     try cl.expect(c.fileExists(file_a), "a refused DO block removed the partition file", .{});
 
     try env.both("BEGIN; SAVEPOINT s; DROP TABLE readings_b; RELEASE SAVEPOINT s; COMMIT;");

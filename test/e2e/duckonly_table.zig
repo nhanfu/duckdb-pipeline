@@ -1,7 +1,7 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-test "a table with only=on writes to DuckDB only while the other tables of the database keep writing to Postgres and replicating" {
+test "a table with wtdo=on writes to DuckDB only while the other tables of the database keep writing to Postgres and replicating" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -12,15 +12,15 @@ test "a table with only=on writes to DuckDB only while the other tables of the d
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=orders:appender,events:appender only=off
-        \\table db={s} name=events only=on
+        \\db={s} tables=orders:appender,events:appender wtdo=off
+        \\table db={s} name=events wtdo=on
         \\
     , .{ db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     try c.waitListening(c.ep, 100);
-    try cl.expect(std.mem.indexOf(u8, try c.readLog(), "table events of db duck_test is DuckDB-only (only=on)") != null, "log does not report events as DuckDB-only", .{});
-    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "off"), "duck.duckdb_only must stay off", .{});
+    try cl.expect(std.mem.indexOf(u8, try c.readLog(), "table events of db duck_test is wtdo (wtdo=on)") != null, "log does not report events as DuckDB-only", .{});
+    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.wtdo"), "off"), "duck.wtdo must stay off", .{});
 
     _ = try c.psql(db, "CREATE TABLE orders(id bigint PRIMARY KEY, amount float8, status text)");
     _ = try c.psql(db, "CREATE TABLE events(id bigint PRIMARY KEY, kind text, n int)");

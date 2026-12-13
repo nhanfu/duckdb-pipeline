@@ -6,6 +6,7 @@ test {
     _ = @import("e2e/snapshot_under_duckdb_only.zig");
     _ = @import("e2e/identity_index.zig");
     _ = @import("e2e/duckdb_only_named_database.zig");
+    _ = @import("e2e/wtdo_alias.zig");
     _ = @import("e2e/partition_config.zig");
     _ = @import("e2e/writer_sql_mode.zig");
     _ = @import("e2e/delete_reinsert.zig");

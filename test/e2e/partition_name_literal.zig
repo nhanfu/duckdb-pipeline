@@ -15,8 +15,8 @@ test "the endpoint rejects only statements that touch a partition table, not nam
     const p2 = try c.dbSock(db2);
     c.ep = p1;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=notes:sql,results:appender only=on
-        \\db={s} tables=notes:appender,results:appender only=off
+        \\db={s} tables=notes:sql,results:appender wtdo=on
+        \\db={s} tables=notes:appender,results:appender wtdo=off
         \\partition db={s} name=res1 key=test_id file=res1/test_{{key}}.duckdb max-open-files=2 writer=insert
         \\partition db={s} name=res2 key=test_id file=res2/test_{{key}}.duckdb max-open-files=2
         \\table db={s} name=results write=partition:res1>appender read=partition:res1

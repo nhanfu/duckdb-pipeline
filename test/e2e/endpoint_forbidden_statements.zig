@@ -14,7 +14,7 @@ test "the SQL endpoint rejects ATTACH, DETACH, USE and PRAGMA add_parquet_key fr
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=kv:appender only=off
+        \\db={s} tables=kv:appender wtdo=off
         \\
     , .{db}));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'\nmax_worker_processes = 16", .{ conf, c.work }));

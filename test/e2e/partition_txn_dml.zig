@@ -13,7 +13,7 @@ test "partition tables inside BEGIN/COMMIT write to their partition files, ROLLB
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=readings:appender,samples:appender only=on
+        \\db={s} tables=readings:appender,samples:appender wtdo=on
         \\partition db={s} name=shards key=test_id file=shards/test_{{key}}.duckdb max-open-files=2
         \\table db={s} name=readings write=partition:shards>appender read=partition:shards
         \\table db={s} name=samples write=partition:shards>appender read=partition:shards

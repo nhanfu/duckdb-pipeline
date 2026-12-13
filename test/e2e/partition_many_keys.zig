@@ -32,7 +32,7 @@ test "partition writes and reads that touch hundreds of keys in one statement wo
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=readings:appender only=on
+        \\db={s} tables=readings:appender wtdo=on
         \\partition db={s} name=many key=test_id file=many/test_{{key}}.duckdb max-open-files=4
         \\table db={s} name=readings write=partition:many>appender read=partition:many
         \\

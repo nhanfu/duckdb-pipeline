@@ -12,8 +12,8 @@ test "bind parameters on a DuckDB-only table are written to DuckDB with their va
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=orders:appender,events:appender only=off
-        \\table db={s} name=events only=on
+        \\db={s} tables=orders:appender,events:appender wtdo=off
+        \\table db={s} name=events wtdo=on
         \\
     , .{ db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));

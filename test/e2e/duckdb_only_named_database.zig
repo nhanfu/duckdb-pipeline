@@ -1,7 +1,7 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-test "duck.database naming the current database turns on duckdb_only for it" {
+test "duck.database naming the current database turns on wtdo for it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -9,7 +9,7 @@ test "duck.database naming the current database turns on duckdb_only for it" {
     var failed = true;
     defer c.deinit(failed);
 
-    try c.init_db("duck.tables = 'kv:sql'\nduck.duckdb_only = on\nduck.database = 'duck_test'");
+    try c.init_db("duck.tables = 'kv:sql'\nduck.wtdo = on\nduck.database = 'duck_test'");
     try c.start();
     try c.waitListening(try c.mainSock(), 100);
     const db = c.db_name;
@@ -23,7 +23,7 @@ test "duck.database naming the current database turns on duckdb_only for it" {
     _ = try c.psql(db, "INSERT INTO kv VALUES (1, 'a')");
     _ = try c.psql(db, "UPDATE kv SET v = 'b' WHERE k = 1");
     const pg_rows = try c.psql(db, "SET duck.route_reads = off; SELECT count(*) FROM kv");
-    try cl.expect(std.mem.eql(u8, lastLine(pg_rows), "0"), "duckdb_only did not apply to the database in duck.database; Postgres accepted writes", .{});
+    try cl.expect(std.mem.eql(u8, lastLine(pg_rows), "0"), "wtdo did not apply to the database in duck.database; Postgres accepted writes", .{});
     try c.waitEndpoint("SELECT v FROM kv WHERE k = 1", "b", 60);
 
     const ins = try c.query("INSERT INTO kv VALUES (2, 'c')");

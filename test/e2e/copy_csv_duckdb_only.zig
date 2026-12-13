@@ -15,7 +15,7 @@ const Expect = struct {
     tstz7: []const u8,
 };
 
-test "COPY CSV into DuckDB under duckdb_only keeps NULLs, quoting, NaN, bit, timestamps and leaves no temp files" {
+test "COPY CSV into DuckDB under wtdo keeps NULLs, quoting, NaN, bit, timestamps and leaves no temp files" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -48,10 +48,10 @@ test "COPY CSV into DuckDB under duckdb_only keeps NULLs, quoting, NaN, bit, tim
     _ = try c.psqlRaw(db, try std.fmt.allocPrint(a, "\\copy src ({s}) TO '{s}' (FORMAT csv, HEADER true, DELIMITER '|', NULL 'NULL')", .{ cols, csv2 }));
 
     try c.waitEndpoint("SELECT count(*) FROM copy_t", "0", 60);
-    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
+    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.wtdo = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");
     c.sleepSec(2);
-    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "on"), "duck.duckdb_only did not turn on", .{});
+    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.wtdo"), "on"), "duck.wtdo did not turn on", .{});
 
     const exp = Expect{
         .n = try c.psql(db, "SELECT count(*) FROM src"),
@@ -107,6 +107,6 @@ fn check(c: *cl.Cluster, a: std.mem.Allocator, label: []const u8, exp: Expect, d
     const tstz = try c.scalar("SELECT epoch_us(tstz) FROM copy_t WHERE id = 7");
     try cl.expect(std.mem.eql(u8, tstz, exp.tstz7), "{s}: timestamptz {s}, Postgres {s}", .{ label, tstz, exp.tstz7 });
     const pg = cl.lastLine(try c.psql(db, "SET duck.route_reads = off; SELECT count(*) FROM copy_t"));
-    try cl.expect(std.mem.eql(u8, pg, "0"), "{s}: Postgres received rows although duckdb_only is on: {s}", .{ label, pg });
+    try cl.expect(std.mem.eql(u8, pg, "0"), "{s}: Postgres received rows although wtdo is on: {s}", .{ label, pg });
     _ = a;
 }

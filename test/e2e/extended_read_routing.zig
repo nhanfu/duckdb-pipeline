@@ -1,7 +1,7 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-test "a read over the extended protocol goes through DuckDB when duckdb_only is on" {
+test "a read over the extended protocol goes through DuckDB when wtdo is on" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -17,7 +17,7 @@ test "a read over the extended protocol goes through DuckDB when duckdb_only is 
     try waitCount(&c, "SELECT count(*) FROM version_table", 60);
 
     _ = try c.psql("postgres", "ALTER SYSTEM SET duck.route_reads = on");
-    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
+    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.wtdo = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");
     c.sleepSec(2);
     _ = try c.psql(db, "INSERT INTO version_table VALUES ('10.08', '10.08')");
