@@ -77,6 +77,44 @@ fn noteAck(name: []const u8, flushed: u64, applied: u64) void {
     _ = c.pthread_cond_broadcast(&g_rcv);
 }
 
+/// A replica counts for synchronous commit while it has asked for the log in the last 5 s
+/// (a connected replica asks at least every 500 ms).
+const live_ms: u64 = 5_000;
+var g_sync_waits: u64 = 0;
+var g_sync_timeouts: u64 = 0;
+var g_last_timeout_log_ms: u64 = 0;
+
+/// Waits until `want` live replicas (or all live ones, when fewer are connected) have the log
+/// on disk up to `pos`, or `timeout_ms` passes. A primary without replicas does not wait.
+pub fn waitReplicas(pos: u64, want: u32, timeout_ms: u32) void {
+    if (!g_rinit) return;
+    _ = c.pthread_mutex_lock(&g_rmu);
+    defer _ = c.pthread_mutex_unlock(&g_rmu);
+    const start = msNow();
+    const deadline = start + timeout_ms;
+    g_sync_waits += 1;
+    while (true) {
+        const now = msNow();
+        var live: u32 = 0;
+        var have: u32 = 0;
+        for (&g_replicas) |*r| {
+            if (!r.used or now - r.seen_ms > live_ms) continue;
+            live += 1;
+            if (r.flushed >= pos) have += 1;
+        }
+        if (have >= @min(want, live)) return;
+        if (now >= deadline) {
+            g_sync_timeouts += 1;
+            if (now - g_last_timeout_log_ms > 10_000) {
+                g_last_timeout_log_ms = now;
+                std.debug.print("duck: WARNING: a commit answered after duck.sync_timeout ({d} ms) without {d} replica(s) confirming it ({d} of {d} live replicas had it)\n", .{ timeout_ms, want, have, live });
+            }
+            return;
+        }
+        dlog.timedWait(&g_rcv, &g_rmu, @intCast(@min(deadline - now, 1000)));
+    }
+}
+
 // ---------------------------------------------------------------- requests
 
 const Reader = struct {
@@ -107,6 +145,19 @@ pub fn handle(fd: c_int, conn: c.duckdb_connection, kind: u8, payload: []const u
         'T' => snapshotRead(fd, payload, a, send),
         'U' => snapshotEnd(fd, payload, send),
         'Z' => status(fd, log, a, send),
+        'G' => {
+            var b: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b, wlog.lastCommit(), .little);
+            return send(fd, 'B', &b);
+        },
+        'W' => {
+            // On the primary a commit is visible once it answered; this only waits for the disk.
+            if (payload.len < 12) return send(fd, 'E', "bad wait request");
+            const seq = std.mem.readInt(u64, payload[0..8], .little);
+            const ms = std.mem.readInt(u32, payload[8..12], .little);
+            const have = if (seq == 0) 0 else log.waitFlushed(seq - 1, ms);
+            return send(fd, 'B', &[_]u8{if (seq <= have) 1 else 0});
+        },
         else => send(fd, 'E', "unknown replication request"),
     };
 }
@@ -304,8 +355,11 @@ fn snapshotEnd(fd: c_int, payload: []const u8, send: Send) bool {
 fn status(fd: c_int, log: *dlog.Log, a: std.mem.Allocator, send: Send) bool {
     var out: std.ArrayList(u8) = .empty;
     const end = log.flushedPos();
-    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"log_start\":{d},\"log_bytes\":{d},\"replicas\":[", .{ wlog.currentEpoch(), end, log.firstPos(), log.sizeBytes() }) catch return false;
     _ = c.pthread_mutex_lock(&g_rmu);
+    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"last_commit\":{d},\"log_start\":{d},\"log_bytes\":{d},\"sync_replicas\":{d},\"sync_waits\":{d},\"sync_timeouts\":{d},\"replicas\":[", .{ wlog.currentEpoch(), end, wlog.lastCommit(), log.firstPos(), log.sizeBytes(), @import("replog.zig").settings.sync_replicas, g_sync_waits, g_sync_timeouts }) catch {
+        _ = c.pthread_mutex_unlock(&g_rmu);
+        return false;
+    };
     const now = msNow();
     var first = true;
     for (&g_replicas) |*rp| {
@@ -315,7 +369,7 @@ fn status(fd: c_int, log: *dlog.Log, a: std.mem.Allocator, send: Send) bool {
             if (ch == '"' or ch == '\\' or ch < 0x20) continue;
             out.append(a, ch) catch break;
         }
-        out.print(a, "\",\"flushed\":{d},\"applied\":{d},\"flush_lag_bytes\":{d},\"apply_lag_bytes\":{d},\"seen_ms_ago\":{d}}}", .{ rp.flushed, rp.applied, end -| rp.flushed, end -| rp.applied, now - rp.seen_ms }) catch break;
+        out.print(a, "\",\"flushed\":{d},\"applied\":{d},\"flush_lag_bytes\":{d},\"apply_lag_bytes\":{d},\"seen_ms_ago\":{d},\"live\":{}}}", .{ rp.flushed, rp.applied, end -| rp.flushed, end -| rp.applied, now - rp.seen_ms, now - rp.seen_ms <= live_ms }) catch break;
         first = false;
     }
     _ = c.pthread_mutex_unlock(&g_rmu);

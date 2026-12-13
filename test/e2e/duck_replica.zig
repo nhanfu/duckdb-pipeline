@@ -170,3 +170,109 @@ const Writer = struct {
         }
     }
 };
+
+fn jsonInt(js: []const u8, name: []const u8) u64 {
+    var buf: [64]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "\"{s}\":", .{name}) catch return 0;
+    const i = std.mem.indexOf(u8, js, key) orelse return 0;
+    var j = i + key.len;
+    while (j < js.len and std.ascii.isDigit(js[j])) j += 1;
+    return std.fmt.parseInt(u64, js[i + key.len .. j], 10) catch 0;
+}
+
+fn nowMs(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Clock.awake.now(io).nanoseconds, std.time.ns_per_ms));
+}
+
+test "synchronous commit: a commit answers once a replica has it, read-your-writes with wait_seq, and a stopped replica only delays commits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try cl.Cluster.init(a, std.testing.io, "duck_replica_sync_p");
+    var s = try cl.Cluster.init(a, std.testing.io, "duck_replica_sync_s");
+    var failed = true;
+    defer {
+        s.deinit(failed);
+        p.deinit(failed);
+    }
+    try p.init_db(conf ++ "\nduck.sync_replicas = 1\nduck.sync_timeout = 2000");
+    try p.start();
+    try p.waitListening(try p.mainSock(), 100);
+    _ = try p.psql(p.db_name, "CREATE TABLE kv(k int PRIMARY KEY, v text)");
+    _ = try p.psql(p.db_name, "CREATE PUBLICATION duck_ext_pub FOR TABLE kv");
+    try p.waitEndpoint("SELECT count(*) FROM kv", "0", 60);
+    try s.startStandby(&p, "duck.route_reads = on");
+    try s.waitListening(try s.mainSock(), 600);
+    try waitConverged(&p, &s, 60);
+
+    // Every answered commit is already in the standby's log, and wait_seq makes it readable there.
+    for (0..30) |i| {
+        _ = try p.psql(p.db_name, try std.fmt.allocPrint(a, "INSERT INTO kv VALUES ({d}, 'sync')", .{i}));
+        const seq = try std.fmt.parseInt(u64, try p.psql(p.db_name, "SELECT duck.last_commit_seq()"), 10);
+        const received = jsonInt(try s.psql(s.db_name, "SELECT duck.replication_status()"), "received");
+        try cl.expect(received >= seq, "commit {d} answered before the standby had it: received {d} < {d}", .{ i, received, seq });
+        const ok = try s.psql(s.db_name, try std.fmt.allocPrint(a, "SELECT duck.wait_seq({d}, 5000)", .{seq}));
+        try cl.expect(std.mem.eql(u8, ok, "t"), "wait_seq({d}) on the standby: {s}", .{ seq, ok });
+        const got = endpointValue(&s, try std.fmt.allocPrint(a, "SELECT v FROM kv WHERE k = {d}", .{i}));
+        try cl.expect(std.mem.eql(u8, got, "sync"), "row {d} not readable on the standby after wait_seq: {s}", .{ i, got });
+    }
+    const pst = try p.psql(p.db_name, "SELECT duck.replication_status()");
+    try cl.expect(jsonInt(pst, "sync_timeouts") == 0, "no commit should have timed out: {s}", .{pst});
+    try cl.expect(std.mem.indexOf(u8, pst, "\"live\":true") != null, "the standby should count as live: {s}", .{pst});
+
+    // A position the standby will not reach soon: false after the timeout, not an error.
+    const far = try std.fmt.parseInt(u64, try p.psql(p.db_name, "SELECT duck.last_commit_seq()"), 10) + 1_000_000_000;
+    const t0 = nowMs(s.io);
+    const nope = try s.psql(s.db_name, try std.fmt.allocPrint(a, "SELECT duck.wait_seq({d}, 300)", .{far}));
+    const waited = nowMs(s.io) - t0;
+    try cl.expect(std.mem.eql(u8, nope, "f") and waited >= 250, "wait_seq past the end: {s} after {d} ms", .{ nope, waited });
+    try cl.expect(!(try s.psqlOutcome(s.db_name, "SELECT duck.last_commit_seq()")).ok, "last_commit_seq belongs to the primary", .{});
+
+    // The primary crashes right after a run of commits: the standby holds every one of them.
+    for (100..150) |i| _ = try p.query(try std.fmt.allocPrint(a, "INSERT INTO kv VALUES ({d}, 'before crash')", .{i}));
+    p.stopImmediate();
+    var got: []const u8 = "";
+    for (0..100) |_| {
+        got = endpointValue(&s, "SELECT count(*) FROM kv WHERE v = 'before crash'");
+        if (std.mem.eql(u8, got, "50")) break;
+        s.io.sleep(.fromMilliseconds(100), .awake) catch {};
+    }
+    try cl.expect(std.mem.eql(u8, got, "50"), "the standby lost answered commits when the primary crashed: {s} of 50", .{got});
+    try p.restart();
+    try p.waitListening(try p.mainSock(), 600);
+    try waitConverged(&p, &s, 60);
+    // A restarted primary knows its replicas again once they ask for the log.
+    var live = false;
+    for (0..100) |_| {
+        if (std.mem.indexOf(u8, try p.psql(p.db_name, "SELECT duck.replication_status()"), "\"live\":true") != null) {
+            live = true;
+            break;
+        }
+        p.io.sleep(.fromMilliseconds(100), .awake) catch {};
+    }
+    try cl.expect(live, "the standby did not come back to the restarted primary", .{});
+
+    // The standby stops: a commit waits duck.sync_timeout, warns, and goes through. Once the
+    // standby has been gone for 5 s it no longer counts and commits stop waiting.
+    s.stop();
+    const c0 = nowMs(p.io);
+    _ = try p.psql(p.db_name, "INSERT INTO kv VALUES (500, 'standby down')");
+    const slow = nowMs(p.io) - c0;
+    try cl.expect(slow >= 1500 and slow < 8000, "a commit with the standby down took {d} ms, want about 2000", .{slow});
+    try cl.expect(jsonInt(try p.psql(p.db_name, "SELECT duck.replication_status()"), "sync_timeouts") >= 1, "the timeout was not counted", .{});
+    try cl.expect(std.mem.indexOf(u8, try p.readLog(), "after duck.sync_timeout") != null, "no warning in the server log", .{});
+    p.sleepSec(6);
+    const c1 = nowMs(p.io);
+    _ = try p.psql(p.db_name, "INSERT INTO kv VALUES (501, 'standby gone')");
+    const fast = nowMs(p.io) - c1;
+    try cl.expect(fast < 1000, "a commit still waited for a replica gone for 6 s: {d} ms", .{fast});
+
+    // The standby comes back and catches up.
+    try s.restart();
+    try s.waitListening(try s.mainSock(), 600);
+    try waitConverged(&p, &s, 60);
+
+    s.stop();
+    p.stop();
+    failed = false;
+}

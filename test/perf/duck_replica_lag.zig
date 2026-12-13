@@ -81,3 +81,70 @@ test "perf: replica snapshot copy, commit-to-visible lag and apply throughput" {
     p.stop();
     failed = false;
 }
+
+/// Autocommit inserts per second through the primary's endpoint, with latency percentiles.
+fn commitRate(p: *cl.Cluster, pc: *ep.Conn, first: usize, n: usize, a: std.mem.Allocator) !struct { rate: f64, p50: u64, p99: u64 } {
+    const lat = try a.alloc(u64, n);
+    const t0 = sup.nowMs(p.io);
+    for (0..n) |i| {
+        const c0 = sup.nowMs(p.io);
+        _ = try pc.ok(try std.fmt.allocPrint(a, "INSERT INTO kv VALUES ({d}, 'sync perf')", .{first + i}));
+        lat[i] = @intFromFloat((sup.nowMs(p.io) - c0) * 1000.0);
+    }
+    const ms = sup.nowMs(p.io) - t0;
+    std.mem.sort(u64, lat, {}, std.sort.asc(u64));
+    return .{ .rate = @as(f64, @floatFromInt(n)) / (ms / 1000.0), .p50 = lat[n / 2], .p99 = lat[@min(n - 1, n * 99 / 100)] };
+}
+
+test "perf: commit rate with a synchronous replica against an asynchronous one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = sup.envInt("N", 2000);
+
+    var p = try cl.Cluster.init(a, std.testing.io, "duck_replica_sync_perf_p");
+    var s = try cl.Cluster.init(a, std.testing.io, "duck_replica_sync_perf_s");
+    var failed = true;
+    defer {
+        s.deinit(failed);
+        p.deinit(failed);
+    }
+    try p.init_db(conf ++ "\nduck.sync_replicas = 0");
+    try p.start();
+    try p.waitListening(try p.mainSock(), 100);
+    _ = try p.psql(p.db_name, "CREATE TABLE kv(k bigint PRIMARY KEY, v text)");
+    _ = try p.psql(p.db_name, "CREATE PUBLICATION duck_ext_pub FOR TABLE kv");
+    try p.waitEndpoint("SELECT count(*) FROM kv", "0", 60);
+    try s.startStandby(&p, "");
+    try s.waitListening(try s.mainSock(), 1200);
+
+    // Asynchronous: the commit answers once it is on the primary's disk.
+    var pc = try ep.Conn.open(p.io, a, try p.mainSock());
+    const async_r = try commitRate(&p, pc, 0, n, a);
+    pc.close();
+
+    // Synchronous: the commit also waits for the standby to have it on disk.
+    p.stop();
+    try p.appendConf("\nduck.sync_replicas = 1\n");
+    try p.restart();
+    try p.waitListening(try p.mainSock(), 600);
+    var live = false;
+    for (0..100) |_| {
+        if (std.mem.indexOf(u8, try p.psql(p.db_name, "SELECT duck.replication_status()"), "\"live\":true") != null) {
+            live = true;
+            break;
+        }
+        sup.sleepMs(p.io, 100);
+    }
+    try cl.expect(live, "the standby did not reconnect", .{});
+    pc = try ep.Conn.open(p.io, a, try p.mainSock());
+    defer pc.close();
+    const sync_r = try commitRate(&p, pc, n, n, a);
+    const pst = try p.psql(p.db_name, "SELECT duck.replication_status()");
+
+    sup.perfLine("sync replica off: {d} autocommit inserts, {d:.0} commits/s, p50 {d} us, p99 {d} us", .{ n, async_r.rate, async_r.p50, async_r.p99 });
+    sup.perfLine("sync replica on (1 standby): {d} autocommit inserts, {d:.0} commits/s, p50 {d} us, p99 {d} us, timeouts {d}", .{ n, sync_r.rate, sync_r.p50, sync_r.p99, statusField(pst, "sync_timeouts") });
+    s.stop();
+    p.stop();
+    failed = false;
+}

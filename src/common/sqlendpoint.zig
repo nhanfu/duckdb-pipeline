@@ -414,7 +414,7 @@ pub const readonly_msg = "this DuckDB file is a read-only replica; send writes t
 
 fn isReplRequest(kind: u8) bool {
     return switch (kind) {
-        'L', 'S', 'T', 'U', 'Z' => true,
+        'L', 'S', 'T', 'U', 'Z', 'G', 'W' => true,
         else => false,
     };
 }
@@ -423,11 +423,20 @@ fn isReplRequest(kind: u8) bool {
 fn replRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: std.mem.Allocator) bool {
     if (comptime os.windows) return sendFrame(fd, 'E', "duck.log is not supported on Windows");
     if (g_readonly) {
-        if (kind == 'Z') {
-            const js = replica.statusJson(a) catch return false;
-            return sendFrame(fd, 'B', js);
+        switch (kind) {
+            'Z' => {
+                const js = replica.statusJson(a) catch return false;
+                return sendFrame(fd, 'B', js);
+            },
+            'W' => {
+                if (payload.len < 12) return sendFrame(fd, 'E', "bad wait request");
+                const seq = std.mem.readInt(u64, payload[0..8], .little);
+                const ms = std.mem.readInt(u32, payload[8..12], .little);
+                return sendFrame(fd, 'B', &[_]u8{if (replica.waitApplied(seq, ms)) 1 else 0});
+            },
+            'G' => return sendFrame(fd, 'E', "duck.last_commit_seq() is answered by the primary; call it there after writing"),
+            else => return sendFrame(fd, 'E', "this server is a replica; replicas copy from the primary"),
         }
-        return sendFrame(fd, 'E', "this server is a replica; replicas copy from the primary");
     }
     return replsrc.handle(fd, sess.conn, kind, payload, a, sendFrame);
 }
@@ -504,12 +513,16 @@ fn sessionId(sess: *Session) u64 {
 }
 
 fn logRecord(sess: *Session, kind: dlog.Kind, flags: u8, req: u8, payload: []const u8) bool {
-    const log = wlog.g_log orelse return false;
-    _ = log.append(kind, flags, req, sessionId(sess), payload) catch {
+    return logRecordAt(sess, kind, flags, req, payload) != null;
+}
+
+/// Like logRecord, and returns the log position just after the record.
+fn logRecordAt(sess: *Session, kind: dlog.Kind, flags: u8, req: u8, payload: []const u8) ?u64 {
+    const log = wlog.g_log orelse return null;
+    return log.append(kind, flags, req, sessionId(sess), payload) catch {
         std.debug.print("duck: cannot write to the duck log; closing the session\n", .{});
-        return false;
+        return null;
     };
-    return true;
 }
 
 fn logFrame(sess: *Session, req: u8, cap: Captured, payload: []const u8, a: std.mem.Allocator) bool {
@@ -551,8 +564,17 @@ fn commitLogged(sess: *Session, payload: []const u8, a: std.mem.Allocator) ?Capt
         releaseTxn(sess);
         return null;
     };
-    if (!logRecord(sess, if (cap.err) .in_doubt else .commit, 0, 0, "")) return null;
+    const end = logRecordAt(sess, if (cap.err) .in_doubt else .commit, 0, 0, "") orelse return null;
     releaseTxn(sess);
+    if (!cap.err) {
+        wlog.noteCommit(end);
+        // The next transaction may already run; this one answers once enough replicas have
+        // its commit on disk (duck.sync_replicas), or after duck.sync_timeout.
+        if (replog.settings.sync_replicas > 0) {
+            log.sync() catch return null;
+            replsrc.waitReplicas(end, replog.settings.sync_replicas, replog.settings.sync_timeout_ms);
+        }
+    }
     return cap;
 }
 
@@ -593,7 +615,8 @@ fn loggedRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: st
             defer wlog.unlockWrites(sess.id);
             const cap = runCaptured(sess, kind, payload, a) orelse return false;
             if (!logFrame(sess, kind, cap, payload, a)) return false;
-            if (!logRecord(sess, if (cap.err) .abort else .commit, 0, 0, "")) return false;
+            const end = logRecordAt(sess, if (cap.err) .abort else .commit, 0, 0, "") orelse return false;
+            if (!cap.err) wlog.noteCommit(end);
             return forward(fd, cap);
         },
         'P' => {

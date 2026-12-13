@@ -114,6 +114,34 @@ Functions on the primary (created by the worker when `duck.log = on`, `EXECUTE` 
 | --- | --- | --- |
 | `duck.primary_conninfo` | empty | libpq connection string to the primary, used by a standby. Without `dbname`, the worker's own database name is used. A standby without it keeps no DuckDB copy and waits to be promoted. |
 
+### Synchronous commit and read-your-writes
+
+With `duck.sync_replicas = N` (default 1), a commit on the primary answers only once N
+replicas have it in their own log on disk, or `duck.sync_timeout` (default 10 s) has passed.
+Other transactions run meanwhile; only the committing client waits. A replica that has not
+asked for the log in the last 5 s (a connected one asks at least every 500 ms) no longer
+counts, so with fewer live replicas than N a commit waits for the live ones, and with none it
+does not wait. When the timeout passes the commit still answers: the primary logs a WARNING
+in its server log (at most every 10 s) and counts it in `sync_timeouts` of
+`duck.replication_status()`. A primary that just restarted counts its replicas again from
+their next log request, so its first commits may answer before a replica has them.
+
+Each replica receives on one thread and applies on another, so a slow apply never holds a
+commit back; applying is what `duck.wait_seq` waits for.
+
+| Function | Use |
+| --- | --- |
+| `duck.last_commit_seq()` | On the primary: log position just after the newest commit. |
+| `duck.wait_seq(seq, timeout_ms DEFAULT 5000)` | On a replica: true once it has applied the log up to `seq`, false after the timeout (at most 300000). On the primary: true once `seq` is on disk. |
+
+Read-your-writes on a replica: write on the primary, take `duck.last_commit_seq()` there, then
+run `SELECT duck.wait_seq(<seq>)` on the replica before reading. Both are open to `PUBLIC`.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `duck.sync_replicas` | `1` | Replicas that must have a commit on disk before it answers. `0`: answer at once. Needs a restart. |
+| `duck.sync_timeout` | `10s` | Longest a commit waits for them. Needs a restart. |
+
 ### Limits of this version
 
 - Only changes made through the SQL endpoint are logged. Tables outside wtdo that the
@@ -124,6 +152,7 @@ Functions on the primary (created by the worker when `duck.log = on`, `EXECUTE` 
   result depends on row order without `ORDER BY` (for example `INSERT ... SELECT ... LIMIT`)
   may give a replica other rows; the result tag check catches different row counts only.
 - A replica that restarts loses the `SET` state of the primary sessions that were open.
+- Dropping a partition file through the endpoint does not wait for `duck.sync_replicas`.
 - Not supported on Windows.
 - Fencing a failed primary is left to the HA manager (Patroni or similar).
 
@@ -132,3 +161,5 @@ Functions on the primary (created by the worker when `duck.log = on`, `EXECUTE` 
 `zig build perf -Dtest_filter='replica'` starts a primary and a standby on one machine and
 measures the snapshot copy, the time from a commit on the primary to the row being visible on
 the standby, and how fast the standby keeps up with a burst of commits.
+`zig build perf -Dtest_filter='synchronous replica'` compares the commit rate with
+`duck.sync_replicas` at 0 and at 1 with one standby on the same machine.

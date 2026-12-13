@@ -162,6 +162,14 @@ pub const Cluster = struct {
         self.started = false;
     }
 
+    /// Stops Postgres the way a crash would: no checkpoint, no clean worker shutdown.
+    pub fn stopImmediate(self: *Cluster) void {
+        if (!self.started) return;
+        self.refreshKeys();
+        _ = run(self, &.{ self.pg_bin_path("pg_ctl"), "-D", self.pgdata, "-m", "immediate", "stop" }) catch {};
+        self.started = false;
+    }
+
     fn pg_bin_path(self: *Cluster, name: []const u8) []const u8 {
         return join(self.gpa, self.pg_bin, name) catch name;
     }

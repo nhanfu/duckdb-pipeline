@@ -858,6 +858,8 @@ static const char *const repl_function_sql[] = {
 	"CREATE OR REPLACE FUNCTION duck.snapshot_read(text, integer, bigint, integer) RETURNS bytea LANGUAGE C STRICT VOLATILE AS 'duck', 'duck_snapshot_read'",
 	"CREATE OR REPLACE FUNCTION duck.snapshot_end(text) RETURNS void LANGUAGE C STRICT VOLATILE AS 'duck', 'duck_snapshot_end'",
 	"CREATE OR REPLACE FUNCTION duck.replication_status() RETURNS json LANGUAGE C STRICT VOLATILE AS 'duck', 'duck_replication_status'",
+	"CREATE OR REPLACE FUNCTION duck.last_commit_seq() RETURNS bigint LANGUAGE C STRICT VOLATILE AS 'duck', 'duck_last_commit_seq'",
+	"CREATE OR REPLACE FUNCTION duck.wait_seq(bigint, integer DEFAULT 5000) RETURNS boolean LANGUAGE C STRICT VOLATILE AS 'duck', 'duck_wait_seq'",
 	"REVOKE ALL ON FUNCTION duck.log_read(bigint, integer, integer, bigint, bigint, bigint, text), duck.snapshot_begin(), duck.snapshot_read(text, integer, bigint, integer), duck.snapshot_end(text) FROM PUBLIC",
 	NULL
 };

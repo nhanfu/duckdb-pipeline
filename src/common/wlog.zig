@@ -11,6 +11,8 @@ const gpa = std.heap.c_allocator;
 pub var g_log: ?*dlog.Log = null;
 /// Log directory and other files kept beside the DuckDB file.
 pub var g_db_path: []const u8 = "";
+/// Log position just after the newest commit record (what duck.last_commit_seq() returns).
+pub var g_last_commit: u64 = 0;
 /// Epoch history of this primary (empty until the first promotion).
 pub var g_history: dlog.History = .{};
 
@@ -67,6 +69,7 @@ pub fn openPrimary(db_path: []const u8, key_hex: []const u8) bool {
         _ = log.append(if (intent) .in_doubt else .abort, 0, 0, 0, "") catch return refuse("cannot write to the duck log");
     };
     _ = log.append(.restart, 0, 0, 0, "") catch return refuse("cannot write to the duck log");
+    @atomicStore(u64, &g_last_commit, log.end, .release);
     log.sync() catch return refuse("cannot fsync the duck log");
     g_log = log;
     var tid: c.pthread_t = undefined;
@@ -143,6 +146,17 @@ pub fn splitFramePayload(p: []const u8) ?struct { tag: []const u8, req: []const 
     const n = std.mem.readInt(u16, p[0..2], .little);
     if (p.len < 2 + n) return null;
     return .{ .tag = p[2 .. 2 + n], .req = p[2 + n ..] };
+}
+
+pub fn noteCommit(end: u64) void {
+    var cur = @atomicLoad(u64, &g_last_commit, .acquire);
+    while (end > cur) {
+        cur = @cmpxchgWeak(u64, &g_last_commit, cur, end, .acq_rel, .acquire) orelse return;
+    }
+}
+
+pub fn lastCommit() u64 {
+    return @atomicLoad(u64, &g_last_commit, .acquire);
 }
 
 pub fn currentEpoch() u64 {
