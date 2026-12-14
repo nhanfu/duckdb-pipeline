@@ -104,12 +104,12 @@ pub fn statusJson(a: std.mem.Allocator) ![]u8 {
     const s = g_st;
     _ = c.pthread_mutex_unlock(&g_stmu);
     const now = msNow();
-    return std.fmt.allocPrint(a, "{{\"role\":\"replica\",\"connected\":{},\"epoch\":{d},\"received\":{d},\"applied\":{d},\"primary_flushed\":{d},\"apply_lag_bytes\":{d},\"ms_since_apply\":{d},\"snapshot_ms\":{d},\"snapshot_bytes\":{d}}}", .{
+    return std.fmt.allocPrint(a, "{{\"role\":\"replica\",\"connected\":{},\"epoch\":{d},\"received\":{d},\"applied\":{d},\"primary_flushed\":{d},\"apply_lag_bytes\":{d},\"ms_since_apply\":{d},\"snapshot_ms\":{d},\"snapshot_bytes\":{d},\"upstream_index\":{d},\"upstreams\":{d}}}", .{
         s.connected,                  s.epoch,
         s.received,                   s.applied,
         s.primary_flushed,            s.primary_flushed -| s.applied,
         if (s.last_apply_ms == 0) 0 else now - s.last_apply_ms, s.snapshot_ms,
-        s.snapshot_bytes,
+        s.snapshot_bytes,            g_up_idx.load(.acquire),             g_upstreams.len,
     });
 }
 
@@ -229,15 +229,39 @@ pub fn forgetState(db_path: []const u8) void {
 // ---------------------------------------------------------------- talking to the primary
 
 var g_primary_info: [:0]const u8 = "";
-var g_log_info: [:0]const u8 = "";
+/// The upstreams this replica reads its log from, in order (duck.upstream, or the single
+/// duck.log_source_conninfo). The first that answers is used; when one fails, the next one.
+/// Empty: the log comes from the primary.
+var g_upstreams: []const [:0]const u8 = &.{};
+var g_up_idx = std.atomic.Value(usize).init(0);
 var g_log_from_relay = false;
 
 /// duck.primary_conninfo, with the database of this worker's own connection when it names none
 /// (one setting serves every database on the server).
 pub fn setPrimaryInfo(local_conninfo: []const u8) void {
     g_primary_info = withLocalDb(replog.settings.primary_conninfo, local_conninfo);
-    g_log_from_relay = replog.settings.log_source_conninfo.len > 0;
-    g_log_info = if (g_log_from_relay) withLocalDb(replog.settings.log_source_conninfo, local_conninfo) else g_primary_info;
+    var list: std.ArrayList([:0]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, replog.settings.log_source_conninfo, ';');
+    while (it.next()) |part| {
+        const t = std.mem.trim(u8, part, " \t\r\n");
+        if (t.len == 0) continue;
+        list.append(gpa, withLocalDb(t, local_conninfo)) catch break;
+    }
+    g_upstreams = list.items;
+    g_log_from_relay = g_upstreams.len > 0;
+}
+
+fn upstreamInfo() [:0]const u8 {
+    if (g_upstreams.len == 0) return g_primary_info;
+    return g_upstreams[g_up_idx.load(.acquire)];
+}
+
+/// Moves on to the next upstream after a failure; with one upstream it stays put.
+fn nextUpstream() void {
+    if (g_upstreams.len < 2) return;
+    const i = (g_up_idx.load(.acquire) + 1) % g_upstreams.len;
+    g_up_idx.store(i, .release);
+    std.debug.print("duck: replica reads its log from upstream {d} of {d}\n", .{ i + 1, g_upstreams.len });
 }
 
 /// base plus this worker's database name when base names none, and the application name.
@@ -259,15 +283,20 @@ fn withLocalDb(base: []const u8, local_conninfo: []const u8) [:0]const u8 {
         std.fmt.allocPrintSentinel(gpa, "{s} dbname='{s}' application_name=duck_replica", .{ base, dbname }, 0) catch "";
 }
 
+/// Connects to the first upstream that answers, starting with the current one.
 fn connectLog() ?*c.PGconn {
-    const info = g_log_info;
-    const conn = c.PQconnectdb(info.ptr) orelse return null;
-    if (c.PQstatus(conn) != c.CONNECTION_OK) {
+    const tries = @max(g_upstreams.len, 1);
+    for (0..tries) |_| {
+        const conn = c.PQconnectdb(upstreamInfo().ptr) orelse {
+            nextUpstream();
+            continue;
+        };
+        if (c.PQstatus(conn) == c.CONNECTION_OK) return conn;
         std.debug.print("duck: replica cannot connect to its log source: {s}", .{std.mem.span(c.PQerrorMessage(conn))});
         c.PQfinish(conn);
-        return null;
+        nextUpstream();
     }
-    return conn;
+    return null;
 }
 
 fn connectPrimary() ?*c.PGconn {
@@ -841,6 +870,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
             c.PQfinish(conn.?);
             conn = null;
             setStatus("connected", false);
+            nextUpstream();
             if (sleepOrStop(1000, should_stop)) return .stopped;
             continue;
         }
