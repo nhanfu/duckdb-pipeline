@@ -106,7 +106,9 @@ test "the token comparison is exact" {
     try std.testing.expect(!sameBytes("abc", "ab"));
 }
 
-const Portal = struct { sql: []u8, params: []?[]u8 };
+const Param = struct { data: []u8, binary: bool };
+
+const Portal = struct { sql: []u8, params: []?Param, fmts: []u16 };
 
 const Session = struct {
     conn: c.duckdb_connection,
@@ -142,8 +144,15 @@ const Session = struct {
 
 fn freePortal(p: Portal) void {
     gpa.free(p.sql);
-    for (p.params) |v| if (v) |t| gpa.free(t);
+    for (p.params) |v| if (v) |t| gpa.free(t.data);
     gpa.free(p.params);
+    gpa.free(p.fmts);
+}
+
+fn formatAt(fmts: []const u16, i: usize) u16 {
+    if (fmts.len == 0) return 0;
+    if (fmts.len == 1) return fmts[0];
+    return if (i < fmts.len) fmts[i] else 0;
 }
 
 fn exec(conn: c.duckdb_connection, sql: [:0]const u8) bool {
@@ -237,8 +246,9 @@ fn handle(io: std.Io, fd: c_int, shared: *Shared, tls_srv: ?tls.Server) !void {
                 try link.writeAll(out.items);
             },
             'P', 'B', 'D', 'E', 'C' => {
-                if (!skip) extended(a, &out, &session, mtag, body) catch {
+                if (!skip) extended(a, &out, &session, mtag, body) catch |e| {
                     skip = true;
+                    if (e != error.ExtendedFailed) wire.errorResponse(&out, gpa, "0A000", @errorName(e)) catch {};
                 };
             },
             'H' => try link.writeAll(out.items),
@@ -317,35 +327,42 @@ fn extended(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, tag: 
             const portal = try cur.cstr();
             const stmt = try cur.cstr();
             const nfmt = try cur.u16v();
-            var fmts: [64]u16 = undefined;
-            if (nfmt > fmts.len) return wireFail(out, "08P01", "too many parameter formats");
-            for (0..nfmt) |i| fmts[i] = try cur.u16v();
+            if (nfmt > 64) return wireFail(out, "08P01", "too many parameter formats");
+            var pfmts: [64]u16 = undefined;
+            for (0..nfmt) |i| {
+                pfmts[i] = try cur.u16v();
+                if (pfmts[i] > 1) return wireFail(out, "08P01", "unknown format code");
+            }
             const sql_src = sess.stmts.get(stmt) orelse return wireFail(out, "26000", "prepared statement does not exist");
             const nparams = try cur.u16v();
-            var params = try a.alloc(?[]u8, nparams);
+            const params = try gpa.alloc(?Param, nparams);
+            var made: usize = 0;
+            errdefer {
+                for (params[0..made]) |v| if (v) |t| gpa.free(t.data);
+                gpa.free(params);
+            }
             for (0..nparams) |i| {
                 const plen = try cur.i32v();
-                const fmt: u16 = if (nfmt == 0) 0 else if (nfmt == 1) fmts[0] else fmts[i];
-                if (fmt != 0) return wireFail(out, "0A000", "binary parameters are not supported");
-                if (plen < 0) {
-                    params[i] = null;
-                } else {
-                    params[i] = try gpa.dupe(u8, try cur.bytes(@intCast(plen)));
-                }
+                const binary = formatAt(pfmts[0..nfmt], i) == 1;
+                params[i] = if (plen < 0) null else .{ .data = try gpa.dupe(u8, try cur.bytes(@intCast(plen))), .binary = binary };
+                made += 1;
             }
             const nres = try cur.u16v();
-            for (0..nres) |_| {
-                if (try cur.u16v() != 0) return wireFail(out, "0A000", "binary results are not supported");
+            const rfmts = try gpa.alloc(u16, nres);
+            errdefer gpa.free(rfmts);
+            for (rfmts) |*f| {
+                f.* = try cur.u16v();
+                if (f.* > 1) return wireFail(out, "08P01", "unknown format code");
             }
-            const owned_params = try gpa.alloc(?[]u8, nparams);
-            for (params, 0..) |v, i| owned_params[i] = v;
             const sql_copy = try gpa.dupe(u8, sql_src);
+            errdefer gpa.free(sql_copy);
             const key = try gpa.dupe(u8, portal);
+            errdefer gpa.free(key);
             if (sess.portals.fetchRemove(portal)) |old| {
                 gpa.free(old.key);
                 freePortal(old.value);
             }
-            try sess.portals.put(key, .{ .sql = sql_copy, .params = owned_params });
+            try sess.portals.put(key, .{ .sql = sql_copy, .params = params, .fmts = rfmts });
             try wire.beginEmpty(out, gpa, '2');
         },
         'D' => {
@@ -359,7 +376,7 @@ fn extended(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, tag: 
                 var outcome = runPortal(a, sess, p);
                 defer outcome.deinit();
                 if (outcome.err) |e| return wireFail(out, e.code, e.msg);
-                try writeDescription(a, out, &outcome.res.?);
+                try writeDescription(a, out, &outcome.res.?, p.fmts);
             } else {
                 return wireFail(out, "08P01", "unknown describe target");
             }
@@ -371,7 +388,7 @@ fn extended(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, tag: 
             var outcome = runPortal(a, sess, p);
             defer outcome.deinit();
             if (outcome.err) |e| return wireFail(out, e.code, e.msg);
-            try writeRows(a, out, &outcome.res.?, false);
+            try writeRows(a, out, &outcome.res.?, p.fmts);
         },
         'C' => {
             const kind = try cur.byte();
@@ -429,14 +446,13 @@ fn runPortal(a: std.mem.Allocator, sess: *Session, p: Portal) Outcome {
         return o;
     }
     for (p.params, 0..) |v, i| {
-        const st = if (v) |t|
-            c.duckdb_bind_varchar_length(stmt, @intCast(i + 1), t.ptr, @intCast(t.len))
-        else
-            c.duckdb_bind_null(stmt, @intCast(i + 1));
-        if (st != c.DuckDBSuccess) {
-            o.err = .{ .code = "22023", .msg = "cannot bind a parameter" };
+        bindParam(stmt, @intCast(i + 1), v) catch |e| {
+            o.err = switch (e) {
+                error.UnsupportedBinary => .{ .code = "0A000", .msg = "binary parameter type not supported" },
+                error.BindFailed => .{ .code = "22023", .msg = "cannot bind a parameter" },
+            };
             return o;
-        }
+        };
     }
     var res: c.duckdb_result = undefined;
     if (c.duckdb_execute_prepared(stmt, &res) != c.DuckDBSuccess) {
@@ -447,6 +463,86 @@ fn runPortal(a: std.mem.Allocator, sess: *Session, p: Portal) Outcome {
     }
     o.res = res;
     return o;
+}
+
+const BindError = error{ BindFailed, UnsupportedBinary };
+
+fn bindOk(st: c.duckdb_state) BindError!void {
+    if (st != c.DuckDBSuccess) return error.BindFailed;
+}
+
+/// PostgreSQL counts dates and timestamps from 2000-01-01; DuckDB counts from 1970-01-01.
+const pg_epoch_days: i32 = 10957;
+const pg_epoch_us: i64 = 946684800000000;
+
+fn bindParam(stmt: c.duckdb_prepared_statement, idx: c.idx_t, v: ?Param) BindError!void {
+    const p = v orelse return bindOk(c.duckdb_bind_null(stmt, idx));
+    if (!p.binary) return bindOk(c.duckdb_bind_varchar_length(stmt, idx, p.data.ptr, @intCast(p.data.len)));
+    const t: u32 = @intCast(c.duckdb_param_type(stmt, idx));
+    const d = p.data;
+    switch (t) {
+        1 => {
+            if (d.len != 1) return error.BindFailed;
+            return bindOk(c.duckdb_bind_boolean(stmt, idx, d[0] != 0));
+        },
+        2 => {
+            if (d.len != 1) return error.BindFailed;
+            return bindOk(c.duckdb_bind_int8(stmt, idx, @bitCast(d[0])));
+        },
+        3 => {
+            if (d.len != 2) return error.BindFailed;
+            return bindOk(c.duckdb_bind_int16(stmt, idx, std.mem.readInt(i16, d[0..2], .big)));
+        },
+        4 => {
+            if (d.len != 4) return error.BindFailed;
+            return bindOk(c.duckdb_bind_int32(stmt, idx, std.mem.readInt(i32, d[0..4], .big)));
+        },
+        5 => {
+            if (d.len != 8) return error.BindFailed;
+            return bindOk(c.duckdb_bind_int64(stmt, idx, std.mem.readInt(i64, d[0..8], .big)));
+        },
+        10 => {
+            if (d.len != 4) return error.BindFailed;
+            return bindOk(c.duckdb_bind_float(stmt, idx, @bitCast(std.mem.readInt(u32, d[0..4], .big))));
+        },
+        11 => {
+            if (d.len != 8) return error.BindFailed;
+            return bindOk(c.duckdb_bind_double(stmt, idx, @bitCast(std.mem.readInt(u64, d[0..8], .big))));
+        },
+        12, 31 => {
+            if (d.len != 8) return error.BindFailed;
+            const micros = std.mem.readInt(i64, d[0..8], .big) + pg_epoch_us;
+            return bindOk(c.duckdb_bind_timestamp(stmt, idx, .{ .micros = micros }));
+        },
+        13 => {
+            if (d.len != 4) return error.BindFailed;
+            const days = std.mem.readInt(i32, d[0..4], .big) + pg_epoch_days;
+            return bindOk(c.duckdb_bind_date(stmt, idx, .{ .days = days }));
+        },
+        18 => return bindOk(c.duckdb_bind_blob(stmt, idx, d.ptr, @intCast(d.len))),
+        0, 17 => return bindOk(c.duckdb_bind_varchar_length(stmt, idx, d.ptr, @intCast(d.len))),
+        else => return error.UnsupportedBinary,
+    }
+}
+
+/// The PostgreSQL type OID for a DuckDB column or parameter type.
+fn oidOf(t: anytype) u32 {
+    return switch (@as(u32, @intCast(t))) {
+        1 => 16,
+        2, 3, 6 => 21,
+        4, 7 => 23,
+        5, 8 => 20,
+        9, 16, 19 => 1700,
+        10 => 700,
+        11 => 701,
+        12 => 1114,
+        13 => 1082,
+        17 => 25,
+        18 => 17,
+        27 => 2950,
+        31 => 1184,
+        else => 25,
+    };
 }
 
 fn describeStatement(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sql: []const u8) !void {
@@ -460,39 +556,85 @@ fn describeStatement(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Sessi
     const n: usize = @intCast(c.duckdb_nparams(stmt));
     const s = try wire.beginMsg(out, gpa, 't');
     try wire.writeInt16(out, gpa, @intCast(n));
-    for (0..n) |_| try wire.writeInt32(out, gpa, wire.text_oid);
+    for (0..n) |i| try wire.writeInt32(out, gpa, oidOf(c.duckdb_param_type(stmt, @intCast(i + 1))));
     wire.endMsg(out, s);
-    try wire.beginEmpty(out, gpa, 'n');
+    if (c.duckdb_prepared_statement_type(stmt) != c.DUCKDB_STATEMENT_TYPE_SELECT) return wire.beginEmpty(out, gpa, 'n');
+    const ncols: usize = @intCast(c.duckdb_prepared_statement_column_count(stmt));
+    const cols = try a.alloc(wire.Column, ncols);
+    for (cols, 0..) |*col, i| col.* = .{
+        .name = std.mem.span(c.duckdb_prepared_statement_column_name(stmt, @intCast(i))),
+        .oid = oidOf(c.duckdb_prepared_statement_column_type(stmt, @intCast(i))),
+    };
+    try wire.rowDescription(out, gpa, cols);
 }
 
-fn columnNames(a: std.mem.Allocator, res: *c.duckdb_result) ![][]const u8 {
+fn writeDescription(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_result, fmts: []const u16) !void {
     const ncols: usize = @intCast(c.duckdb_column_count(res));
-    var names = try a.alloc([]const u8, ncols);
-    for (0..ncols) |i| names[i] = std.mem.span(c.duckdb_column_name(res, @intCast(i)));
-    return names;
+    if (ncols == 0) return wire.beginEmpty(out, gpa, 'n');
+    const cols = try a.alloc(wire.Column, ncols);
+    for (cols, 0..) |*col, i| col.* = .{
+        .name = std.mem.span(c.duckdb_column_name(res, @intCast(i))),
+        .oid = oidOf(c.duckdb_column_type(res, @intCast(i))),
+        .fmt = formatAt(fmts, i),
+    };
+    try wire.rowDescription(out, gpa, cols);
 }
 
-fn writeDescription(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_result) !void {
-    if (c.duckdb_column_count(res) == 0) return wire.beginEmpty(out, gpa, 'n');
-    try wire.rowDescription(out, gpa, try columnNames(a, res));
+fn textValue(a: std.mem.Allocator, res: *c.duckdb_result, col: usize, row: usize) ![]const u8 {
+    const v = c.duckdb_value_varchar(res, @intCast(col), @intCast(row));
+    defer c.duckdb_free(v);
+    return a.dupe(u8, std.mem.span(v));
 }
 
-/// Writes the rows, and the completion tag. With `with_description` the column description
-/// comes first (the simple protocol path).
-fn writeRows(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_result, with_description: bool) !void {
+fn putBe(a: std.mem.Allocator, comptime T: type, v: T) ![]u8 {
+    const b = try a.alloc(u8, @sizeOf(T));
+    std.mem.writeInt(T, b[0..@sizeOf(T)], v, .big);
+    return b;
+}
+
+/// The binary encoding of one value, for the types PostgreSQL clients ask for in binary.
+fn binaryValue(a: std.mem.Allocator, res: *c.duckdb_result, col: usize, row: usize) ![]const u8 {
+    const ci: c.idx_t = @intCast(col);
+    const ri: c.idx_t = @intCast(row);
+    return switch (@as(u32, @intCast(c.duckdb_column_type(res, ci)))) {
+        1 => blk: {
+            const b = try a.alloc(u8, 1);
+            b[0] = @intFromBool(c.duckdb_value_boolean(res, ci, ri));
+            break :blk b;
+        },
+        2 => putBe(a, i16, @as(i16, c.duckdb_value_int8(res, ci, ri))),
+        3 => putBe(a, i16, c.duckdb_value_int16(res, ci, ri)),
+        4 => putBe(a, i32, c.duckdb_value_int32(res, ci, ri)),
+        5 => putBe(a, i64, c.duckdb_value_int64(res, ci, ri)),
+        10 => putBe(a, u32, @bitCast(c.duckdb_value_float(res, ci, ri))),
+        11 => putBe(a, u64, @bitCast(c.duckdb_value_double(res, ci, ri))),
+        12, 31 => putBe(a, i64, c.duckdb_value_timestamp(res, ci, ri).micros - pg_epoch_us),
+        13 => putBe(a, i32, c.duckdb_value_date(res, ci, ri).days - pg_epoch_days),
+        17 => textValue(a, res, col, row),
+        18 => blk: {
+            const blob = c.duckdb_value_blob(res, ci, ri);
+            defer c.duckdb_free(blob.data);
+            const src: [*]const u8 = @ptrCast(blob.data);
+            break :blk a.dupe(u8, src[0..@intCast(blob.size)]);
+        },
+        else => error.UnsupportedBinary,
+    };
+}
+
+/// Writes the rows, each value in the format the portal asked for.
+fn writeRows(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_result, fmts: []const u16) !void {
     const ncols: usize = @intCast(c.duckdb_column_count(res));
     const nrows: usize = @intCast(c.duckdb_row_count(res));
     if (ncols == 0) return wire.commandComplete(out, gpa, "OK");
-    if (with_description) try wire.rowDescription(out, gpa, try columnNames(a, res));
     var vals = try a.alloc(?[]const u8, ncols);
     for (0..nrows) |row| {
         for (0..ncols) |col| {
             if (c.duckdb_value_is_null(res, @intCast(col), @intCast(row))) {
                 vals[col] = null;
+            } else if (formatAt(fmts, col) == 1) {
+                vals[col] = try binaryValue(a, res, col, row);
             } else {
-                const v = c.duckdb_value_varchar(res, @intCast(col), @intCast(row));
-                defer c.duckdb_free(v);
-                vals[col] = try a.dupe(u8, std.mem.span(v));
+                vals[col] = try textValue(a, res, col, row);
             }
         }
         try wire.dataRow(out, gpa, vals);
@@ -526,7 +668,7 @@ fn query(io: std.Io, a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Sessi
     if (t.len == 0) return wire.emptyQuery(out, gpa);
     if (std.ascii.eqlIgnoreCase(t, "show duck_position")) {
         const v = try std.fmt.allocPrint(a, "{d}", .{shared.applied.load(.acquire)});
-        try wire.rowDescription(out, gpa, &.{"duck_position"});
+        try wire.rowDescription(out, gpa, &.{.{ .name = "duck_position", .oid = wire.text_oid }});
         try wire.dataRow(out, gpa, &.{v});
         return wire.commandComplete(out, gpa, "SHOW");
     }
@@ -579,30 +721,9 @@ fn query(io: std.Io, a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Sessi
 }
 
 fn writeResult(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_result) !void {
-    const ncols: usize = @intCast(c.duckdb_column_count(res));
-    const nrows: usize = @intCast(c.duckdb_row_count(res));
-    if (ncols == 0) return wire.commandComplete(out, gpa, "OK");
-
-    var names = try a.alloc([]const u8, ncols);
-    for (0..ncols) |i| names[i] = std.mem.span(c.duckdb_column_name(res, @intCast(i)));
-    try wire.rowDescription(out, gpa, names);
-
-    var vals = try a.alloc(?[]const u8, ncols);
-    for (0..nrows) |row| {
-        for (0..ncols) |col| {
-            if (c.duckdb_value_is_null(res, @intCast(col), @intCast(row))) {
-                vals[col] = null;
-            } else {
-                const v = c.duckdb_value_varchar(res, @intCast(col), @intCast(row));
-                defer c.duckdb_free(v);
-                vals[col] = try a.dupe(u8, std.mem.span(v));
-            }
-        }
-        try wire.dataRow(out, gpa, vals);
-    }
-    var tagbuf: [32]u8 = undefined;
-    const tag = try std.fmt.bufPrint(&tagbuf, "SELECT {d}", .{nrows});
-    try wire.commandComplete(out, gpa, tag);
+    if (c.duckdb_column_count(res) == 0) return wire.commandComplete(out, gpa, "OK");
+    try writeDescription(a, out, res, &.{});
+    try writeRows(a, out, res, &.{});
 }
 
 // ---------------------------------------------------------------- tests
@@ -1006,9 +1127,9 @@ test "the extended protocol runs a parameterised SELECT and skips a failed batch
     const desc = try pgMsg(aa, 'D', &.{ "P", "\x00" });
     const exec_msg = try pgMsg(aa, 'E', &.{ "\x00", &.{ 0, 0, 0, 0 } });
     const sync = try pgMsg(aa, 'S', &.{});
-    const ok = try batch(link, aa, &.{ parse, bind, desc, exec_msg, sync });
-    try std.testing.expectEqualSlices(u8, "12TDCZ", ok.tags);
-    try std.testing.expect(std.mem.indexOf(u8, ok.row, "b") != null);
+    const okb = try batch(link, aa, &.{ parse, bind, desc, exec_msg, sync });
+    try std.testing.expectEqualSlices(u8, "12TDCZ", okb.tags);
+    try std.testing.expect(std.mem.indexOf(u8, okb.row, "b") != null);
 
     const bad_parse = try pgMsg(aa, 'P', &.{ "\x00", "SELECT * FROM nope\x00", &.{ 0, 0 } });
     const bad_bind = try pgMsg(aa, 'B', &.{ "\x00", "\x00", &.{ 0, 0 }, &.{ 0, 0 }, &.{ 0, 0 } });
@@ -1024,6 +1145,40 @@ test "the extended protocol runs a parameterised SELECT and skips a failed batch
     try std.testing.expect(std.mem.indexOf(u8, refused.err, "only SELECT") != null);
 
     _ = try simple(link, aa, "SELECT 1");
+    try link.writeAll(try frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "binary parameters and results use the column types" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    var node: TestNode = undefined;
+    try node.setup("endpoint-binary-test.duckdb", aa);
+    defer node.teardown();
+
+    var server = try tcpServer(io);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &node.shared, @as(?tls.Server, null), @as(?usize, 1) });
+
+    var stream = try tcpClient(io, port);
+    defer stream.close(io);
+    const link = tls.Link{ .fd = stream.socket.handle };
+    _ = try login(link, aa, "user\x00reader\x00\x00", test_token);
+
+    const parse = try pgMsg(aa, 'P', &.{ "\x00", "SELECT k, v FROM kv WHERE k = $1\x00", &.{ 0, 0 } });
+    const describe = try pgMsg(aa, 'D', &.{ "S", "\x00" });
+    const bind = try pgMsg(aa, 'B', &.{ "\x00", "\x00", &.{ 0, 1 }, &.{ 0, 1 }, &.{ 0, 1 }, &.{ 0, 0, 0, 8 }, &.{ 0, 0, 0, 0, 0, 0, 0, 2 }, &.{ 0, 1 }, &.{ 0, 1 } });
+    const exec_msg = try pgMsg(aa, 'E', &.{ "\x00", &.{ 0, 0, 0, 0 } });
+    const sync = try pgMsg(aa, 'S', &.{});
+    const got = try batch(link, aa, &.{ parse, describe, bind, exec_msg, sync });
+    try std.testing.expectEqualSlices(u8, "1tT2DCZ", got.tags);
+    try std.testing.expect(std.mem.indexOf(u8, got.row, &.{ 0, 0, 0, 0, 0, 0, 0, 2 }) != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.row, "b") != null);
+
     try link.writeAll(try frame(aa, 'X', ""));
     thread.join();
 }

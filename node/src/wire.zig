@@ -67,18 +67,20 @@ pub fn errorResponse(out: *std.ArrayList(u8), a: std.mem.Allocator, sqlstate: []
     endMsg(out, s);
 }
 
-pub fn rowDescription(out: *std.ArrayList(u8), a: std.mem.Allocator, names: []const []const u8) !void {
+pub const Column = struct { name: []const u8, oid: u32, fmt: u16 = 0 };
+
+pub fn rowDescription(out: *std.ArrayList(u8), a: std.mem.Allocator, cols: []const Column) !void {
     const s = try beginMsg(out, a, 'T');
-    try writeInt16(out, a, @intCast(names.len));
-    for (names) |n| {
-        try out.appendSlice(a, n);
+    try writeInt16(out, a, @intCast(cols.len));
+    for (cols) |col| {
+        try out.appendSlice(a, col.name);
         try out.append(a, 0);
         try writeInt32(out, a, 0);
         try writeInt16(out, a, 0);
-        try writeInt32(out, a, text_oid);
+        try writeInt32(out, a, col.oid);
         try writeInt16(out, a, 0xffff);
         try writeInt32(out, a, 0xffffffff);
-        try writeInt16(out, a, 0);
+        try writeInt16(out, a, col.fmt);
     }
     endMsg(out, s);
 }

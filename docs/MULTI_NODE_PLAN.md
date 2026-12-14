@@ -179,7 +179,13 @@ Status: plan, revised after review. No code changed yet.
   only, one SELECT per portal. A failed batch is skipped until Sync. Tests: a parameterised
   SELECT, a failed batch skipped until Sync (`12EZ`), a refused write. Checked with libpq
   (`PQexecParams`, `PQprepare`/`PQexecPrepared`) over TLS against the running node: the values
-  match the primary, and an INSERT is refused. Not built: binary parameters and results.
+  match the primary, and an INSERT is refused.
+- Binary parameters and results: parameters are bound by the type DuckDB infers for them (int2,
+  int4, int8, float4/8, bool, date, timestamp, bytea, text); each result column is sent in the
+  format the client asked for. Column OIDs in RowDescription and ParameterDescription come from
+  DuckDB's types. Unsupported types (uuid, decimal, hugeint as binary) return 0A000 instead of
+  wrong bytes. Checked with pgx (Go, binary parameters by default) and the Node pg driver over
+  TLS: values match the primary, 2151 rows with the same checksum as the primary.
 
 - Read-key role (`node/sql/read_role.sql`): USAGE on schema duck, SELECT on duck.encryption_key,
   EXECUTE on the snapshot and log read functions. Checked on the test primary: with the grants the
