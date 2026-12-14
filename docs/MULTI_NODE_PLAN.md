@@ -122,10 +122,11 @@ Status: plan, revised after review. No code changed yet.
   promotion. A reader moves to the next upstream when its relay is down (test
   "upstream list"). As decided, children are not re-pointed by the server: the configured list is
   the failover. A reader ahead of its new upstream is covered by the "divergence" test.
-- Phase 6: partly done. 4-node chain test, promotion and relay-down tests exist. The
-  fan-out benchmark (0, 4, 16 replicas, `perf fanout`) is run four times: autocommit insert
-  p50 about 6.4 ms, 9.6 ms and 20 ms. Debug build on one dev machine; a release build and
-  other machines are not measured.
+- Phase 6: the 4-node chain test, promotion and relay-down tests exist. The fan-out benchmark
+  (0, 4, 16 replicas, `perf fanout`) was run four times in debug (autocommit insert p50 about
+  6.4 ms, 9.6 ms and 20 ms), and twice in ReleaseFast on this machine: p50 6.5 / 5.9 ms (0
+  replicas), 9.1 / 9.1 ms (4), 19.3 / 19.4 ms (16); p99 about 8 / 8 ms, 13 / 13 ms, 34 / 31 ms.
+  Not measured: other machines and other hardware, which this environment does not have.
 - `node/` (option c, code written in node/): config (`src/config.zig`), format version
   (`src/format.zig`), record decoding and authentication (`src/record.zig`), replay into DuckDB
   (`src/replay.zig`), and `duck-node sync`, which reads the upstream's key and log over libpq and
