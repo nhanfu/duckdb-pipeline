@@ -1,0 +1,122 @@
+//! Replication settings, request classification and the determinism guard used by the SQL
+//! endpoint when the duck log is on.
+const std = @import("std");
+const sqllex = @import("sqllex.zig");
+
+pub const Settings = struct {
+    /// Write every change made through the SQL endpoint to the duck log.
+    log: bool = false,
+    /// Size the log is trimmed to (whole segments are removed).
+    keep_bytes: u64 = 50 * 1024 * 1024 * 1024,
+    /// How long a write transaction waits for the per-database write lock.
+    lock_timeout_ms: u32 = 60_000,
+    /// Replicas that must have a commit in their own log before the commit is answered.
+    sync_replicas: u32 = 1,
+    /// How long a commit waits for those replicas before it answers with a warning.
+    sync_timeout_ms: u32 = 10_000,
+    /// This server is a hot standby: the worker replays the primary's log instead of streaming.
+    standby: bool = false,
+    /// libpq connection string to the primary (standby only).
+    primary_conninfo: []const u8 = "",
+    /// Segment size of the log files.
+    seg_size: u64 = 64 * 1024 * 1024,
+};
+
+pub var settings: Settings = .{};
+
+/// Set by the extension: 1 while the server is a hot standby, 0 once it is promoted.
+pub var in_recovery: ?*const fn () callconv(.c) c_int = null;
+
+pub const Class = enum { read, write, begin, commit, rollback };
+
+fn sym(t: sqllex.Tok, s: []const u8) bool {
+    return !t.word and !t.quoted and std.mem.eql(u8, t.text, s);
+}
+
+/// Sorts one SQL statement into read, write or transaction control. Anything that is not
+/// clearly a read counts as a write, so it is logged and replayed.
+pub fn classify(sql: []const u8) Class {
+    var lx: sqllex.Lexer = .{ .sql = sql };
+    var first: ?sqllex.Tok = null;
+    var second: ?sqllex.Tok = null;
+    var writes = false;
+    var seq_fn = false;
+    var prev: ?sqllex.Tok = null;
+    while (lx.next()) |t| {
+        if (first == null) {
+            if (sym(t, "(")) continue;
+            first = t;
+        } else if (second == null) second = t;
+        if (sqllex.kw(t, "INSERT") or sqllex.kw(t, "UPDATE") or sqllex.kw(t, "DELETE") or sqllex.kw(t, "MERGE")) writes = true;
+        if (sym(t, "(")) if (prev) |p| {
+            if (sqllex.kw(p, "nextval") or sqllex.kw(p, "setval")) seq_fn = true;
+        };
+        prev = t;
+    }
+    const f = first orelse return .read;
+    if (sqllex.kw(f, "BEGIN") or sqllex.kw(f, "START")) return .begin;
+    if (sqllex.kw(f, "COMMIT") or sqllex.kw(f, "END")) return .commit;
+    if (sqllex.kw(f, "ROLLBACK") or sqllex.kw(f, "ABORT")) return .rollback;
+    if (sqllex.kw(f, "EXPLAIN")) {
+        if (second) |s| if (sqllex.kw(s, "ANALYZE") or sqllex.kw(s, "ANALYSE")) return .write;
+        return .read;
+    }
+    const reads = [_][]const u8{ "SELECT", "FROM", "VALUES", "TABLE", "SHOW", "DESCRIBE", "SUMMARIZE" };
+    for (reads) |r| if (sqllex.kw(f, r)) return if (seq_fn) .write else .read;
+    if (sqllex.kw(f, "WITH")) return if (writes or seq_fn) .write else .read;
+    return .write;
+}
+
+/// Functions whose result differs between the primary and a replica that replays the same
+/// statement later. A write that calls one would leave the replica with other data.
+const volatile_fns = [_][]const u8{
+    "now",                  "current_timestamp", "current_date",          "current_time",
+    "localtime",            "localtimestamp",    "today",                 "get_current_timestamp",
+    "get_current_time",     "transaction_timestamp", "random",            "setseed",
+    "gen_random_uuid",      "uuid",              "uuidv4",                "uuidv7",
+    "current_localtimestamp", "epoch_ms_now",
+};
+
+/// The keywords that read the clock without parentheses.
+const volatile_kws = [_][]const u8{ "current_timestamp", "current_date", "current_time", "localtime", "localtimestamp" };
+
+/// Returns the name of a function that would make a write differ on a replica, or null.
+pub fn nondeterministic(sql: []const u8) ?[]const u8 {
+    var lx: sqllex.Lexer = .{ .sql = sql };
+    var prev: ?sqllex.Tok = null;
+    while (lx.next()) |t| {
+        if (t.word and !t.quoted) {
+            for (volatile_kws) |k| if (sqllex.kw(t, k)) return k;
+        }
+        if (sym(t, "(")) if (prev) |p| if (p.word and !p.quoted) {
+            for (volatile_fns) |f| if (sqllex.kw(p, f)) return f;
+        };
+        prev = t;
+    }
+    return null;
+}
+
+test "classify" {
+    const T = std.testing;
+    try T.expectEqual(Class.read, classify("SELECT * FROM t"));
+    try T.expectEqual(Class.read, classify("(SELECT 1)"));
+    try T.expectEqual(Class.write, classify("SELECT nextval('s')"));
+    try T.expectEqual(Class.write, classify("INSERT INTO t VALUES (1)"));
+    try T.expectEqual(Class.write, classify("WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x"));
+    try T.expectEqual(Class.read, classify("WITH x AS (SELECT 1) SELECT * FROM x"));
+    try T.expectEqual(Class.write, classify("EXPLAIN ANALYZE DELETE FROM t"));
+    try T.expectEqual(Class.read, classify("explain select 1"));
+    try T.expectEqual(Class.begin, classify("begin transaction"));
+    try T.expectEqual(Class.write, classify("CREATE TABLE t(a int)"));
+    try T.expectEqual(Class.write, classify("PRAGMA foo"));
+    try T.expectEqual(Class.read, classify("SELECT 'insert into x'"));
+}
+
+test "nondeterministic" {
+    const T = std.testing;
+    try T.expectEqualStrings("now", nondeterministic("INSERT INTO t VALUES (now())").?);
+    try T.expectEqualStrings("current_timestamp", nondeterministic("UPDATE t SET a = current_timestamp").?);
+    try T.expectEqual(@as(?[]const u8, null), nondeterministic("INSERT INTO t VALUES ('now()')"));
+    try T.expectEqual(@as(?[]const u8, null), nondeterministic("INSERT INTO t(now) VALUES (1)"));
+    try T.expectEqualStrings("random", nondeterministic("insert into t select random()").?);
+}

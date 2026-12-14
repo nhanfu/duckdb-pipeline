@@ -113,6 +113,30 @@ pub const Cluster = struct {
         _ = try self.psql("postgres", try std.fmt.allocPrint(self.gpa, "CREATE DATABASE {s}", .{self.db_name}));
     }
 
+    /// Makes this cluster a hot standby of `primary` (pg_basebackup -R), one port above it,
+    /// with its own DuckDB file and duck.primary_conninfo pointing at the primary, and starts it.
+    pub fn startStandby(self: *Cluster, primary: *Cluster, extra: []const u8) !void {
+        self.pg_port = primary.pg_port + 1;
+        const pport = try std.fmt.allocPrint(self.gpa, "{d}", .{primary.pg_port});
+        const r = try run(self, &.{ try join(self.gpa, self.pg_bin, "pg_basebackup"), "-h", primary.sock, "-p", pport, "-U", primary.user, "-D", self.pgdata, "-X", "stream", "-R", "-c", "fast" });
+        if (!exitedOk(r.term)) return fail("pg_basebackup: {s}", .{tail(r.stderr)});
+        const conf = try std.fmt.allocPrint(self.gpa,
+            \\
+            \\port = {d}
+            \\unix_socket_directories = '{s}'
+            \\hot_standby = on
+            \\duck.conninfo = 'host={s} port={d} dbname={s}'
+            \\duck.database_file = '{s}/replica.duckdb'
+            \\duck.primary_conninfo = 'host={s} port={d} dbname={s}'
+            \\{s}
+            \\
+        , .{ self.pg_port, self.sock, self.sock, self.pg_port, self.db_name, self.work, primary.sock, primary.pg_port, primary.db_name, extra });
+        try self.appendConf(conf);
+        const st = try run(self, &.{ try join(self.gpa, self.pg_bin, "pg_ctl"), "-D", self.pgdata, "-l", self.pg_log, "-w", "start" });
+        if (!exitedOk(st.term)) return fail("cannot start the standby: {s}", .{tail(try readFile(self, self.pg_log))});
+        self.started = true;
+    }
+
     pub fn waitListening(self: *Cluster, sock_path: []const u8, tries: usize) !void {
         const ua = try net.UnixAddress.init(sock_path);
         for (0..tries) |_| {

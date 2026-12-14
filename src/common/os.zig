@@ -126,7 +126,10 @@ pub fn connRead(fd: c_int, buf: []u8) isize {
 
 pub fn connWrite(fd: c_int, buf: []const u8) isize {
     if (windows) return @intCast(c._write(fd, buf.ptr, @intCast(@min(buf.len, 32768))));
-    return c.send(fd, @ptrCast(buf.ptr), buf.len, if (@hasDecl(c, "MSG_NOSIGNAL")) c.MSG_NOSIGNAL else 0);
+    const n = c.send(fd, @ptrCast(buf.ptr), buf.len, if (@hasDecl(c, "MSG_NOSIGNAL")) c.MSG_NOSIGNAL else 0);
+    // The SQL endpoint also writes responses into a capture file (duck log), which is no socket.
+    if (n < 0 and std.c._errno().* == @backingInt(std.c.E.NOTSOCK)) return c.write(fd, buf.ptr, buf.len);
+    return n;
 }
 
 pub fn pipeName(a: std.mem.Allocator, path: []const u8) ![:0]u8 {
