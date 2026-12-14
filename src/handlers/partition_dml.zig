@@ -453,7 +453,7 @@ pub fn handle(req: sqlendpoint.Request, w: []const u8) bool {
         return reject(out, "partition: writing to another table from data read from a partition table is not supported yet");
     };
     const pi = repl.main.tables[ti].part orelse return reject(out, "partition: table has no partition writer");
-    if (!repl.writable(repl.main.tables[ti])) return reject(out, "partition: writing directly to a partition table through the endpoint requires only=on for the database or the table");
+    if (!repl.writable(repl.main.tables[ti])) return reject(out, "partition: writing directly to a partition table through the endpoint requires wtdo=on for the database or the table");
     const key = repl.parts[pi].key;
     if (readsPartition(req, d, a)) return reject(out, pgerr.make(a, pgerr.feature_not_supported, std.fmt.allocPrint(a, "duck: {s} on partition table \"{s}\" cannot read a partition table in a subquery; each partition file is changed on its own and would see only its own rows", .{ w, d.table }) catch "duck: UPDATE and DELETE on partition tables cannot read a partition table in a subquery", null));
     const main_cols = writer.mainColumns(req.conn, d.table, a) orelse return reject(out, "partition: cannot read the column list");

@@ -12,7 +12,7 @@ test "binary COPY of 25000 rows into a partition table spans several batches and
     defer c.deinit(failed);
 
     const db = c.db_name;
-    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender only=on\npartition db={s} name=tests2 key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender\ntable db={s} name=readings write=partition:tests2>appender read=partition:tests2\n", .{ db, db, db }));
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=readings:appender wtdo=on\npartition db={s} name=tests2 key=test_id file=tests/test_{{key}}.duckdb max-open-files=2 writer=appender\ntable db={s} name=readings write=partition:tests2>appender read=partition:tests2\n", .{ db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);

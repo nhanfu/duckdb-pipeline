@@ -16,8 +16,8 @@ test "the encryption key never reaches the Postgres log and a squatted duck sche
     defer c.deinit(failed);
 
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=kv:appender only=off
-        \\db={s} tables=kv:appender only=off
+        \\db={s} tables=kv:appender wtdo=off
+        \\db={s} tables=kv:appender wtdo=off
         \\
     , .{ db_logged, db_squat }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'\nmax_worker_processes = 16", .{ conf, c.work }));

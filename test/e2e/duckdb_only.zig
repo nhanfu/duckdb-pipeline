@@ -3,7 +3,7 @@ const cl = @import("../framework/cluster.zig");
 
 const base = 1000;
 
-test "duckdb_only routes INSERT, UPDATE and DELETE to DuckDB, applies DDL to both, and rolls back DDL DuckDB rejects" {
+test "wtdo routes INSERT, UPDATE and DELETE to DuckDB, applies DDL to both, and rolls back DDL DuckDB rejects" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -19,10 +19,10 @@ test "duckdb_only routes INSERT, UPDATE and DELETE to DuckDB, applies DDL to bot
     _ = try c.psql(db, try std.fmt.allocPrint(a, "INSERT INTO orders SELECT g, 'c', g::float8, 'new', timestamptz '2026-12-07 00:00:00+00', false FROM generate_series(1, {d}) g", .{base}));
     try c.waitEndpoint("SELECT count(*) AS n FROM orders", try std.fmt.allocPrint(a, "{d}", .{base}), 60);
 
-    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
+    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.wtdo = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");
     c.sleepSec(2);
-    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "on"), "duck.duckdb_only did not turn on", .{});
+    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.wtdo"), "on"), "duck.wtdo did not turn on", .{});
 
     _ = try c.psql(db, "INSERT INTO orders VALUES (9000001, 'api', 42.5, 'new', TIMESTAMPTZ '2026-12-08 00:00:00+00', true)");
     _ = try c.psql(db, "UPDATE orders SET status = 'paid' WHERE id = 1");
@@ -33,7 +33,7 @@ test "duckdb_only routes INSERT, UPDATE and DELETE to DuckDB, applies DDL to bot
     try c.waitEndpoint("SELECT status FROM orders WHERE id = 1", "paid", 60);
 
     const pg_count = try c.psql(db, "SET duck.route_reads = off; SELECT count(*) FROM orders");
-    try cl.expect(std.mem.eql(u8, cl.lastLine(pg_count), try std.fmt.allocPrint(a, "{d}", .{base})), "Postgres changed although duckdb_only is on: {s}", .{pg_count});
+    try cl.expect(std.mem.eql(u8, cl.lastLine(pg_count), try std.fmt.allocPrint(a, "{d}", .{base})), "Postgres changed although wtdo is on: {s}", .{pg_count});
 
     _ = try c.psql(db, "CREATE TABLE zz(a int)");
     try cl.expect(std.mem.eql(u8, try c.psql(db, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'zz'"), "1"), "Postgres has no table zz after DDL", .{});

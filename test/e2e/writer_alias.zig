@@ -29,7 +29,7 @@ test "sql and removed bag writers run as appender with a warning, and replicatio
     try c.waitEndpoint("SELECT count(*) FROM bagt", "1", 60);
 
     const log = try c.readLog();
-    try cl.expect(std.mem.indexOf(u8, log, "warning: table kv uses the sql writer while duck.duckdb_only is off") != null, "no warning for the sql writer", .{});
+    try cl.expect(std.mem.indexOf(u8, log, "warning: table kv uses the sql writer while duck.wtdo is off") != null, "no warning for the sql writer", .{});
     try cl.expect(std.mem.indexOf(u8, log, "warning: table bagt uses the removed bag writer") != null, "no warning for the bag writer", .{});
     failed = false;
 }

@@ -28,10 +28,10 @@ test "COPY into a non-partition DuckDB table streams in batches and is all-or-no
     const good_txn = try c.path("txn_rows.csv");
     _ = try c.psqlRaw("postgres", try std.fmt.allocPrint(a, "\\copy (SELECT g + 100000 AS id, (g % 100)::text AS qty, 't' AS note FROM generate_series(1, 3000) g) TO '{s}' (FORMAT csv)", .{good_txn}));
 
-    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
+    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.wtdo = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");
     c.sleepSec(2);
-    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "on"), "duck.duckdb_only did not turn on", .{});
+    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.wtdo"), "on"), "duck.wtdo did not turn on", .{});
 
     _ = try c.psqlRaw(db, try std.fmt.allocPrint(a, "\\copy np_t (id, qty, note) FROM '{s}' (FORMAT binary)", .{bin}));
     try expectState(&c, "25000", "312512500", "3571", "binary COPY of 25000 rows");
@@ -63,7 +63,7 @@ test "COPY into a non-partition DuckDB table streams in batches and is all-or-no
     const left = try c.countPgdata("duck_copy_*");
     try cl.expect(left == 0, "{d} temporary COPY files left", .{left});
     const pg = cl.lastLine(try c.psql(db, "SET duck.route_reads = off; SELECT count(*) FROM np_t"));
-    try cl.expect(std.mem.eql(u8, pg, "0"), "Postgres received rows although duckdb_only is on: {s}", .{pg});
+    try cl.expect(std.mem.eql(u8, pg, "0"), "Postgres received rows although wtdo is on: {s}", .{pg});
     failed = false;
 }
 

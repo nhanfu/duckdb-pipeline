@@ -17,7 +17,7 @@ test "reading three columns across 100 rows through DuckDB returns the right dat
     try waitEndpointDigits(&c, "SELECT count(*) FROM wide_t", 60);
 
     _ = try c.psql("postgres", "ALTER SYSTEM SET duck.route_reads = on");
-    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
+    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.wtdo = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");
     c.sleepSec(2);
     _ = try c.psql(db, "INSERT INTO wide_t SELECT g, g * 2, g * 3 FROM generate_series(1, 100) g");

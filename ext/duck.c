@@ -24,7 +24,8 @@ static char *duck_publication = NULL;
 char *duck_tables = NULL;
 char *duck_database_file = NULL;
 bool duck_route_reads = true;
-bool duck_duckdb_only = false;
+bool duck_wtdo = false;
+static bool duck_deprecated_duckdb_only = false;
 char *duck_database = NULL;
 static int duck_group_rows = 1000000;
 static char *duck_databases_file = NULL;
@@ -37,6 +38,48 @@ static char *duck_memory_limit = NULL;
 #else
 #include <unistd.h>
 #endif
+
+/*
+ * wtdo (write to DuckDB only) is on while duck.wtdo or the deprecated
+ * duck.duckdb_only is on.
+ */
+bool duck_wtdo_on(void)
+{
+	return duck_wtdo || duck_deprecated_duckdb_only;
+}
+
+static const char *show_wtdo(void)
+{
+	return duck_wtdo_on() ? "on" : "off";
+}
+
+/*
+ * Warn once per startup and once per reload: the postmaster is the only
+ * process that is not under the postmaster, and it applies the setting at
+ * both points. Backends apply it too but stay quiet.
+ */
+static void assign_deprecated_duckdb_only(bool newval, void *extra)
+{
+	if (newval && !IsUnderPostmaster)
+		ereport(WARNING, (errmsg("duck.duckdb_only is deprecated; use duck.wtdo"),
+						  errdetail("wtdo is on while duck.wtdo or duck.duckdb_only is on; to turn it off, set duck.wtdo = off and remove duck.duckdb_only.")));
+}
+
+/*
+ * wtdo= in duck.databases_file, with only= as its older name. Returns NULL
+ * and sets *on, or the reason the line is invalid.
+ */
+static const char *parse_wtdo_option(const char *wtdo, const char *only, bool *on)
+{
+	if (wtdo != NULL && strcmp(wtdo, "on") != 0 && strcmp(wtdo, "off") != 0)
+		return "wtdo= must be on or off";
+	if (only != NULL && strcmp(only, "on") != 0 && strcmp(only, "off") != 0)
+		return "only= must be on or off";
+	if (wtdo != NULL && only != NULL && strcmp(wtdo, only) != 0)
+		return "wtdo= and its older name only= disagree";
+	*on = (wtdo != NULL ? strcmp(wtdo, "on") == 0 : only != NULL && strcmp(only, "on") == 0);
+	return NULL;
+}
 
 static bool duck_physical_memory(uint64 *out)
 {
@@ -119,7 +162,7 @@ static int duck_nbindings = 0;
 
 static volatile sig_atomic_t duck_stop = 0;
 
-extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *partitions, const char *bindings, const char *db_path, int group_rows, int duckdb_only, const char *enc_key, int delay_stream, uint64 memory_budget);
+extern int duck_replicator_run(const char *conninfo, const char *slot, const char *publication, const char *tables, const char *partitions, const char *bindings, const char *db_path, int group_rows, int wtdo, const char *enc_key, int delay_stream, uint64 memory_budget);
 
 static char *duck_partition_spec(const char *db)
 {
@@ -199,9 +242,11 @@ static bool parse_db_line(char *line, DuckDbCfg *d)
 	char *save = NULL;
 	char *name = NULL;
 	char *tables = NULL;
+	char *wtdo = NULL;
 	char *only = NULL;
 	char *slot = NULL;
 	char *pub = NULL;
+	bool on;
 	char slug[NAMEDATALEN];
 	char buf[NAMEDATALEN * 2 + 64];
 
@@ -213,6 +258,8 @@ static bool parse_db_line(char *line, DuckDbCfg *d)
 			tables = tok + 7;
 		else if (strncmp(tok, "listen=", 7) == 0)
 			ereport(WARNING, (errmsg("duck: listen= in duck.databases_file is no longer used; the SQL endpoint listens on the socket <database file>.sock")));
+		else if (strncmp(tok, "wtdo=", 5) == 0)
+			wtdo = tok + 5;
 		else if (strncmp(tok, "only=", 5) == 0)
 			only = tok + 5;
 		else if (strncmp(tok, "slot=", 5) == 0)
@@ -224,11 +271,11 @@ static bool parse_db_line(char *line, DuckDbCfg *d)
 	}
 	if (name == NULL || *name == '\0' || strlen(name) >= NAMEDATALEN || tables == NULL || *tables == '\0')
 		return false;
-	if (only != NULL && strcmp(only, "on") != 0 && strcmp(only, "off") != 0)
+	if (parse_wtdo_option(wtdo, only, &on) != NULL)
 		return false;
 	strlcpy(d->name, name, sizeof d->name);
 	d->tables = strdup(tables);
-	d->only = only != NULL && strcmp(only, "on") == 0;
+	d->only = on;
 	make_slug(slug, name, sizeof slug);
 	snprintf(buf, sizeof buf, "duck_%s", slug);
 	d->slot = strdup(slot != NULL ? slot : buf);
@@ -391,7 +438,10 @@ static const char *parse_binding_line(char *line)
 	char *name = NULL;
 	char *write = NULL;
 	char *read = NULL;
+	char *wtdo = NULL;
 	char *only = NULL;
+	const char *why;
+	bool on;
 	DuckBindingCfg *b;
 
 	strtok_r(line, " \t\r\n", &save);
@@ -405,6 +455,8 @@ static const char *parse_binding_line(char *line)
 			write = tok + 6;
 		else if (strncmp(tok, "read=", 5) == 0)
 			read = tok + 5;
+		else if (strncmp(tok, "wtdo=", 5) == 0)
+			wtdo = tok + 5;
 		else if (strncmp(tok, "only=", 5) == 0)
 			only = tok + 5;
 		else
@@ -412,10 +464,11 @@ static const char *parse_binding_line(char *line)
 	}
 	if (db == NULL || name == NULL)
 		return "db= and name= are required";
-	if (write == NULL && only == NULL)
-		return "write= or only= is required";
-	if (only != NULL && strcmp(only, "on") != 0 && strcmp(only, "off") != 0)
-		return "only= must be on or off";
+	if (write == NULL && wtdo == NULL && only == NULL)
+		return "write= or wtdo= is required";
+	why = parse_wtdo_option(wtdo, only, &on);
+	if (why != NULL)
+		return why;
 	if (!valid_ident(db) || !valid_ident(name))
 		return "db= and name= must be plain identifiers";
 	if (duck_nbindings >= DUCK_MAX_BINDINGS)
@@ -424,7 +477,7 @@ static const char *parse_binding_line(char *line)
 	memset(b, 0, sizeof *b);
 	strlcpy(b->db, db, sizeof b->db);
 	strlcpy(b->table, name, sizeof b->table);
-	b->only = only != NULL && strcmp(only, "on") == 0;
+	b->only = on;
 	if (write != NULL && !parse_write_pipeline(write, b))
 		return "write= must be appender or partition:<name>>appender";
 	if (read != NULL && strcmp(read, "default") != 0)
@@ -518,7 +571,7 @@ static void validate_partitioning(void)
 		ereport(LOG, (errmsg("duck: %d partitions, %d table bindings", duck_npartitions, duck_nbindings)));
 	for (i = 0; i < duck_nbindings; i++)
 		if (duck_bindings[i].only)
-			ereport(LOG, (errmsg("duck: table %s of db %s is DuckDB-only (only=on)", duck_bindings[i].table, duck_bindings[i].db)));
+			ereport(LOG, (errmsg("duck: table %s of db %s is wtdo (wtdo=on)", duck_bindings[i].table, duck_bindings[i].db)));
 }
 
 static void load_db_configs(void)
@@ -798,7 +851,7 @@ void duck_worker_main(Datum arg)
 		elog(ERROR, "duck: cannot determine the memory budget from duck.memory_limit");
 	if (duck_ndbs > 1)
 		budget /= (uint64) duck_ndbs;
-	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, duck_group_rows, (d != NULL ? d->only : (duck_duckdb_only && duck_conninfo_in_scope(conninfo))) ? 1 : 0, enc_key, tries > 0 ? 1 : 0, budget);
+	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, duck_group_rows, (d != NULL ? d->only : (duck_wtdo_on() && duck_conninfo_in_scope(conninfo))) ? 1 : 0, enc_key, tries > 0 ? 1 : 0, budget);
 	elog(LOG, "duck: replicator stopped, code %d", rc);
 	proc_exit(rc == 0 ? 0 : 1);
 }
@@ -835,16 +888,17 @@ void _PG_init(void)
 	DefineCustomStringVariable("duck.conninfo", "libpq connection string to the source database", NULL, &duck_conninfo, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.slot", "Replication slot name", NULL, &duck_slot, "duck_slot", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.publication", "Publication name", NULL, &duck_publication, "duck_pub", PGC_POSTMASTER, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.tables", "Tables and writers, as name:writer,... (writer: appender; sql when duck.duckdb_only = on)", NULL, &duck_tables, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.tables", "Tables and writers, as name:writer,... (writer: appender; sql when duck.wtdo = on)", NULL, &duck_tables, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.database_file", "Local DuckDB file (absolute path)", NULL, &duck_database_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.group_rows", "Maximum changes per DuckDB transaction while streaming", NULL, &duck_group_rows, 1000000, 1, INT_MAX, PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.memory_limit", "DuckDB memory: N% of server memory (default 20%), or N with KB, MB, GB or TB; divided among the DuckDB files a worker opens", NULL, &duck_memory_limit, "20%", PGC_POSTMASTER, 0, check_memory_limit, NULL, NULL);
-	DefineCustomStringVariable("duck.databases_file", "Configuration file for several databases, one per line: db=<name> tables=<table:writer,...> only=on|off; table db=<name> name=<table> only=on makes one table DuckDB-only", NULL, &duck_databases_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.databases_file", "Configuration file for several databases, one per line: db=<name> tables=<table:writer,...> wtdo=on|off; table db=<name> name=<table> wtdo=on makes one table wtdo (only= is the older name of wtdo=)", NULL, &duck_databases_file, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.data_dir", "Directory holding the DuckDB file of each database (duck.databases_file)", NULL, &duck_data_dir, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("duck.route_reads", "Read through DuckDB; fall back to Postgres only when DuckDB cannot handle the query", NULL, &duck_route_reads, true, PGC_USERSET, 0, NULL, NULL, NULL);
-	DefineCustomBoolVariable("duck.duckdb_only", "All writes go to DuckDB only and Postgres accepts no writes (applies to the database in duck.database, or to every database when duck.database is empty)", NULL, &duck_duckdb_only, false, PGC_SIGHUP, 0, NULL, NULL, NULL);
-	DefineCustomStringVariable("duck.database", "Database that duck serves reads and duck.duckdb_only writes for; empty means every database", NULL, &duck_database, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("duck.wtdo", "wtdo (write to DuckDB only): all writes go to DuckDB only and Postgres accepts no writes (applies to the database in duck.database, or to every database when duck.database is empty)", NULL, &duck_wtdo, false, PGC_SIGHUP, 0, NULL, NULL, show_wtdo);
+	DefineCustomBoolVariable("duck.duckdb_only", "Deprecated older name of duck.wtdo; wtdo is on while either is on", NULL, &duck_deprecated_duckdb_only, false, PGC_SIGHUP, GUC_NO_SHOW_ALL, NULL, assign_deprecated_duckdb_only, NULL);
+	DefineCustomStringVariable("duck.database", "Database that duck serves reads and duck.wtdo writes for; empty means every database", NULL, &duck_database, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
 
 	duck_route_init();
 

@@ -59,7 +59,7 @@ test "endpoint still works when the database file path is exactly 102 bytes, the
     const db_file_len = sock.len - ".sock".len;
     try cl.expect(db_file_len == 102, "database file path is {d} bytes, want 102", .{db_file_len});
     c.ep = sock;
-    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=orders:appender only=on\n", .{db}));
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=orders:appender wtdo=on\n", .{db}));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
     try c.start();
     c.sleepSec(3);
@@ -238,7 +238,7 @@ test "a connection from another OS user is refused by the endpoint" {
 
     const db = c.db_name;
     const sock = try std.fmt.allocPrint(a, "{s}/{s}.duckdb.sock", .{ sock_dir, db });
-    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=orders:appender only=on\n", .{db}));
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=orders:appender wtdo=on\n", .{db}));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, sock_dir }));
     try c.start();
     try c.waitListening(sock, 100);
@@ -263,7 +263,7 @@ test "a database missing from databases.conf is served by Postgres and never rea
     defer c.deinit(failed);
 
     const db = c.db_name;
-    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=orders:appender only=on\n", .{db}));
+    const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "db={s} tables=orders:appender wtdo=on\n", .{db}));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'\nduck.database_file = '{s}/{s}.duckdb'", .{ conf, c.work, c.work, db }));
     try c.start();
     const main_sock = try c.dbSock(db);

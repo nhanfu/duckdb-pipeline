@@ -2,7 +2,7 @@ const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 const sup = @import("support.zig");
 
-test "perf: charge/discharge schedule written and read under duckdb_only" {
+test "perf: charge/discharge schedule written and read under wtdo" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -25,7 +25,7 @@ test "perf: charge/discharge schedule written and read under duckdb_only" {
     if (points % ppc != 0) return cl.fail("POINTS must be a multiple of PPC", .{});
     const db = c.db_name;
 
-    const head = try std.fmt.allocPrint(a, "db={s} tables=testlist_table:appender,iv_basic_table:appender only=on\n", .{db});
+    const head = try std.fmt.allocPrint(a, "db={s} tables=testlist_table:appender,iv_basic_table:appender wtdo=on\n", .{db});
     const part_lines = if (partition) try std.fmt.allocPrint(a, "partition db={s} name=tests key=test_id file=tests/test_{{key}}.duckdb max-open-files={d} writer={s}\ntable db={s} name=iv_basic_table write=partition:tests>appender read=partition:tests\n", .{ db, max_open, writer, db }) else "";
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a, "{s}{s}", .{ head, part_lines }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));
@@ -54,7 +54,7 @@ test "perf: charge/discharge schedule written and read under duckdb_only" {
     }
     const total = tests * points;
     const secs = (written - start) / 1000.0;
-    sup.perfLine("write through PG (duckdb_only): {d} rows in {d:.1} s, about {d:.0} rows/s", .{ total, secs, @as(f64, @floatFromInt(total)) / secs });
+    sup.perfLine("write through PG (wtdo): {d} rows in {d:.1} s, about {d:.0} rows/s", .{ total, secs, @as(f64, @floatFromInt(total)) / secs });
 
     const sum_point = points * (points + 1) / 2;
     const exp_charge = points / 2;

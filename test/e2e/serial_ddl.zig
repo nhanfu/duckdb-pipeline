@@ -1,7 +1,7 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-test "serial columns go through DuckDB, including DDL replication and duckdb_only writes" {
+test "serial columns go through DuckDB, including DDL replication and wtdo writes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -28,10 +28,10 @@ test "serial columns go through DuckDB, including DDL replication and duckdb_onl
     }
     try cl.expect(std.mem.eql(u8, pg_v, dk_v), "ledger with serial does not match after DDL replication: postgres={s} duckdb={s}", .{ pg_v, dk_v });
 
-    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
+    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.wtdo = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");
     c.sleepSec(2);
-    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "on"), "duck.duckdb_only did not turn on", .{});
+    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.wtdo"), "on"), "duck.wtdo did not turn on", .{});
 
     _ = try c.psql(db, "CREATE TABLE ledger2(id serial PRIMARY KEY, note text)");
     try c.waitEndpoint("SELECT count(*) FROM duckdb_sequences() WHERE sequence_name = 'ledger2_id_seq'", "1", 60);

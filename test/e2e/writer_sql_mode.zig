@@ -1,7 +1,7 @@
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 
-test "sql writer runs insert, update and delete through the endpoint when duckdb_only is on" {
+test "sql writer runs insert, update and delete through the endpoint when wtdo is on" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c = try cl.Cluster.init(arena.allocator(), std.testing.io, "writer_sql_mode");
@@ -17,7 +17,7 @@ test "sql writer runs insert, update and delete through the endpoint when duckdb
     try c.waitEndpoint("SELECT count(*) FROM kv", "1", 60);
 
     c.stop();
-    try c.appendConf("duck.tables = 'kv:sql'\nduck.duckdb_only = on\n");
+    try c.appendConf("duck.tables = 'kv:sql'\nduck.wtdo = on\n");
     try c.restart();
     try c.waitEndpoint("SELECT count(*) FROM kv", "1", 60);
 

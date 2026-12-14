@@ -4,7 +4,7 @@ const cl = @import("../framework/cluster.zig");
 const cols = "id, customer, qty, small, price, ratio, ok, flag, ts, tstz";
 const rows = 1200;
 
-test "COPY binary into DuckDB under duckdb_only keeps NULL, quotes, NaN, bit, timestamps and leaves Postgres empty" {
+test "COPY binary into DuckDB under wtdo keeps NULL, quotes, NaN, bit, timestamps and leaves Postgres empty" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -35,10 +35,10 @@ test "COPY binary into DuckDB under duckdb_only keeps NULL, quotes, NaN, bit, ti
     _ = try c.psqlRaw(db, try std.fmt.allocPrint(a, "\\copy src TO '{s}' (FORMAT binary)", .{bin}));
 
     try c.waitEndpoint("SELECT count(*) FROM copy_t", "0", 60);
-    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
+    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.wtdo = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");
     c.sleepSec(2);
-    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "on"), "duck.duckdb_only did not turn on", .{});
+    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.wtdo"), "on"), "duck.wtdo did not turn on", .{});
 
     _ = try c.psqlRaw(db, try std.fmt.allocPrint(a, "\\copy copy_t ({s}) FROM '{s}' (FORMAT binary)", .{ cols, bin }));
 
@@ -65,6 +65,6 @@ test "COPY binary into DuckDB under duckdb_only keeps NULL, quotes, NaN, bit, ti
     try cl.expect(std.mem.eql(u8, tstz, want_tstz), "timestamptz DuckDB {s}, Postgres {s}", .{ tstz, want_tstz });
 
     const pg = cl.lastLine(try c.psql(db, "SET duck.route_reads = off; SELECT count(*) FROM copy_t"));
-    try cl.expect(std.mem.eql(u8, pg, "0"), "Postgres received rows although duckdb_only is on: {s}", .{pg});
+    try cl.expect(std.mem.eql(u8, pg, "0"), "Postgres received rows although wtdo is on: {s}", .{pg});
     failed = false;
 }

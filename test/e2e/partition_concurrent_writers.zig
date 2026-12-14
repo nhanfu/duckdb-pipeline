@@ -4,7 +4,7 @@ const cl = @import("../framework/cluster.zig");
 const clients = 8;
 const per_client = 25;
 
-test "8 concurrent sessions writing and reading a partition table that is only=on on its table line never crash the server and keep every row" {
+test "8 concurrent sessions writing and reading a partition table that is wtdo=on on its table line never crash the server and keep every row" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -15,9 +15,9 @@ test "8 concurrent sessions writing and reading a partition table that is only=o
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=readings:appender only=off
+        \\db={s} tables=readings:appender wtdo=off
         \\partition db={s} name=parts key=test_id file=parts/p_{{key}}.duckdb max-open-files=3
-        \\table db={s} name=readings write=partition:parts>appender read=partition:parts only=on
+        \\table db={s} name=readings write=partition:parts>appender read=partition:parts wtdo=on
         \\
     , .{ db, db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'\nmax_connections = 100", .{ conf, c.work }));

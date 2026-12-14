@@ -318,7 +318,7 @@ fn insert(out: Out, conn: c.duckdb_connection, sql: []const u8, desc: ?[]const u
         return reject(out, "partition: writing to another table from data read from a partition table is not supported yet");
     };
     const pi = repl.main.tables[ti].part orelse return reject(out, "partition: table has no partition writer");
-    if (!repl.writable(repl.main.tables[ti])) return reject(out, "partition: writing directly to a partition table through the endpoint requires only=on for the database or the table");
+    if (!repl.writable(repl.main.tables[ti])) return reject(out, "partition: writing directly to a partition table through the endpoint requires wtdo=on for the database or the table");
     const table = repl.main.tables[ti].name;
     if (partread.refsPartition(repl, p.source)) return rejectFmt(out, "INSERT into table {s} cannot read from a partition table", .{table});
     const main_cols = mainColumns(conn, table, a) orelse return reject(out, "partition: cannot read the column list");

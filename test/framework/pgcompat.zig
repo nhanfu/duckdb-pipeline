@@ -17,7 +17,7 @@ pub const Env = struct {
         var conf: std.ArrayList(u8) = .empty;
         try conf.print(a, "db={s} tables=", .{db});
         for (tables, 0..) |t, i| try conf.print(a, "{s}{s}:appender", .{ if (i > 0) "," else "", t });
-        try conf.print(a, " only=on\npartition db={s} name=parts key=test_id file=parts/p_{{key}}.duckdb max-open-files=4\n", .{db});
+        try conf.print(a, " wtdo=on\npartition db={s} name=parts key=test_id file=parts/p_{{key}}.duckdb max-open-files=4\n", .{db});
         for (tables) |t| try conf.print(a, "table db={s} name={s} write=partition:parts>appender read=partition:parts\n", .{ db, t });
         const path = try c.writeWork("databases.conf", conf.items);
         try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ path, c.work }));

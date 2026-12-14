@@ -39,7 +39,7 @@ typedef struct DuckBindingCfg
 } DuckBindingCfg;
 
 extern bool duck_route_reads;
-extern bool duck_duckdb_only;
+extern bool duck_wtdo;
 extern char *duck_database;
 extern char *duck_database_file;
 extern char *duck_tables;
@@ -50,5 +50,6 @@ const DuckDbCfg *duck_db_config(const char *dbname);
 bool duck_partition_table(const char *db, const char *table);
 const char *duck_partition_key(const char *db, const char *table);
 bool duck_table_only(const char *db, const char *table);
+bool duck_wtdo_on(void);
 
 #endif

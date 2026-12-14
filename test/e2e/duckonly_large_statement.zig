@@ -14,8 +14,8 @@ test "an INSERT larger than 16 MiB on a DuckDB-only table reaches DuckDB through
 
     const db = c.db_name;
     const conf = try c.writeWork("databases.conf", try std.fmt.allocPrint(a,
-        \\db={s} tables=blobs:appender only=off
-        \\table db={s} name=blobs only=on
+        \\db={s} tables=blobs:appender wtdo=off
+        \\table db={s} name=blobs wtdo=on
         \\
     , .{ db, db }));
     try c.init_db(try std.fmt.allocPrint(a, "duck.databases_file = '{s}'\nduck.data_dir = '{s}'", .{ conf, c.work }));

@@ -25,10 +25,10 @@ test "COPY CSV with a bad row is rejected by DuckDB with a clear error, changes 
     _ = try c.psql(db, "CREATE PUBLICATION duck_ext_pub FOR TABLE bad_t");
     try c.waitEndpoint("SELECT count(*) FROM bad_t", "0", 60);
 
-    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.duckdb_only = on");
+    _ = try c.psql("postgres", "ALTER SYSTEM SET duck.wtdo = on");
     _ = try c.psql("postgres", "SELECT pg_reload_conf()");
     c.sleepSec(2);
-    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.duckdb_only"), "on"), "duck.duckdb_only did not turn on", .{});
+    try cl.expect(std.mem.eql(u8, try c.psql(db, "SHOW duck.wtdo"), "on"), "duck.wtdo did not turn on", .{});
 
     const good = try c.writeWork("good.csv", "1,10,a\n2,20,b\n3,30,c\n");
     _ = try c.psqlRaw(db, try std.fmt.allocPrint(a, "\\copy bad_t (id, qty, note) FROM '{s}' (FORMAT csv)", .{good}));
@@ -46,13 +46,13 @@ test "COPY CSV with a bad row is rejected by DuckDB with a clear error, changes 
     try cl.expect(std.mem.indexOf(u8, txn.err, "rejected by DuckDB") != null, "COPY inside a transaction gave no DuckDB error: {s}", .{txn.err});
     try cl.expect(std.mem.eql(u8, try c.scalar("SELECT count(*) FROM bad_t"), "3"), "transaction with a failed COPY was not rolled back fully", .{});
 
-    try expectFail(&c, a, db, "HEADER match", good, "FORMAT csv, HEADER match", &.{"duckdb_only = on"});
-    try expectFail(&c, a, db, "FORCE_NULL", good, "FORMAT csv, FORCE_NULL (note)", &.{"duckdb_only = on"});
+    try expectFail(&c, a, db, "HEADER match", good, "FORMAT csv, HEADER match", &.{"wtdo = on"});
+    try expectFail(&c, a, db, "FORCE_NULL", good, "FORMAT csv, FORCE_NULL (note)", &.{"wtdo = on"});
 
     const left = try c.countPgdata("duck_copy_*");
     try cl.expect(left == 0, "{d} temporary COPY CSV files left after errors", .{left});
     const pg = cl.lastLine(try c.psql(db, "SET duck.route_reads = off; SELECT count(*) FROM bad_t"));
-    try cl.expect(std.mem.eql(u8, pg, "0"), "Postgres received rows although duckdb_only is on: {s}", .{pg});
+    try cl.expect(std.mem.eql(u8, pg, "0"), "Postgres received rows although wtdo is on: {s}", .{pg});
     failed = false;
 }
 
