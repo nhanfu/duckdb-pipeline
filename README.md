@@ -13,6 +13,7 @@ For the architecture, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The full
 - **SQL endpoint:** a Unix socket (`<database_file>.sock`) for reading and writing DuckDB directly. Only the server's own OS user can connect.
 - **Encryption at rest:** new DuckDB files and temporary Parquet files are AES-encrypted. Each database has its own random key.
 - **Multiple databases:** one cluster can serve several databases, configured through a `databases.conf` file.
+- **Read replicas for wtdo (duck log):** with `duck.log = on` the primary logs every change made to DuckDB, so hot standbys can replay it. See [docs/REPLICATION.md](docs/REPLICATION.md).
 
 ## Requirements
 
@@ -89,6 +90,7 @@ Main settings:
 | `duck.route_reads` | `on`: SELECT goes through DuckDB; on error or unsupported query it falls back to Postgres. |
 | `duck.database_file` | DuckDB file. The SQL endpoint listens on `<database_file>.sock` (per database: `<data_dir>/<name>.duckdb.sock`). The path must be at most 102 bytes; a longer path disables the endpoint but replication continues. |
 | `duck.group_rows` | Number of rows grouped into one write. |
+| `duck.log` | `on`: log every change made through the SQL endpoint to `<database_file>.dlog/` so read replicas can replay it (see [docs/REPLICATION.md](docs/REPLICATION.md)). |
 
 `duck.sql_listen`, `duck.token_file` and `listen=` in `duck.databases_file` were removed. Setting them only logs a WARNING at server start.
 

@@ -1,5 +1,6 @@
 const std = @import("std");
 const handlers = @import("handlers/handlers.zig");
+const replog = @import("common/replog.zig");
 
 extern fn duck_stop_requested() c_int;
 
@@ -9,6 +10,27 @@ fn stopRequested() bool {
 
 fn span(p: [*:0]const u8) []const u8 {
     return std.mem.span(p);
+}
+
+/// Sets the duck log and replica settings before duck_replicator_run.
+pub export fn duck_repl_configure(
+    log: c_int,
+    keep_mb: u64,
+    lock_timeout_ms: c_int,
+    sync_replicas: c_int,
+    sync_timeout_ms: c_int,
+    standby: c_int,
+    primary_conninfo: ?[*:0]const u8,
+) void {
+    replog.settings = .{
+        .log = log != 0,
+        .keep_bytes = keep_mb * 1024 * 1024,
+        .lock_timeout_ms = @intCast(@max(lock_timeout_ms, 0)),
+        .sync_replicas = @intCast(@max(sync_replicas, 0)),
+        .sync_timeout_ms = @intCast(@max(sync_timeout_ms, 0)),
+        .standby = standby != 0,
+        .primary_conninfo = if (primary_conninfo) |p| std.heap.c_allocator.dupe(u8, span(p)) catch "" else "",
+    };
 }
 
 pub export fn duck_replicator_run(

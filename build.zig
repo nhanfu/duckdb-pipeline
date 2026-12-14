@@ -101,7 +101,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    const test_filter = b.option([]const u8, "test_filter", "Run only the e2e tests whose name contains this text");
+    const test_filter = b.option([]const u8, "test_filter", "Run only the e2e or perf tests whose name contains this text");
     const e2e = b.addTest(.{ .root_module = e2e_mod, .filters = if (test_filter) |f| &.{f} else &.{} });
     const run_e2e = b.addRunArtifact(e2e);
     run_e2e.setCwd(b.path("."));
@@ -115,7 +115,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    const perf = b.addTest(.{ .root_module = perf_mod });
+    const perf = b.addTest(.{ .root_module = perf_mod, .filters = if (test_filter) |f| &.{f} else &.{} });
     const run_perf = b.addRunArtifact(perf);
     run_perf.setCwd(b.path("."));
     if (ext_install) |step| run_perf.step.dependOn(step);

@@ -1,6 +1,7 @@
 #include "postgres.h"
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "access/xlog.h"
 #include "postmaster/bgworker.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
@@ -805,6 +806,15 @@ static char *duck_load_key(const char *conninfo, bool *unreachable, bool quiet)
 	return key;
 }
 
+static bool duck_log = false;
+static int duck_log_keep_size = 51200;
+static int duck_write_lock_timeout = 60000;
+static int duck_sync_replicas = 1;
+static int duck_sync_timeout = 10000;
+static char *duck_primary_conninfo = NULL;
+
+extern void duck_repl_configure(int log, uint64 keep_mb, int lock_timeout_ms, int sync_replicas, int sync_timeout_ms, int standby, const char *primary_conninfo);
+
 PGDLLEXPORT void duck_worker_main(Datum arg);
 
 void duck_worker_main(Datum arg)
@@ -851,6 +861,7 @@ void duck_worker_main(Datum arg)
 		elog(ERROR, "duck: cannot determine the memory budget from duck.memory_limit");
 	if (duck_ndbs > 1)
 		budget /= (uint64) duck_ndbs;
+	duck_repl_configure(duck_log ? 1 : 0, (uint64) duck_log_keep_size, duck_write_lock_timeout, duck_sync_replicas, duck_sync_timeout, RecoveryInProgress() ? 1 : 0, duck_primary_conninfo);
 	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, duck_group_rows, (d != NULL ? d->only : (duck_wtdo_on() && duck_conninfo_in_scope(conninfo))) ? 1 : 0, enc_key, tries > 0 ? 1 : 0, budget);
 	elog(LOG, "duck: replicator stopped, code %d", rc);
 	proc_exit(rc == 0 ? 0 : 1);
@@ -899,6 +910,13 @@ void _PG_init(void)
 	DefineCustomBoolVariable("duck.wtdo", "wtdo (write to DuckDB only): all writes go to DuckDB only and Postgres accepts no writes (applies to the database in duck.database, or to every database when duck.database is empty)", NULL, &duck_wtdo, false, PGC_SIGHUP, 0, NULL, NULL, show_wtdo);
 	DefineCustomBoolVariable("duck.duckdb_only", "Deprecated older name of duck.wtdo; wtdo is on while either is on", NULL, &duck_deprecated_duckdb_only, false, PGC_SIGHUP, GUC_NO_SHOW_ALL, NULL, assign_deprecated_duckdb_only, NULL);
 	DefineCustomStringVariable("duck.database", "Database that duck serves reads and duck.wtdo writes for; empty means every database", NULL, &duck_database, "", PGC_SIGHUP, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("duck.log", "Write every change made through the SQL endpoint to the duck log (<database file>.dlog), so read replicas can replay it", NULL, &duck_log, false, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("duck.log_keep_size", "Size the duck log is kept at; a replica that falls further behind copies a new snapshot", NULL, &duck_log_keep_size, 51200, 64, INT_MAX, PGC_POSTMASTER, GUC_UNIT_MB, NULL, NULL, NULL);
+	DefineCustomIntVariable("duck.write_lock_timeout", "How long a logged write transaction waits for the one before it to finish", NULL, &duck_write_lock_timeout, 60000, 0, INT_MAX, PGC_POSTMASTER, GUC_UNIT_MS, NULL, NULL, NULL);
+	DefineCustomIntVariable("duck.sync_replicas", "Replicas that must have a commit in their own log before the commit is answered (0: answer at once)", NULL, &duck_sync_replicas, 1, 0, 64, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("duck.sync_timeout", "How long a commit waits for duck.sync_replicas before it answers with a warning", NULL, &duck_sync_timeout, 10000, 0, INT_MAX, PGC_POSTMASTER, GUC_UNIT_MS, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.primary_conninfo", "On a hot standby: libpq connection string to the primary, used to copy its duck log", NULL, &duck_primary_conninfo, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
 
 	duck_route_init();
 

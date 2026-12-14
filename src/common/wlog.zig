@@ -1,0 +1,136 @@
+//! The primary's side of the duck log: the open log, the per-database write lock that keeps
+//! logged transactions in one order, and the flusher thread.
+const std = @import("std");
+const c = @import("c");
+const os = @import("os.zig");
+const dlog = @import("dlog.zig");
+const replog = @import("replog.zig");
+
+const gpa = std.heap.c_allocator;
+
+pub var g_log: ?*dlog.Log = null;
+/// Log directory and other files kept beside the DuckDB file.
+pub var g_db_path: []const u8 = "";
+
+var g_wmu: c.pthread_mutex_t = undefined;
+var g_wcv: c.pthread_cond_t = undefined;
+var g_wowner: u64 = 0;
+var g_next_session: u64 = 0;
+var g_inited = false;
+
+pub fn logDir(a: std.mem.Allocator, db_path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}.dlog", .{db_path});
+}
+
+fn initLocks() void {
+    if (g_inited) return;
+    _ = c.pthread_mutex_init(&g_wmu, null);
+    _ = c.pthread_cond_init(&g_wcv, null);
+    g_inited = true;
+}
+
+/// Opens the log of a primary: cuts a torn tail, closes what a crash left open, takes a new
+/// generation and writes a restart record. Returns false (and logs why) when it cannot.
+pub fn openPrimary(db_path: []const u8, key_hex: []const u8) bool {
+    initLocks();
+    g_db_path = db_path;
+    const key = dlog.deriveKey(key_hex) orelse return refuse("the encryption key is not 64 hex characters");
+    const dir = logDir(gpa, db_path) catch return refuse("out of memory");
+    const log = dlog.Log.open(dir, key, replog.settings.seg_size, replog.settings.keep_bytes, 0) catch |e| {
+        std.debug.print("duck: cannot open the duck log {s}: {s}\n", .{ dir, @errorName(e) });
+        return false;
+    };
+    const gen_path = std.fmt.allocPrint(gpa, "{s}/gen", .{dir}) catch return refuse("out of memory");
+    var gen: u32 = log.tail.last_gen;
+    if (dlog.readFileSmall(gen_path, gpa)) |t| {
+        gen = @max(gen, std.fmt.parseInt(u32, std.mem.trim(u8, t, " \n"), 10) catch 0);
+    }
+    gen += 1;
+    var gb: [16]u8 = undefined;
+    if (!dlog.writeFileAtomic(gen_path, std.fmt.bufPrint(&gb, "{d}\n", .{gen}) catch unreachable)) return refuse("cannot write the log generation file");
+    log.gen = gen;
+    if (log.tail.truncated > 0) std.debug.print("duck: cut {d} bytes of an unfinished record from the end of the duck log\n", .{log.tail.truncated});
+    if (log.tail.last_kind) |k| if (k == .frame) {
+        // A crash left a transaction open. If its commit was under way the primary cannot know
+        // whether DuckDB kept it, so replicas must copy a new snapshot.
+        const intent = log.tail.last_flags & dlog.flag_intent != 0;
+        _ = log.append(if (intent) .in_doubt else .abort, 0, 0, 0, "") catch return refuse("cannot write to the duck log");
+    };
+    _ = log.append(.restart, 0, 0, 0, "") catch return refuse("cannot write to the duck log");
+    log.sync() catch return refuse("cannot fsync the duck log");
+    g_log = log;
+    var tid: c.pthread_t = undefined;
+    if (c.pthread_create(&tid, null, flusher, null) != 0) return refuse("cannot start the log flusher thread");
+    _ = c.pthread_detach(tid);
+    std.debug.print("duck: duck log open at {s}, position {d}, generation {d}\n", .{ dir, log.end, gen });
+    return true;
+}
+
+fn refuse(msg: []const u8) bool {
+    std.debug.print("duck: duck log: {s}\n", .{msg});
+    return false;
+}
+
+fn flusher(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    _ = arg;
+    var n: u32 = 0;
+    while (true) {
+        os.sleepMs(10);
+        const log = g_log orelse continue;
+        log.sync() catch std.debug.print("duck: duck log fsync failed\n", .{});
+        n += 1;
+        if (n % 1000 == 0) log.trim(null);
+    }
+    return null;
+}
+
+pub fn newSession() u64 {
+    return @atomicRmw(u64, &g_next_session, .Add, 1, .monotonic) + 1;
+}
+
+/// Takes the write lock for `owner`. False when it is not free within the timeout.
+pub fn lockWrites(owner: u64, timeout_ms: u32) bool {
+    _ = c.pthread_mutex_lock(&g_wmu);
+    defer _ = c.pthread_mutex_unlock(&g_wmu);
+    const deadline = os.monotonicMs() + timeout_ms;
+    while (g_wowner != 0 and g_wowner != owner) {
+        const now = os.monotonicMs();
+        if (now >= deadline) return false;
+        dlog.timedWait(&g_wcv, &g_wmu, @intCast(@min(deadline - now, 1000)));
+    }
+    g_wowner = owner;
+    return true;
+}
+
+pub fn unlockWrites(owner: u64) void {
+    _ = c.pthread_mutex_lock(&g_wmu);
+    defer _ = c.pthread_mutex_unlock(&g_wmu);
+    if (g_wowner == owner) {
+        g_wowner = 0;
+        _ = c.pthread_cond_broadcast(&g_wcv);
+    }
+}
+
+pub fn holdsWrites(owner: u64) bool {
+    _ = c.pthread_mutex_lock(&g_wmu);
+    defer _ = c.pthread_mutex_unlock(&g_wmu);
+    return g_wowner == owner;
+}
+
+/// Payload of a logged frame: the request's terminal tag (so a replica can check that it got
+/// the same result) and then the request payload as the client sent it.
+pub fn framePayload(a: std.mem.Allocator, tag: []const u8, req: []const u8) ![]u8 {
+    const t = tag[0..@min(tag.len, 0xffff)];
+    const out = try a.alloc(u8, 2 + t.len + req.len);
+    std.mem.writeInt(u16, out[0..2], @intCast(t.len), .little);
+    @memcpy(out[2 .. 2 + t.len], t);
+    @memcpy(out[2 + t.len ..], req);
+    return out;
+}
+
+pub fn splitFramePayload(p: []const u8) ?struct { tag: []const u8, req: []const u8 } {
+    if (p.len < 2) return null;
+    const n = std.mem.readInt(u16, p[0..2], .little);
+    if (p.len < 2 + n) return null;
+    return .{ .tag = p[2 .. 2 + n], .req = p[2 + n ..] };
+}
