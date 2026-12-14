@@ -92,6 +92,16 @@ Status: plan, revised after review. No code changed yet.
   retried. The primary's snapshots are already serialized by its database lock.
 - A reader bootstraps and resnapshots from its log source (its relay) when it has one.
 
+## Decisions made for phases 4 and 5
+
+- `duck.upstream` stays an alias of the upstream list next to `duck.log_source_conninfo`. Both
+  names work; nothing is removed, so existing configurations keep working.
+- Children are not re-pointed by the server. A reader moves through the upstream list it was
+  configured with, and that list is the failover mechanism. Automatic re-pointing would need a
+  coordinator, and none is planned.
+- Status shows the readers of one relay (one level). A full tree needs readers to report their
+  own readers upward, a protocol change; it is not planned for now.
+
 ## Status
 
 - Phase 0: done (decision).
