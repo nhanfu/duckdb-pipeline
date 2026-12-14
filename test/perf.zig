@@ -2,6 +2,7 @@ comptime {
     _ = @import("perf/copy_csv_duckdb_only_throughput.zig");
     _ = @import("perf/duck_log_commit_overhead.zig");
     _ = @import("perf/duck_replica_lag.zig");
+    _ = @import("perf/duck_replica_lag_rate.zig");
     _ = @import("perf/copy_csv_throughput.zig");
     _ = @import("perf/copy_partition_duckdb_only_throughput.zig");
     _ = @import("perf/copy_partition_replication_throughput.zig");
