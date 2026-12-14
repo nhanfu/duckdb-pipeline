@@ -37,7 +37,11 @@
 #include "optimizer/planner.h"
 #include "optimizer/prep.h"
 #include "optimizer/restrictinfo.h"
+#include "access/stratnum.h"
 #include "catalog/heap.h"
+#include "catalog/pg_am.h"
+#include "catalog/pg_type.h"
+#include "commands/defrem.h"
 #include "parser/parsetree.h"
 #include "access/table.h"
 #include "utils/rel.h"
@@ -444,6 +448,8 @@ typedef struct DuckRelScanState
 	DuckpgResult *result;
 	ListCell   *next;
 	int64		pos;			/* index of the next row in result->rows */
+	List	   *push_attnos;	/* columns compared for equality with the values below */
+	List	   *push_states;	/* the values (constants and query parameters) */
 } DuckRelScanState;
 
 static Plan *ducks_plan_path(PlannerInfo *root, RelOptInfo *rel, struct CustomPath *best_path,
@@ -527,6 +533,81 @@ duckpg_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblE
 	add_path(rel, &cp->path);
 }
 
+/* Types whose equality in DuckDB is the same as in Postgres (for deterministic collations). */
+static int
+push_family(Oid t)
+{
+	switch (t)
+	{
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+			return 1;
+		case TEXTOID:
+		case VARCHAROID:
+			return 2;
+		case BOOLOID:
+		case UUIDOID:
+		case DATEOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+		case NUMERICOID:
+			return (int) t;
+	}
+	return 0;
+}
+
+/*
+ * Whether `qual` is "column = value" where DuckDB can find the rows with that value: the
+ * column of `relid` and the value (a constant or a parameter of the query) of types that
+ * compare the same way in DuckDB, with the equality of the column type's btree family. The
+ * condition still runs in Postgres; DuckDB only leaves out rows that cannot pass it.
+ */
+static bool
+pushable_equality(Node *qual, Index relid, AttrNumber *attno, Expr **value)
+{
+	OpExpr	   *op;
+	Node	   *l,
+			   *r;
+	Var		   *var;
+	Oid			opclass;
+
+	if (!IsA(qual, OpExpr) || list_length(((OpExpr *) qual)->args) != 2)
+		return false;
+	op = (OpExpr *) qual;
+	l = linitial(op->args);
+	r = lsecond(op->args);
+	while (IsA(l, RelabelType))
+		l = (Node *) ((RelabelType *) l)->arg;
+	while (IsA(r, RelabelType))
+		r = (Node *) ((RelabelType *) r)->arg;
+	if (!IsA(l, Var))
+	{
+		Node	   *t = l;
+
+		l = r;
+		r = t;
+	}
+	if (!IsA(l, Var))
+		return false;
+	var = (Var *) l;
+	if (var->varno != relid || var->varlevelsup != 0 || var->varattno <= 0)
+		return false;
+	if (!(IsA(r, Const) || (IsA(r, Param) && ((Param *) r)->paramkind == PARAM_EXTERN)))
+		return false;
+	if (push_family(var->vartype) == 0 || push_family(var->vartype) != push_family(exprType(r)))
+		return false;
+	if (OidIsValid(op->inputcollid) && !get_collation_isdeterministic(op->inputcollid))
+		return false;
+	opclass = GetDefaultOpClass(var->vartype, BTREE_AM_OID);
+	if (!OidIsValid(opclass) ||
+		get_op_opfamily_strategy(op->opno, get_opclass_family(opclass)) != BTEqualStrategyNumber)
+		return false;
+	*attno = var->varattno;
+	*value = (Expr *) r;
+	return true;
+}
+
 static Plan *
 ducks_plan_path(PlannerInfo *root, RelOptInfo *rel, struct CustomPath *best_path,
 				List *tlist, List *clauses, List *custom_plans)
@@ -563,7 +644,25 @@ ducks_plan_path(PlannerInfo *root, RelOptInfo *rel, struct CustomPath *best_path
 	cs->scan.plan.targetlist = tlist;
 	cs->scan.plan.qual = quals;
 	cs->custom_scan_tlist = NIL;
-	cs->custom_private = list_make3(makeInteger((int) rte->relid), cols, makeInteger(flags));
+	{
+		List	   *push_attnos = NIL;
+		List	   *push_exprs = NIL;
+		ListCell   *lc;
+
+		foreach(lc, quals)
+		{
+			AttrNumber	attno;
+			Expr	   *value;
+
+			if (pushable_equality(lfirst(lc), rel->relid, &attno, &value))
+			{
+				push_attnos = lappend_int(push_attnos, attno);
+				push_exprs = lappend(push_exprs, value);
+			}
+		}
+		cs->custom_exprs = push_exprs;
+		cs->custom_private = list_make4(makeInteger((int) rte->relid), cols, makeInteger(flags), push_attnos);
+	}
 	cs->methods = &ducks_plan_methods;
 	return &cs->scan.plan;
 }
@@ -590,6 +689,44 @@ ducks_begin(CustomScanState *node, EState *estate, int eflags)
 	duckpg_reader_init(&s->reader, RelationGetDescr(node->ss.ss_currentRelation),
 					   lsecond(cs->custom_private), (s->flags & DUCKS_TARGET) != 0);
 	s->sql = psprintf("SELECT %s FROM \"r%u\"", s->reader.select_list, s->relid);
+	s->push_attnos = list_length(cs->custom_private) > 3 ? lfourth(cs->custom_private) : NIL;
+	s->push_states = ExecInitExprList(cs->custom_exprs, &node->ss.ps);
+}
+
+/* The statement that reads the rows, with the conditions DuckDB can check (see pushable_equality). */
+static char *
+ducks_sql(DuckRelScanState *s)
+{
+	ExprContext *econtext = s->css.ss.ps.ps_ExprContext;
+	CustomScan *cs = (CustomScan *) s->css.ss.ps.plan;
+	StringInfoData buf;
+	ListCell   *la,
+			   *le,
+			   *lx;
+	bool		first = true;
+
+	if (s->push_attnos == NIL)
+		return s->sql;
+	initStringInfo(&buf);
+	appendStringInfoString(&buf, s->sql);
+	forthree(la, s->push_attnos, le, s->push_states, lx, cs->custom_exprs)
+	{
+		Expr	   *e = lfirst(lx);
+		bool		isnull;
+		Datum		v = ExecEvalExprSwitchContext(lfirst(le), econtext, &isnull);
+		char	   *lit;
+
+		/* Equality with NULL is never true. */
+		if (isnull)
+			lit = "NULL";
+		else if (exprType((Node *) e) == NUMERICOID && duckpg_value_scale(NUMERICOID, v, false) > 18)
+			continue;
+		else if ((lit = duckpg_literal(exprType((Node *) e), exprTypmod((Node *) e), v, false)) == NULL)
+			continue;
+		appendStringInfo(&buf, " %s \"a%d\" = %s", first ? "WHERE" : "AND", lfirst_int(la), lit);
+		first = false;
+	}
+	return buf.data;
 }
 
 static void
@@ -612,7 +749,7 @@ ducks_next(ScanState *ss)
 	if (s->result == NULL)
 	{
 		old = MemoryContextSwitchTo(s->css.ss.ps.state->es_query_cxt);
-		s->result = duckpg_conn_exec(duckpg_session(), s->sql);
+		s->result = duckpg_conn_exec(duckpg_session(), ducks_sql(s));
 		s->next = list_head(s->result->rows);
 		s->pos = 0;
 		MemoryContextSwitchTo(old);

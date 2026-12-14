@@ -22,6 +22,9 @@ extern void duckpg_db_dir(Oid dboid, char *out, size_t n);
 /* The start of the worker that serves `dboid` (changes each time it starts), or 0. */
 extern uint64 duckpg_worker_generation(Oid dboid);
 
+/* DuckDB gives rows that the current transaction inserted rowids from here on. */
+#define DUCKPG_LOCAL_ROWID_START INT64CONST(36028797018960000)
+
 /* endpoint.c: a client of a worker's SQL endpoint */
 typedef struct DuckpgResult
 {
@@ -145,15 +148,42 @@ extern bool duckpg_lock_row(Relation rel, int mode, uint64 key, bool nowait, boo
  * another transaction changed or deleted it since. Rows this transaction wrote pass.
  */
 extern void duckpg_check_row_current(Relation rel, DuckpgReader *reader, char **row, Datum *values,
-									 bool *isnull, int64 rowid, uint64 key);
+									 bool *isnull, int64 rowid, uint64 key, bool locking);
 /* Locks and checks a row that an UPDATE (or ON CONFLICT DO UPDATE) or DELETE changes. */
 extern void duckpg_lock_changed_row(Relation rel, int mode, DuckpgReader *reader, char **row,
 									Datum *values, bool *isnull, int64 rowid);
 /* Notes that this transaction wrote the row `key` of `relid`. */
 extern void duckpg_note_row_written(Oid relid, uint64 key);
+/* Whether this transaction wrote (changed or deleted) the committed row `key` of `relid`. */
+extern bool duckpg_row_written(Oid relid, uint64 key);
+/* A connection outside any transaction: each statement sees the last commits. */
+extern DuckpgConn *duckpg_fresh_conn(void);
 /* Whether the DuckDB transaction must start again before a statement (READ COMMITTED). */
 extern void duckpg_statement_start(void);
 /* True when this transaction changed the shape of `relid` in DuckDB (schema.c). */
 extern bool duckpg_table_reshaped(Oid relid);
+
+/* constraint.c: unique, exclusion and foreign key constraints of compat tables */
+typedef struct DuckpgChecks DuckpgChecks;
+struct EState;
+struct TupleTableSlot;
+extern void duckpg_constraint_init(void);
+extern void duckpg_constraint_before_utility(Node *parsetree);
+extern void duckpg_constraint_after_utility(Node *parsetree);
+extern void duckpg_constraint_utility_failed(void);
+/*
+ * Starts the checks of the rows a statement (run with `estate`) writes to `rel`. `flush`
+ * sends the rows it holds back to DuckDB (and calls duckpg_checks_flushed).
+ */
+extern DuckpgChecks *duckpg_checks_begin(Relation rel, struct EState *estate, void (*flush) (void *arg), void *arg);
+extern void duckpg_checks_end(DuckpgChecks *c);
+extern void duckpg_checks_flushed(DuckpgChecks *c);
+extern void duckpg_checks_new_row(DuckpgChecks *c, struct TupleTableSlot *slot, struct TupleTableSlot *old,
+								  int64 self, bool old_own, bool batched);
+extern void duckpg_checks_old_row(DuckpgChecks *c, struct TupleTableSlot *old, struct TupleTableSlot *new_row,
+								  bool batched);
+extern int	duckpg_checks_conflict(DuckpgChecks *c, List *arbiters, struct TupleTableSlot *slot, int64 *rowid);
+/* Fires what the statement that ran with `estate` left to its end (foreign keys, ...). */
+extern void duckpg_checks_fire(void *estate);
 
 #endif

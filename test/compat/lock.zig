@@ -15,7 +15,7 @@ const plain = "plain_pg";
 /// The script takes the database name. `open X` starts session X (a psql reading a fifo),
 /// `send X sql` gives it a statement and waits until it ran, `start X sql` gives it a statement
 /// that will wait for a lock and waits until it waits, `show X` prints what it printed.
-const script_head =
+pub const script_head =
     \\#!/bin/bash
     \\set -u
     \\DB=$1

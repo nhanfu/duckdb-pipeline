@@ -57,8 +57,7 @@
 #include "utils/rel.h"
 #include "utils/relcache.h"
 
-/* DuckDB gives rows that the current transaction inserted rowids from here on. */
-#define LOCAL_ROWID_START INT64CONST(36028797018960000)
+#define LOCAL_ROWID_START DUCKPG_LOCAL_ROWID_START
 
 #define DUCKPG_CONNECT_WAIT_MS 30000
 
@@ -184,8 +183,8 @@ duckpg_note_row_written(Oid relid, uint64 key)
 		o->subid = GetCurrentSubTransactionId();
 }
 
-static bool
-row_written(Oid relid, uint64 key)
+bool
+duckpg_row_written(Oid relid, uint64 key)
 {
 	OwnRow		k;
 
@@ -344,8 +343,8 @@ duckpg_lock_row(Relation rel, int mode, uint64 key, bool nowait, bool skip)
 static DuckpgConn fresh = {-1, InvalidOid};
 
 /* A connection outside any transaction: each statement sees the last commits. */
-static DuckpgConn *
-fresh_conn(void)
+DuckpgConn *
+duckpg_fresh_conn(void)
 {
 	if (fresh.fd >= 0 && fresh.dboid == MyDatabaseId)
 		return &fresh;
@@ -369,7 +368,7 @@ serialization_failure(Relation rel, bool deleted)
 
 void
 duckpg_check_row_current(Relation rel, DuckpgReader *reader, char **row, Datum *values, bool *isnull,
-						 int64 rowid, uint64 key)
+						 int64 rowid, uint64 key, bool locking)
 {
 	Oid			relid = RelationGetRelid(rel);
 	Bitmapset  *pk;
@@ -380,7 +379,7 @@ duckpg_check_row_current(Relation rel, DuckpgReader *reader, char **row, Datum *
 	int			k = -1;
 	int			i;
 
-	if (rowid >= LOCAL_ROWID_START || row_written(relid, key) || duckpg_table_reshaped(relid))
+	if (rowid >= LOCAL_ROWID_START || duckpg_row_written(relid, key) || duckpg_table_reshaped(relid))
 		return;
 	pk = RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_PRIMARY_KEY);
 	initStringInfo(&sql);
@@ -403,9 +402,10 @@ duckpg_check_row_current(Relation rel, DuckpgReader *reader, char **row, Datum *
 			first = false;
 		}
 	}
-	res = duckpg_conn_exec(fresh_conn(), sql.data);
+	res = duckpg_conn_exec(duckpg_fresh_conn(), sql.data);
+	/* SELECT ... FOR UPDATE says "update" for a deleted row too, as Postgres does. */
 	if (res->rows == NIL)
-		serialization_failure(rel, true);
+		serialization_failure(rel, !locking);
 	cur = linitial(res->rows);
 	for (i = 0; i < reader->ncols; i++)
 	{
@@ -425,7 +425,7 @@ duckpg_lock_changed_row(Relation rel, int mode, DuckpgReader *reader, char **row
 		return;
 	key = duckpg_row_key(rel, values, isnull, rowid);
 	(void) duckpg_lock_row(rel, mode, key, false, false);
-	duckpg_check_row_current(rel, reader, row, values, isnull, rowid, key);
+	duckpg_check_row_current(rel, reader, row, values, isnull, rowid, key, false);
 	duckpg_note_row_written(RelationGetRelid(rel), key);
 }
 
@@ -567,7 +567,7 @@ dlr_exec(CustomScanState *node)
 				locked = false;
 				break;
 			}
-			duckpg_check_row_current(m->rel, duckpg_target_reader(m->scan), row, values, isnull, rowid, key);
+			duckpg_check_row_current(m->rel, duckpg_target_reader(m->scan), row, values, isnull, rowid, key, true);
 		}
 		MemoryContextSwitchTo(old);
 		if (locked)

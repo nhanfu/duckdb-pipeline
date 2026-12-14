@@ -776,6 +776,7 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 		truncate_targets = duckpg_truncate_targets((TruncateStmt *) parsetree);
 
 	duckpg_schema_before_utility(parsetree);
+	duckpg_constraint_before_utility(parsetree);
 	PG_TRY();
 	{
 		if (prev_ProcessUtility)
@@ -785,6 +786,7 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	}
 	PG_CATCH();
 	{
+		duckpg_constraint_utility_failed();
 		duckpg_schema_utility_failed();
 		if (copy_dir != NULL)
 			(void) rmtree(copy_dir, true);
@@ -792,6 +794,7 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	}
 	PG_END_TRY();
 	duckpg_schema_after_utility();
+	duckpg_constraint_after_utility(parsetree);
 	if (truncate_targets != NIL)
 		duckpg_truncate(truncate_targets);
 
@@ -846,6 +849,8 @@ _PG_init(void)
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = duckpg_ProcessUtility;
 	duckpg_schema_init();
+	/* Registered after schema.c, so deferred checks run before its callback commits DuckDB. */
+	duckpg_constraint_init();
 
 	memset(&w, 0, sizeof w);
 	snprintf(w.bgw_name, BGW_MAXLEN, "duckpg launcher");

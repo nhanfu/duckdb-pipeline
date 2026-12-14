@@ -5,4 +5,5 @@ test {
     _ = @import("compat/write.zig");
     _ = @import("compat/lock.zig");
     _ = @import("compat/savepoint.zig");
+    _ = @import("compat/constraint.zig");
 }

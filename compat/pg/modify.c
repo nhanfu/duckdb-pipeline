@@ -40,6 +40,7 @@
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_type.h"
 #include "commands/copy.h"
+#include "commands/copyfrom_internal.h"
 #include "commands/explain.h"
 #include "commands/trigger.h"
 #include "catalog/pg_trigger.h"
@@ -176,6 +177,7 @@ typedef struct Batch
 	int			prefix;			/* length of the text before the first row */
 	int			rows;
 	bool		delete;
+	DuckpgChecks *checks;		/* told when the rows are sent */
 } Batch;
 
 static void
@@ -200,6 +202,7 @@ batch_init_insert(Batch *b, Relation rel)
 	b->prefix = b->sql.len;
 	b->rows = 0;
 	b->delete = false;
+	b->checks = NULL;
 }
 
 static void
@@ -210,6 +213,7 @@ batch_init_delete(Batch *b, Relation rel)
 	b->prefix = b->sql.len;
 	b->rows = 0;
 	b->delete = true;
+	b->checks = NULL;
 }
 
 static void
@@ -223,6 +227,13 @@ batch_flush(Batch *b)
 	b->sql.len = b->prefix;
 	b->sql.data[b->prefix] = '\0';
 	b->rows = 0;
+	duckpg_checks_flushed(b->checks);
+}
+
+static void
+batch_flush_cb(void *arg)
+{
+	batch_flush((Batch *) arg);
 }
 
 static void
@@ -287,14 +298,6 @@ rowid_has(HTAB *set, int64 rowid)
 
 /* ---------------------------------------------------------------- the DuckModify node */
 
-typedef struct Arbiter
-{
-	Relation	index;
-	IndexInfo  *info;
-	ExprState  *pred;
-	FmgrInfo   *eq;				/* equality of each key column */
-} Arbiter;
-
 typedef struct DuckModifyState
 {
 	CustomScanState css;
@@ -317,8 +320,8 @@ typedef struct DuckModifyState
 	bool		batching;
 	HTAB	   *changed;		/* rowids changed by this statement */
 	bool		done;
+	DuckpgChecks *checks;
 	/* ON CONFLICT */
-	List	   *arbiters;
 	DuckpgReader reader;		/* every column and the rowid */
 	TupleTableSlot *existing;
 	ProjectionInfo *oc_proj;
@@ -442,55 +445,6 @@ dmod_create_state(CustomScan *cscan)
 }
 
 static void
-init_arbiters(DuckModifyState *s, EState *estate)
-{
-	List	   *oids = s->mt->arbiterIndexes;
-	ListCell   *lc;
-
-	/* Without a conflict target, DO NOTHING checks every unique index. */
-	if (oids == NIL)
-	{
-		List	   *all = RelationGetIndexList(s->rel);
-
-		foreach(lc, all)
-		{
-			Relation	ind = index_open(lfirst_oid(lc), AccessShareLock);
-
-			if (ind->rd_index->indisunique && ind->rd_index->indimmediate)
-				oids = lappend_oid(oids, lfirst_oid(lc));
-			index_close(ind, AccessShareLock);
-		}
-	}
-	foreach(lc, oids)
-	{
-		Arbiter    *a = palloc0(sizeof(Arbiter));
-		int			k;
-
-		a->index = index_open(lfirst_oid(lc), RowExclusiveLock);
-		a->info = BuildIndexInfo(a->index);
-		if (a->info->ii_ExclusionOps != NULL)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("duckpg: ON CONFLICT on exclusion constraint \"%s\" is not supported",
-							RelationGetRelationName(a->index))));
-		if (a->info->ii_Predicate != NIL)
-			a->pred = ExecPrepareQual(a->info->ii_Predicate, estate);
-		a->eq = palloc0(sizeof(FmgrInfo) * a->info->ii_NumIndexKeyAttrs);
-		for (k = 0; k < a->info->ii_NumIndexKeyAttrs; k++)
-		{
-			Oid			opcintype = a->index->rd_opcintype[k];
-			Oid			op = get_opfamily_member(a->index->rd_opfamily[k], opcintype, opcintype, BTEqualStrategyNumber);
-
-			if (!OidIsValid(op))
-				elog(ERROR, "duckpg: no equality operator for column %d of index \"%s\"", k + 1,
-					 RelationGetRelationName(a->index));
-			fmgr_info(get_opcode(op), &a->eq[k]);
-		}
-		s->arbiters = lappend(s->arbiters, a);
-	}
-}
-
-static void
 dmod_begin(CustomScanState *node, EState *estate, int eflags)
 {
 	DuckModifyState *s = (DuckModifyState *) node;
@@ -508,6 +462,8 @@ dmod_begin(CustomScanState *node, EState *estate, int eflags)
 		duckpg_note_write(RelationGetRelid(s->rel));
 	s->rri = makeNode(ResultRelInfo);
 	InitResultRelInfo(s->rri, s->rel, s->rti, NULL, estate->es_instrument);
+	if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
+		s->checks = duckpg_checks_begin(s->rel, estate, batch_flush_cb, &s->batch);
 
 	s->child = ExecInitNode(subplan, estate, eflags);
 	node->ss.ps.lefttree = s->child;
@@ -542,7 +498,6 @@ dmod_begin(CustomScanState *node, EState *estate, int eflags)
 
 	if (s->op == CMD_INSERT && mt->onConflictAction != ONCONFLICT_NONE)
 	{
-		init_arbiters(s, estate);
 		duckpg_reader_init(&s->reader, desc, NIL, true);
 		s->existing = ExecInitExtraTupleSlot(estate, desc, &TTSOpsVirtual);
 		if (mt->onConflictAction == ONCONFLICT_UPDATE)
@@ -565,11 +520,13 @@ dmod_begin(CustomScanState *node, EState *estate, int eflags)
 	else if (s->op == CMD_INSERT)
 	{
 		batch_init_insert(&s->batch, s->rel);
+		s->batch.checks = s->checks;
 		s->batching = true;
 	}
 	if (s->op == CMD_DELETE)
 	{
 		batch_init_delete(&s->batch, s->rel);
+		s->batch.checks = s->checks;
 		s->batching = true;
 	}
 
@@ -608,102 +565,6 @@ complete_and_check(DuckModifyState *s, EState *estate, TupleTableSlot *slot, Cmd
 	slot_getallattrs(slot);
 }
 
-static bool
-pushable_key_type(Oid t)
-{
-	switch (t)
-	{
-		case INT2OID:
-		case INT4OID:
-		case INT8OID:
-		case TEXTOID:
-		case VARCHAROID:
-		case BOOLOID:
-		case UUIDOID:
-		case DATEOID:
-		case TIMESTAMPOID:
-		case TIMESTAMPTZOID:
-		case NUMERICOID:
-			return true;
-	}
-	return false;
-}
-
-/* Fills s->existing with a row that conflicts with s->new_slot in an arbiter index. */
-static bool
-find_conflict(DuckModifyState *s, EState *estate, int64 *rowid)
-{
-	TupleDesc	desc = RelationGetDescr(s->rel);
-	ExprContext *econtext = GetPerTupleExprContext(estate);
-	ListCell   *lc;
-
-	foreach(lc, s->arbiters)
-	{
-		Arbiter    *a = lfirst(lc);
-		IndexInfo  *ii = a->info;
-		Datum		key[INDEX_MAX_KEYS];
-		bool		keynull[INDEX_MAX_KEYS];
-		Datum		other[INDEX_MAX_KEYS];
-		bool		othernull[INDEX_MAX_KEYS];
-		StringInfoData where;
-		DuckpgResult *r;
-		ListCell   *rc;
-		bool		skip = false;
-		int			k;
-
-		econtext->ecxt_scantuple = s->new_slot;
-		if (a->pred && !ExecQual(a->pred, econtext))
-			continue;
-		FormIndexDatum(ii, s->new_slot, estate, key, keynull);
-		initStringInfo(&where);
-		appendStringInfoString(&where, "true");
-		for (k = 0; k < ii->ii_NumIndexKeyAttrs; k++)
-		{
-			AttrNumber	attno = ii->ii_IndexAttrNumbers[k];
-
-			if (keynull[k] && !ii->ii_NullsNotDistinct)
-				skip = true;
-			if (attno <= 0)
-				continue;
-			if (keynull[k])
-				appendStringInfo(&where, " AND \"a%d\" IS NULL", attno);
-			else if (pushable_key_type(TupleDescAttr(desc, attno - 1)->atttypid))
-				appendStringInfo(&where, " AND \"a%d\" = %s", attno,
-								 duckpg_value_sql(TupleDescAttr(desc, attno - 1), key[k], false));
-		}
-		if (skip)
-			continue;
-		r = duckpg_conn_exec(duckpg_session(), psprintf("SELECT %s FROM \"r%u\" WHERE %s", s->reader.select_list,
-														RelationGetRelid(s->rel), where.data));
-		foreach(rc, r->rows)
-		{
-			bool		same = true;
-
-			ExecClearTuple(s->existing);
-			duckpg_reader_values(&s->reader, lfirst(rc), s->existing->tts_values, s->existing->tts_isnull,
-								 desc->natts, rowid);
-			ExecStoreVirtualTuple(s->existing);
-			econtext->ecxt_scantuple = s->existing;
-			if (a->pred && !ExecQual(a->pred, econtext))
-				continue;
-			FormIndexDatum(ii, s->existing, estate, other, othernull);
-			for (k = 0; k < ii->ii_NumIndexKeyAttrs && same; k++)
-			{
-				if (keynull[k] || othernull[k])
-					same = keynull[k] && othernull[k];
-				else
-					same = DatumGetBool(FunctionCall2Coll(&a->eq[k], a->index->rd_indcollation[k], key[k], other[k]));
-			}
-			if (same)
-			{
-				s->existing_raw = lfirst(rc);
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
 /* UPDATE of the row `rowid` to s->new_slot: the columns in `cols` and the generated ones. */
 static void
 update_row(DuckModifyState *s, int64 rowid, List *cols)
@@ -730,6 +591,14 @@ update_row(DuckModifyState *s, int64 rowid, List *cols)
 	}
 	appendStringInfo(&sql, " WHERE rowid = " INT64_FORMAT, rowid);
 	(void) duckpg_conn_exec(duckpg_session(), sql.data);
+}
+
+/* Whether this transaction made the version of the row `rowid` that `slot` holds. */
+static bool
+row_own(DuckModifyState *s, TupleTableSlot *slot, int64 rowid)
+{
+	return rowid >= DUCKPG_LOCAL_ROWID_START ||
+		duckpg_row_written(RelationGetRelid(s->rel), duckpg_row_key(s->rel, slot->tts_values, slot->tts_isnull, rowid));
 }
 
 /*
@@ -770,19 +639,47 @@ insert_on_conflict(DuckModifyState *s, EState *estate, TupleTableSlot *plan_slot
 {
 	ExprContext *econtext = s->css.ss.ps.ps_ExprContext;
 	TupleDesc	desc = RelationGetDescr(s->rel);
-	int64		rowid;
+	int64		rowid = -1;
+	bool		own;
+	int			found = duckpg_checks_conflict(s->checks, s->mt->arbiterIndexes, s->new_slot, &rowid);
 
-	if (!find_conflict(s, estate, &rowid))
+	if (found == 0)
 	{
 		Batch		one;
 
+		duckpg_checks_new_row(s->checks, s->new_slot, NULL, -1, false, false);
 		batch_init_insert(&one, s->rel);
 		batch_add_row(&one, desc, s->new_slot->tts_values, s->new_slot->tts_isnull);
 		batch_flush(&one);
 		return true;
 	}
+	/*
+	 * A row that only a transaction committed since this one's snapshot made: Postgres skips
+	 * it under READ COMMITTED (DO NOTHING) and cannot serialize otherwise.
+	 */
+	if (found == 2)
+	{
+		if (s->mt->onConflictAction == ONCONFLICT_NOTHING && !IsolationUsesXactSnapshot())
+			return false;
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("could not serialize access due to concurrent update")));
+	}
 	if (s->mt->onConflictAction == ONCONFLICT_NOTHING)
 		return false;
+	{
+		DuckpgResult *r = duckpg_conn_exec(duckpg_session(),
+										   psprintf("SELECT %s FROM \"r%u\" WHERE rowid = " INT64_FORMAT,
+													s->reader.select_list, RelationGetRelid(s->rel), rowid));
+
+		if (r->rows == NIL)
+			elog(ERROR, "duckpg: the row in conflict went away");
+		s->existing_raw = linitial(r->rows);
+		ExecClearTuple(s->existing);
+		duckpg_reader_values(&s->reader, s->existing_raw, s->existing->tts_values, s->existing->tts_isnull,
+							 desc->natts, &rowid);
+		ExecStoreVirtualTuple(s->existing);
+	}
 
 	if (rowid >= s->first_new_rowid || rowid_has(s->changed, rowid))
 		ereport(ERROR,
@@ -797,6 +694,7 @@ insert_on_conflict(DuckModifyState *s, EState *estate, TupleTableSlot *plan_slot
 		foreach(lc, s->mt->onConflictCols)
 			if (bms_is_member(lfirst_int(lc) - FirstLowInvalidHeapAttributeNumber, s->keycols))
 				mode = LockTupleExclusive;
+		own = row_own(s, s->existing, rowid);
 		duckpg_lock_changed_row(s->rel, mode, &s->reader, s->existing_raw, s->existing->tts_values,
 								s->existing->tts_isnull, rowid);
 	}
@@ -813,6 +711,8 @@ insert_on_conflict(DuckModifyState *s, EState *estate, TupleTableSlot *plan_slot
 	ExecStoreVirtualTuple(s->new_slot);
 	complete_and_check(s, estate, s->new_slot, CMD_UPDATE);
 	(void) rowid_add(s->changed, rowid);
+	duckpg_checks_old_row(s->checks, s->existing, s->new_slot, false);
+	duckpg_checks_new_row(s->checks, s->new_slot, s->existing, rowid, own, false);
 	update_row(s, rowid, s->mt->onConflictCols);
 	return true;
 }
@@ -848,10 +748,11 @@ dmod_exec(CustomScanState *node)
 		{
 			insert_row(s, plan_slot);
 			complete_and_check(s, estate, s->new_slot, CMD_INSERT);
-			if (s->arbiters != NIL || s->mt->onConflictAction != ONCONFLICT_NONE)
+			if (s->mt->onConflictAction != ONCONFLICT_NONE)
 				written = insert_on_conflict(s, estate, plan_slot);
 			else
 			{
+				duckpg_checks_new_row(s->checks, s->new_slot, NULL, -1, false, true);
 				batch_add_row(&s->batch, desc, s->new_slot->tts_values, s->new_slot->tts_isnull);
 				written = true;
 			}
@@ -879,6 +780,7 @@ dmod_exec(CustomScanState *node)
 				{
 					duckpg_lock_changed_row(s->rel, LockTupleExclusive, duckpg_target_reader(s->target), raw,
 											s->old_slot->tts_values, s->old_slot->tts_isnull, rowid);
+					duckpg_checks_old_row(s->checks, s->old_slot, NULL, true);
 					batch_add_rowid(&s->batch, rowid);
 					ret_row = s->old_slot;
 				}
@@ -901,7 +803,11 @@ dmod_exec(CustomScanState *node)
 					}
 					ExecStoreVirtualTuple(s->new_slot);
 					complete_and_check(s, estate, s->new_slot, CMD_UPDATE);
+					bool		own = row_own(s, s->old_slot, rowid);
+
 					lock_updated_row(s, raw, rowid);
+					duckpg_checks_old_row(s->checks, s->old_slot, s->new_slot, false);
+					duckpg_checks_new_row(s->checks, s->new_slot, s->old_slot, rowid, own, false);
 					update_row(s, rowid, s->update_cols);
 					ret_row = s->new_slot;
 				}
@@ -929,10 +835,9 @@ static void
 dmod_end(CustomScanState *node)
 {
 	DuckModifyState *s = (DuckModifyState *) node;
-	ListCell   *lc;
 
-	foreach(lc, s->arbiters)
-		index_close(((Arbiter *) lfirst(lc))->index, NoLock);
+	duckpg_checks_end(s->checks);
+	s->checks = NULL;
 	ExecEndNode(s->child);
 }
 
@@ -971,6 +876,7 @@ duckpg_copy_from(ParseState *pstate, CopyStmt *stmt, uint64 *processed)
 	ExprContext *econtext;
 	Batch		batch;
 	ErrorContextCallback errcallback;
+	DuckpgChecks *checks;
 	Bitmapset  *generated = NULL;
 	uint64		n = 0;
 	Oid			relid;
@@ -1018,6 +924,8 @@ duckpg_copy_from(ParseState *pstate, CopyStmt *stmt, uint64 *processed)
 
 	cstate = BeginCopyFrom(pstate, rel, NULL, NULL, false, NULL, stmt->attlist, stmt->options);
 	batch_init_insert(&batch, rel);
+	checks = duckpg_checks_begin(rel, estate, batch_flush_cb, &batch);
+	batch.checks = checks;
 	/* Errors name the line of the input, as in Postgres. */
 	errcallback.callback = CopyFromErrorCallback;
 	errcallback.arg = (void *) cstate;
@@ -1036,11 +944,18 @@ duckpg_copy_from(ParseState *pstate, CopyStmt *stmt, uint64 *processed)
 		if (desc->constr)
 			ExecConstraints(rri, slot, estate);
 		slot_getallattrs(slot);
+		/* Postgres finds a duplicate key when it writes the row: the error names the line only. */
+		cstate->line_buf_valid = false;
+		duckpg_checks_new_row(checks, slot, NULL, -1, false, true);
+		cstate->line_buf_valid = true;
 		batch_add_row(&batch, desc, slot->tts_values, slot->tts_isnull);
 		n++;
 	}
 	error_context_stack = errcallback.previous;
 	batch_flush(&batch);
+	duckpg_checks_end(checks);
+	/* Foreign keys are checked after the last row, as Postgres's triggers are. */
+	duckpg_checks_fire(estate);
 	EndCopyFrom(cstate);
 	ExecResetTupleTable(estate->es_tupleTable, false);
 	FreeExecutorState(estate);
