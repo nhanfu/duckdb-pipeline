@@ -133,9 +133,12 @@ Status: plan, revised after review. No code changed yet.
   gives 2000 rows; a sync against a real primary reaches log position 1086, and its checksum
   matches a reader copied from the same data. Sync keeps a state file (`<data>.node`) with a
   clean or dirty position, resumes from it, and refuses a dirty state or a data file without
-  state. Not done: snapshot bootstrap (sync needs the log from position 0), the read endpoint, TLS,
-  client authentication, and the token file check. Resume with new primary writes is not yet
-  tested.
+  state. A new node bootstraps from the upstream's snapshot (`src/snapshot.zig`, the same calls as
+  the replica), then replays from the snapshot's position. The primary's DuckDB file is encrypted
+  with the database key, so the node attaches it with `ENCRYPTION_KEY`, as the primary does. Checked:
+  a new node from a real primary reaches 2000 rows with the same checksum, and a rerun resumes.
+  Not done: the read endpoint, TLS, client authentication, the token file check, and the read-key
+  role. Resume with new primary writes is not yet tested.
 
 ## Decisions needed (old list, kept for reference)
 

@@ -25,15 +25,32 @@ pub const Replay = struct {
     sessions: std.AutoHashMap(u64, c.duckdb_connection),
     open_txn: std.AutoHashMap(u64, void),
 
-    pub fn open(path: [:0]const u8) Error!Replay {
+    /// Opens the data file the way the primary does: an in-memory database that attaches the
+    /// file with its key. The file is DuckDB-encrypted, so a plain open cannot read it.
+    pub fn open(path: [:0]const u8, key_hex: []const u8) Error!Replay {
         var db: c.duckdb_database = undefined;
-        if (c.duckdb_open(path.ptr, &db) != c.DuckDBSuccess) return error.OpenFailed;
-        return .{
+        if (c.duckdb_open(":memory:", &db) != c.DuckDBSuccess) return error.OpenFailed;
+        var rp: Replay = .{
             .db = db,
             .sessions = std.AutoHashMap(u64, c.duckdb_connection).init(gpa),
             .open_txn = std.AutoHashMap(u64, void).init(gpa),
         };
+        errdefer rp.close();
+        const attach = std.fmt.allocPrintSentinel(gpa, "ATTACH '{s}' AS {s} (ENCRYPTION_KEY '{s}')", .{ path, file_alias, key_hex }, 0) catch return error.OutOfMemory;
+        defer {
+            std.crypto.secureZero(u8, attach);
+            gpa.free(attach);
+        }
+        var conn: c.duckdb_connection = undefined;
+        if (c.duckdb_connect(rp.db, &conn) != c.DuckDBSuccess) return error.OpenFailed;
+        defer closeConn(conn);
+        var r: c.duckdb_result = undefined;
+        defer c.duckdb_destroy_result(&r);
+        if (c.duckdb_query(conn, attach.ptr, &r) != c.DuckDBSuccess) return error.OpenFailed;
+        return rp;
     }
+
+    const file_alias = "duckfile";
 
     pub fn close(self: *Replay) void {
         var it = self.sessions.valueIterator();
@@ -112,11 +129,17 @@ pub const Replay = struct {
         var conn: c.duckdb_connection = undefined;
         if (c.duckdb_connect(self.db, &conn) != c.DuckDBSuccess) return error.ReplayFailed;
         self.sessions.put(session, conn) catch return error.OutOfMemory;
+        try self.exec(conn, "USE " ++ file_alias);
         return conn;
     }
 
     fn run(self: *Replay, session: u64, sql: []const u8) Error!void {
         const conn = try self.connFor(session);
+        try self.exec(conn, sql);
+    }
+
+    fn exec(self: *Replay, conn: c.duckdb_connection, sql: []const u8) Error!void {
+        _ = self;
         const z = gpa.allocSentinel(u8, sql.len, 0) catch return error.OutOfMemory;
         defer gpa.free(z);
         @memcpy(z[0..sql.len], sql);
@@ -227,7 +250,8 @@ test "replays a real primary's log segment into DuckDB" {
     const aa = arena.allocator();
 
     const seg = @embedFile("fixtures/primary-kv.seg");
-    const key = record.deriveKey("0201693a7fb2bd489646bb4714306fc4f0d902d8aef85aa5706cb0782ccd5fbc").?;
+    const key_hex = "0201693a7fb2bd489646bb4714306fc4f0d902d8aef85aa5706cb0782ccd5fbc";
+    const key = record.deriveKey(key_hex).?;
     var plain: std.ArrayList(u8) = .empty;
     defer plain.deinit(a);
     var entries: std.ArrayList(Entry) = .empty;
@@ -240,15 +264,15 @@ test "replays a real primary's log segment into DuckDB" {
 
     const path = "node-replay-test.duckdb";
     _ = std.c.unlink(path);
-    var rp = try Replay.open(path);
+    var rp = try Replay.open(path, key_hex);
     defer {
         rp.close();
         _ = std.c.unlink(path);
     }
     try rp.apply(entries.items);
 
-    const n = try scalarText(rp.db, "SELECT count(*) FROM kv", aa);
+    const n = try scalarText(rp.db, "SELECT count(*) FROM duckfile.kv", aa);
     try std.testing.expectEqualStrings("2000", n);
-    const v = try scalarText(rp.db, "SELECT v FROM kv WHERE k = 1500", aa);
+    const v = try scalarText(rp.db, "SELECT v FROM duckfile.kv WHERE k = 1500", aa);
     try std.testing.expectEqualStrings("b1500", v);
 }

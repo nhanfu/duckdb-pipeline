@@ -5,7 +5,7 @@ const record = @import("record.zig");
 
 const gpa = std.heap.c_allocator;
 
-pub const Error = error{ Connect, Query, BadReply, OutOfMemory };
+pub const Error = error{ Connect, Query, BadReply, OutOfMemory, BadManifest };
 
 pub const Conn = struct {
     pg: *c.PGconn,
@@ -59,6 +59,21 @@ pub fn logRead(conn: Conn, a: std.mem.Allocator, from: u64, max: u32, name: [:0]
     const p: [*]const u8 = @ptrCast(c.PQgetvalue(res, 0, 0));
     const bytes = try copyOut(a, p[0..n]);
     return parseChunk(bytes);
+}
+
+/// Runs a query with text parameters that returns one bytea or text value and copies it out.
+pub fn queryBytes(conn: Conn, a: std.mem.Allocator, sql: [:0]const u8, params: []const [:0]const u8) Error![]u8 {
+    var ptrs: [8][*c]const u8 = undefined;
+    for (params, 0..) |p, i| ptrs[i] = p.ptr;
+    const res = c.PQexecParams(conn.pg, sql.ptr, @intCast(params.len), null, &ptrs, null, null, 1) orelse return error.Query;
+    defer c.PQclear(res);
+    if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK or c.PQntuples(res) != 1) {
+        std.debug.print("duck-node: upstream query failed: {s}", .{std.mem.span(c.PQresultErrorMessage(res))});
+        return error.Query;
+    }
+    const n: usize = @intCast(c.PQgetlength(res, 0, 0));
+    const p: [*]const u8 = @ptrCast(c.PQgetvalue(res, 0, 0));
+    return copyOut(a, p[0..n]);
 }
 
 fn copyOut(a: std.mem.Allocator, b: []const u8) Error![]u8 {

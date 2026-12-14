@@ -8,6 +8,7 @@ const config = @import("config.zig");
 const record = @import("record.zig");
 const replay = @import("replay.zig");
 const upstream = @import("upstream.zig");
+const snapshot = @import("snapshot.zig");
 
 pub const chunk_max: u32 = 4 * 1024 * 1024;
 
@@ -22,7 +23,7 @@ pub const Error = error{
     BadState,
     StateIo,
     OutOfMemory,
-} || upstream.Error || replay.Error;
+} || upstream.Error || replay.Error || snapshot.Error;
 
 fn zText(a: std.mem.Allocator, s: []const u8) ![:0]u8 {
     const z = try a.allocSentinel(u8, s.len, 0);
@@ -65,14 +66,13 @@ fn dataExists(io: std.Io, data_file: []const u8) bool {
 }
 
 /// Replays the upstream's records after the saved position into the data file and returns the
-/// new saved position. A new node (no state, no data file) starts from position 0.
+/// new saved position. A new node takes the upstream's snapshot first, then replays from the
+/// snapshot's position.
 pub fn catchUp(io: std.Io, a: std.mem.Allocator, cfg: config.Config) Error!u64 {
     if (cfg.upstream.len == 0 or cfg.data_file.len == 0) return error.MissingSetting;
     const state = try readState(io, a, cfg.data_file);
-    var start: u64 = 0;
     if (state) |s| {
         if (!s.clean) return error.StateDirty;
-        start = s.pos;
     } else if (dataExists(io, cfg.data_file)) {
         return error.DataWithoutState;
     }
@@ -82,8 +82,19 @@ pub fn catchUp(io: std.Io, a: std.mem.Allocator, cfg: config.Config) Error!u64 {
     defer conn.close();
     const key_hex = try conn.keyHex(a);
     const key = record.deriveKey(key_hex) orelse return error.BadKey;
+
+    var start: u64 = 0;
+    if (state) |s| {
+        start = s.pos;
+    } else {
+        try writeState(io, a, cfg.data_file, false, 0);
+        const man = try snapshot.fetch(conn, a, cfg.data_file);
+        start = man.lsn;
+        try writeState(io, a, cfg.data_file, true, start);
+    }
+
     const path = zText(a, cfg.data_file) catch return error.OutOfMemory;
-    var rp = try replay.Replay.open(path);
+    var rp = try replay.Replay.open(path, key_hex);
     defer rp.close();
 
     var pos: u64 = start;

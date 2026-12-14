@@ -5,6 +5,7 @@ const record = @import("record.zig");
 const replay = @import("replay.zig");
 const upstream = @import("upstream.zig");
 const sync = @import("sync.zig");
+const snapshot = @import("snapshot.zig");
 
 pub const version = "0.1.0";
 
@@ -48,4 +49,5 @@ test {
     _ = replay;
     _ = upstream;
     _ = sync;
+    _ = snapshot;
 }
