@@ -7,6 +7,7 @@ const c = @import("c");
 const os = @import("os.zig");
 const dlog = @import("dlog.zig");
 const wlog = @import("wlog.zig");
+const replog = @import("replog.zig");
 const dblock = @import("dblock.zig");
 const partmanager = @import("partmanager.zig");
 const partsink = @import("../sink/partsink.zig");
@@ -36,14 +37,16 @@ pub const Replica = struct {
     }
 };
 
-pub const max_replicas = 32;
-pub var g_replicas: [max_replicas]Replica = @splat(.{});
+/// The replicas that read from this server. Sized by duck.max_replicas when the server starts.
+pub var g_replicas: []Replica = &.{};
 pub var g_rmu: c.pthread_mutex_t = undefined;
 pub var g_rcv: c.pthread_cond_t = undefined;
 var g_rinit = false;
 
 pub fn init() void {
     if (g_rinit) return;
+    g_replicas = gpa.alloc(Replica, replog.settings.max_replicas) catch @panic("duck: out of memory for the replica table");
+    @memset(g_replicas, .{});
     _ = c.pthread_mutex_init(&g_rmu, null);
     _ = c.pthread_cond_init(&g_rcv, null);
     _ = c.pthread_mutex_init(&g_relay_mu, null);
@@ -58,7 +61,7 @@ fn noteAck(name: []const u8, flushed: u64, applied: u64) void {
     const now = msNow();
     var slot: ?*Replica = null;
     var oldest: ?*Replica = null;
-    for (&g_replicas) |*r| {
+    for (g_replicas) |*r| {
         if (r.used and std.mem.eql(u8, r.nameSlice(), name)) {
             slot = r;
             break;
@@ -99,7 +102,7 @@ pub fn waitReplicas(pos: u64, want: u32, timeout_ms: u32) void {
         const now = msNow();
         var live: u32 = 0;
         var have: u32 = 0;
-        for (&g_replicas) |*r| {
+        for (g_replicas) |*r| {
             if (!r.used or now - r.seen_ms > live_ms) continue;
             live += 1;
             if (r.flushed >= pos) have += 1;
@@ -128,7 +131,7 @@ pub fn retainFrom(end: u64, max_bytes: u64) ?u64 {
     defer _ = c.pthread_mutex_unlock(&g_rmu);
     const now = msNow();
     var low: ?u64 = null;
-    for (&g_replicas) |*r| {
+    for (g_replicas) |*r| {
         if (!r.used or now - r.seen_ms > retain_ms) continue;
         if (end -| r.flushed > max_bytes) continue;
         if (low == null or r.flushed < low.?) low = r.flushed;
@@ -557,13 +560,13 @@ fn status(fd: c_int, src: Source, a: std.mem.Allocator, send: Send) bool {
     var out: std.ArrayList(u8) = .empty;
     const end = log.flushedPos();
     _ = c.pthread_mutex_lock(&g_rmu);
-    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"last_commit\":{d},\"log_start\":{d},\"log_bytes\":{d},\"sync_replicas\":{d},\"sync_waits\":{d},\"sync_timeouts\":{d},\"replicas\":[", .{ src.history.current(), end, wlog.lastCommit(), log.firstPos(), log.sizeBytes(), @import("replog.zig").settings.sync_replicas, g_sync_waits, g_sync_timeouts }) catch {
+    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"last_commit\":{d},\"log_start\":{d},\"log_bytes\":{d},\"sync_replicas\":{d},\"sync_waits\":{d},\"sync_timeouts\":{d},\"max_replicas\":{d},\"replicas\":[", .{ src.history.current(), end, wlog.lastCommit(), log.firstPos(), log.sizeBytes(), replog.settings.sync_replicas, g_sync_waits, g_sync_timeouts, replog.settings.max_replicas }) catch {
         _ = c.pthread_mutex_unlock(&g_rmu);
         return false;
     };
     const now = msNow();
     var first = true;
-    for (&g_replicas) |*rp| {
+    for (g_replicas) |*rp| {
         if (!rp.used) continue;
         out.print(a, "{s}{{\"name\":\"", .{if (first) "" else ","}) catch break;
         for (rp.nameSlice()) |ch| {

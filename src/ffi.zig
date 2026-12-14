@@ -22,6 +22,7 @@ pub export fn duck_repl_configure(
     standby: c_int,
     primary_conninfo: ?[*:0]const u8,
     log_source_conninfo: ?[*:0]const u8,
+    max_replicas: c_int,
 ) void {
     replog.settings = .{
         .log = log != 0,
@@ -32,6 +33,7 @@ pub export fn duck_repl_configure(
         .standby = standby != 0,
         .primary_conninfo = if (primary_conninfo) |p| std.heap.c_allocator.dupe(u8, span(p)) catch "" else "",
         .log_source_conninfo = if (log_source_conninfo) |p| std.heap.c_allocator.dupe(u8, span(p)) catch "" else "",
+        .max_replicas = @intCast(std.math.clamp(max_replicas, 1, 4096)),
     };
 }
 
