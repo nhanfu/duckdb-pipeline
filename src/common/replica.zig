@@ -379,7 +379,8 @@ fn copySnapshot(db_path: []const u8, should_stop: ?*const fn () bool) !State {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const conn = connectPrimary() orelse return error.Primary;
+    // A relay that serves its log also serves its snapshots: copy from it, not from the primary.
+    const conn = (if (g_log_from_relay) connectLog() else connectPrimary()) orelse return error.Primary;
     defer c.PQfinish(conn);
     const t0 = msNow();
     var buf: std.ArrayList(u8) = .empty;
@@ -556,6 +557,10 @@ const Applier = struct {
                 if (!try self.applyOne(rec, next)) return;
                 off += @intCast(rec.h.size());
                 self.sf.st.applied = next;
+                if (replsrc.pauseRequested() and self.sessions.count() == 0) {
+                    setApplied(self.sf.st.applied);
+                    return;
+                }
             }
             setApplied(self.sf.st.applied);
         }
@@ -659,6 +664,14 @@ const ApplyThread = struct {
                 os.sleepMs(100);
                 continue;
             }
+            if (replsrc.pauseRequested() and self.ap.sessions.count() == 0) {
+                replsrc.parkApplier(.{ .applied = self.ap.sf.st.applied, .epoch = self.ap.sf.st.epoch }, &self.stop);
+                if (self.stop.load(.acquire)) {
+                    self.result.store(3, .release);
+                    return;
+                }
+                continue;
+            }
             const seen = self.ap.log.flushedPos();
             self.ap.applyAvailable() catch |e| {
                 if (e != error.Diverged) std.debug.print("duck: replica cannot apply the log: {s}\n", .{@errorName(e)});
@@ -714,8 +727,8 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         defer gpa.free(hp);
         replsrc.loadRelayHistory(dlog.History.load(hp));
     }
-    replsrc.setRelayLog(log);
-    defer replsrc.setRelayLog(null);
+    replsrc.setRelayLog(log, db_path);
+    defer replsrc.setRelayLog(null, "");
     var ap: Applier = .{
         .log = log,
         .key = key,
@@ -744,6 +757,8 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
     var relay_wait_logged = false;
     var recv_epoch = ap.sf.st.epoch;
     var at: ApplyThread = .{ .ap = &ap };
+    replsrc.setApplierRunning(true);
+    defer replsrc.setApplierRunning(false);
     const thread = try std.Thread.spawn(.{}, ApplyThread.main, .{&at});
     var joined = false;
     defer if (!joined) {

@@ -435,7 +435,7 @@ fn replRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: std.
                 return sendFrame(fd, 'B', &[_]u8{if (replica.waitApplied(seq, ms)) 1 else 0});
             },
             'G' => return sendFrame(fd, 'E', "duck.last_commit_seq() is answered by the primary; call it there after writing"),
-            'L' => return replsrc.handle(fd, sess.conn, kind, payload, a, sendFrame),
+            'L', 'S', 'T', 'U' => return replsrc.handle(fd, sess.conn, kind, payload, a, sendFrame),
             else => return sendFrame(fd, 'E', "this server is a replica; replicas copy from the primary"),
         }
     }

@@ -75,7 +75,14 @@ test "relay edge: a reader waits for a relay that has not received its snapshot 
     sleep(&p, 1000);
     _ = try p.query("INSERT INTO kv SELECT range, 'b' || range FROM range(1000, 2000)");
 
-    try s.startStandbyOnPort(&p, p.pg_port + 2, try relayConf(a, &r));
+    // The reader copies from the primary and catches up with it, then moves to the relay that
+    // has not received those records yet.
+    try s.startStandbyOnPort(&p, p.pg_port + 2, "");
+    try s.waitListening(try s.mainSock(), 600);
+    try waitSameKv(&p, &s, 120);
+    s.stop();
+    try s.appendConf(try relayConf(a, &r));
+    try s.restart();
     try s.waitListening(try s.mainSock(), 600);
     try waitLog(&s, "has not received position", 60);
 
@@ -202,7 +209,14 @@ test "relay edge: a reader logs its wait for a relay once, not on every retry" {
     sleep(&p, 1000);
     _ = try p.query("INSERT INTO kv SELECT range, 'b' || range FROM range(1000, 2000)");
 
-    try s.startStandbyOnPort(&p, p.pg_port + 2, try relayConf(a, &r));
+    // The reader copies from the primary and catches up with it, then moves to the relay that
+    // has not received those records yet.
+    try s.startStandbyOnPort(&p, p.pg_port + 2, "");
+    try s.waitListening(try s.mainSock(), 600);
+    try waitSameKv(&p, &s, 120);
+    s.stop();
+    try s.appendConf(try relayConf(a, &r));
+    try s.restart();
     try s.waitListening(try s.mainSock(), 600);
     try waitLog(&s, "has not received position", 60);
     sleep(&p, 3000);

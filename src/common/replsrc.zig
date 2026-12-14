@@ -47,6 +47,7 @@ pub fn init() void {
     _ = c.pthread_mutex_init(&g_rmu, null);
     _ = c.pthread_cond_init(&g_rcv, null);
     _ = c.pthread_mutex_init(&g_relay_mu, null);
+    _ = c.pthread_mutex_init(&g_ap_mu, null);
     g_rinit = true;
 }
 
@@ -171,13 +172,87 @@ pub const Source = struct {
 /// A replica that serves its own log to other replicas (relay). Set by the replicator while it
 /// replays; the history is the replica's copy of the primary's epoch history.
 pub var g_relay_log: ?*dlog.Log = null;
+var g_relay_db_path: []const u8 = "";
 pub var g_relay_history: dlog.History = .{};
 var g_relay_mu: c.pthread_mutex_t = undefined;
 
-pub fn setRelayLog(log: ?*dlog.Log) void {
+pub fn setRelayLog(log: ?*dlog.Log, db_path: []const u8) void {
     _ = c.pthread_mutex_lock(&g_relay_mu);
     defer _ = c.pthread_mutex_unlock(&g_relay_mu);
     g_relay_log = log;
+    g_relay_db_path = db_path;
+}
+
+/// The applier of a replica runs in its own thread. A relay copies a snapshot of its files only
+/// while that thread is parked between two transactions, so the files are consistent with the
+/// applied position it reports.
+pub const Parked = struct { applied: u64 = 0, epoch: u64 = 0 };
+var g_ap_mu: c.pthread_mutex_t = undefined;
+var g_ap_running = false;
+var g_ap_req = false;
+var g_ap_parked = false;
+var g_ap_at: Parked = .{};
+
+pub fn setApplierRunning(on: bool) void {
+    _ = c.pthread_mutex_lock(&g_ap_mu);
+    defer _ = c.pthread_mutex_unlock(&g_ap_mu);
+    g_ap_running = on;
+    if (!on) g_ap_req = false;
+}
+
+pub fn pauseRequested() bool {
+    _ = c.pthread_mutex_lock(&g_ap_mu);
+    defer _ = c.pthread_mutex_unlock(&g_ap_mu);
+    return g_ap_req;
+}
+
+/// Called by the applier thread when a pause is requested and no transaction is open.
+/// Returns once the pause is released (or the worker stops).
+pub fn parkApplier(at: Parked, stop: *const std.atomic.Value(bool)) void {
+    _ = c.pthread_mutex_lock(&g_ap_mu);
+    g_ap_at = at;
+    g_ap_parked = true;
+    while (g_ap_req and !stop.load(.acquire)) {
+        _ = c.pthread_mutex_unlock(&g_ap_mu);
+        os.sleepMs(10);
+        _ = c.pthread_mutex_lock(&g_ap_mu);
+    }
+    g_ap_parked = false;
+    _ = c.pthread_mutex_unlock(&g_ap_mu);
+}
+
+/// Asks the applier to park. Null when it does not park within `timeout_ms`, when it is not
+/// running, or when another pause (another snapshot of this relay) is already in place. The
+/// last case is the limit on concurrent snapshots from one relay: one at a time.
+pub fn pauseApplier(timeout_ms: u32) ?Parked {
+    _ = c.pthread_mutex_lock(&g_ap_mu);
+    if (!g_ap_running or g_ap_req) {
+        _ = c.pthread_mutex_unlock(&g_ap_mu);
+        return null;
+    }
+    g_ap_req = true;
+    _ = c.pthread_mutex_unlock(&g_ap_mu);
+    var waited: u32 = 0;
+    while (waited < timeout_ms) : (waited += 10) {
+        os.sleepMs(10);
+        _ = c.pthread_mutex_lock(&g_ap_mu);
+        if (g_ap_parked) {
+            const at = g_ap_at;
+            _ = c.pthread_mutex_unlock(&g_ap_mu);
+            return at;
+        }
+        _ = c.pthread_mutex_unlock(&g_ap_mu);
+    }
+    _ = c.pthread_mutex_lock(&g_ap_mu);
+    g_ap_req = false;
+    _ = c.pthread_mutex_unlock(&g_ap_mu);
+    return null;
+}
+
+pub fn resumeApplier() void {
+    _ = c.pthread_mutex_lock(&g_ap_mu);
+    defer _ = c.pthread_mutex_unlock(&g_ap_mu);
+    g_ap_req = false;
 }
 
 pub fn loadRelayHistory(h: dlog.History) void {
@@ -196,8 +271,9 @@ pub fn source() ?Source {
     if (wlog.g_log) |log| return .{ .log = log, .history = &wlog.g_history, .db_path = wlog.g_db_path };
     _ = c.pthread_mutex_lock(&g_relay_mu);
     const log = g_relay_log;
+    const db_path = g_relay_db_path;
     _ = c.pthread_mutex_unlock(&g_relay_mu);
-    return .{ .log = log orelse return null, .history = &g_relay_history, .db_path = "", .mu = &g_relay_mu, .relay = true };
+    return .{ .log = log orelse return null, .history = &g_relay_history, .db_path = db_path, .mu = &g_relay_mu, .relay = true };
 }
 
 /// True when a replica that applied this source's log in `epoch` up to `from` can go on reading
@@ -211,10 +287,10 @@ fn historyAllows(h: *const dlog.History, epoch: u64, from: u64) bool {
 pub fn handle(fd: c_int, conn: c.duckdb_connection, kind: u8, payload: []const u8, a: std.mem.Allocator, send: Send) bool {
     const src = source() orelse return send(fd, 'E', "duck.log is off on this server, or it is a replica; replicas copy from the primary");
     const log = src.log;
-    if (src.relay and kind != 'L') return send(fd, 'E', "this replica serves only the log; copy snapshots from the primary");
+    if (src.relay and kind != 'L' and kind != 'S' and kind != 'T' and kind != 'U') return send(fd, 'E', "this replica serves only the log and snapshots");
     return switch (kind) {
         'L' => logRead(fd, src, payload, a, send),
-        'S' => snapshotBegin(fd, src, conn, a, send),
+        'S' => if (src.relay) snapshotBeginRelay(fd, src, a, send) else snapshotBegin(fd, src, conn, a, send),
         'T' => snapshotRead(fd, src, payload, a, send),
         'U' => snapshotEnd(fd, src, payload, send),
         'Z' => status(fd, src, a, send),
@@ -364,7 +440,6 @@ fn snapshotBegin(fd: c_int, src: Source, conn: c.duckdb_connection, a: std.mem.A
     const main = src.db_path;
     files.append(a, main) catch return false;
     files.append(a, std.fmt.allocPrint(a, "{s}.wal", .{main}) catch return false) catch return false;
-    const db_dir = std.fs.path.dirname(main) orelse ".";
     if (partmanager.g_ctx) |ctx| {
         for (ctx.parts) |pc| {
             const list = partsink.listPartFiles(conn, pc, ctx.db_dir, ctx.main_path, a) catch return send(fd, 'E', "snapshot: cannot list the partition files");
@@ -374,19 +449,62 @@ fn snapshotBegin(fd: c_int, src: Source, conn: c.duckdb_connection, a: std.mem.A
             }
         }
     }
-    var man: std.ArrayList(u8) = .empty;
     const hist = src.history.text(a) catch return false;
-    man.print(a, "id {s}\nlsn {d}\nepoch {d}\nhistory {s}\n", .{ id, lsn, src.history.current(), hist }) catch return false;
-    for (files.items, 0..) |path, idx| {
+    return sendSnapshot(fd, src, a, id, lsn, src.history.current(), hist, dir, files.items, t0, send);
+}
+
+/// S on a relay: parks the applier, then copies the replica's own files: the DuckDB file, its
+/// WAL, and the partition files its last snapshot installed (listed in <db>.repl/files). The
+/// manifest carries the applied position and the epoch of that position, and the history up to
+/// that epoch, so a reader that copies it resumes from exactly this point.
+fn snapshotBeginRelay(fd: c_int, src: Source, a: std.mem.Allocator, send: Send) bool {
+    const t0 = msNow();
+    const at = pauseApplier(30_000) orelse return send(fd, 'E', "snapshot: this relay is busy applying or copying a snapshot; retry later");
+    defer resumeApplier();
+    dblock.lock();
+    defer dblock.unlock();
+    g_snap_seq += 1;
+    const id = std.fmt.allocPrint(a, "{d}-{d}", .{ msNow(), g_snap_seq }) catch return false;
+    const root = snapRoot(a, src.db_path) catch return false;
+    const dir = std.fmt.allocPrint(a, "{s}/{s}", .{ root, id }) catch return false;
+    if (!dlog.makeDirs(dir)) return send(fd, 'E', "snapshot: cannot create the snapshot directory");
+
+    var files: std.ArrayList([]const u8) = .empty;
+    files.append(a, src.db_path) catch return false;
+    files.append(a, std.fmt.allocPrint(a, "{s}.wal", .{src.db_path}) catch return false) catch return false;
+    const list_path = std.fmt.allocPrint(a, "{s}.repl/files", .{src.db_path}) catch return false;
+    if (dlog.readFileSmall(list_path, a)) |list| {
+        var it = std.mem.splitScalar(u8, list, '\n');
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            files.append(a, line) catch return false;
+            files.append(a, std.fmt.allocPrint(a, "{s}.wal", .{line}) catch return false) catch return false;
+        }
+    }
+    var hist: std.ArrayList(u8) = .empty;
+    for (src.history.items.items) |it| {
+        if (it[0] > at.epoch) continue;
+        hist.print(a, "{d} {d}\n", .{ it[0], it[1] }) catch return false;
+    }
+    return sendSnapshot(fd, src, a, id, at.applied, at.epoch, hist.items, dir, files.items, t0, send);
+}
+
+/// Copies each file into the snapshot directory and answers with the manifest.
+fn sendSnapshot(fd: c_int, src: Source, a: std.mem.Allocator, id: []const u8, lsn: u64, epoch: u64, hist: []const u8, dir: []const u8, files: []const []const u8, t0: u64, send: Send) bool {
+    const main = src.db_path;
+    const db_dir = std.fs.path.dirname(main) orelse ".";
+    const main_rel = std.fs.path.basename(main);
+    var man: std.ArrayList(u8) = .empty;
+    man.print(a, "id {s}\nlsn {d}\nepoch {d}\nhistory {s}\n", .{ id, lsn, epoch, hist }) catch return false;
+    for (files, 0..) |path, idx| {
         const dst = std.fmt.allocPrint(a, "{s}/{d}", .{ dir, idx }) catch return false;
         const size = copyFile(path, dst) catch |e| switch (e) {
             error.NotFound => continue,
             else => return send(fd, 'E', "snapshot: cannot copy a DuckDB file"),
         };
         const rel = if (std.mem.startsWith(u8, path, db_dir) and path.len > db_dir.len + 1) path[db_dir.len + 1 ..] else std.fs.path.basename(path);
-        const main_rel = std.fs.path.basename(main);
         // The main file is named by the replica's own duck.database_file.
-        const shown = if (std.mem.eql(u8, rel, main_rel)) "@main" else if (std.mem.eql(u8, path, files.items[1])) "@main.wal" else rel;
+        const shown = if (std.mem.eql(u8, rel, main_rel)) "@main" else if (std.mem.eql(u8, path, files[1])) "@main.wal" else rel;
         man.print(a, "{d}\t{d}\t{s}\n", .{ idx, size, shown }) catch return false;
     }
     std.debug.print("duck: snapshot {s} taken at log position {d} in {d} ms\n", .{ id, lsn, msNow() - t0 });

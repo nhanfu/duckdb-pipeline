@@ -66,8 +66,12 @@ test "relay snapshot: a reader that fell off its relay copies a snapshot from th
     try s.waitListening(try s.mainSock(), 600);
     try waitSameKv(&r, &s, 180);
 
+    // The bootstrap copy is the first one; the second copy is the one from the relay.
     const s_log = try s.readLog();
-    try cl.expect(std.mem.indexOf(u8, s_log, "copied a snapshot") != null, "the reader did not copy a snapshot from its relay: {s}", .{s_log});
+    const copies = std.mem.count(u8, s_log, "replica copied a snapshot");
+    try cl.expect(copies >= 2, "the reader did not copy a second snapshot: {s}", .{s_log});
+    const r_log = try r.readLog();
+    try cl.expect(std.mem.indexOf(u8, r_log, "taken at log position") != null, "the relay did not take the snapshot: {s}", .{r_log});
 
     s.stop();
     r.stop();
