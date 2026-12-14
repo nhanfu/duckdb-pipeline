@@ -98,9 +98,10 @@ Status: plan, revised after review. No code changed yet.
 - Phase 1: test exists on branch `perf/snapshot-stall` (ccf0824); not re-run here.
 - Phase 2(a): done. A relay parks its applier, copies its files, and serves S/T/U
   (tests: "relay snapshot", "relay tree").
-- Phase 3: done for the points that need a test. Retention (relay keeps what its children
-  need), wait-path log spam, epoch on receive, one snapshot at a time per relay, and a
-  four-node chain. Not done: the wait-versus-divergence case (not reproduced).
+- Phase 3: done. Retention (a relay keeps what its children need), wait-path log spam,
+  epoch on receive, one snapshot at a time per relay, a four-node chain, and the wait versus
+  divergence case: a relay answers `not_received` (reader waits) or `need_snapshot` (the
+  histories diverged; reader copies a snapshot). Repro "divergence" fails before the fix.
 - Phase 4: partly done. `duck.upstream` takes an ordered list of upstreams; the reader uses
   the first that answers and moves on when a read fails. `replication_status` reports the
   index and count. `duck.max_replicas` sets the replica table size (default 32, up to 4096).
