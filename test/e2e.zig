@@ -13,6 +13,7 @@ test {
     _ = @import("e2e/duck_relay.zig");
     _ = @import("e2e/duck_relay_edge.zig");
     _ = @import("e2e/duck_relay_failover.zig");
+    _ = @import("e2e/duck_relay_retention.zig");
     _ = @import("e2e/duck_log_default.zig");
     _ = @import("e2e/partition_config.zig");
     _ = @import("e2e/writer_sql_mode.zig");
