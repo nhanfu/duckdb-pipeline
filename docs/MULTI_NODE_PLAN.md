@@ -126,9 +126,11 @@ Status: plan, revised after review. No code changed yet.
   fan-out benchmark (0, 4, 16 replicas, `perf fanout`) is run four times: autocommit insert
   p50 about 6.4 ms, 9.6 ms and 20 ms. Debug build on one dev machine; a release build and
   other machines are not measured.
-- `node/`: first slice only (commit e6a15bc). `node/build.zig` builds `duck-node`, which reads and
-  checks its config and holds the log format version. Not done: replay, the DuckDB file, the
-  read endpoint, TLS, client authentication.
+- `node/` (option c, replay written in node/): config parsing (`src/config.zig`), format
+  version (`src/format.zig`), record decoding and authentication (`src/record.zig`), and replay
+  into DuckDB (`src/replay.zig`). Replay matches a real primary's segment (2000 rows). Not done:
+  fetching the log over libpq (`duck.log_read`), the snapshot bootstrap, the read endpoint, TLS,
+  client authentication, and the token file check.
 
 ## Decisions needed (old list, kept for reference)
 
