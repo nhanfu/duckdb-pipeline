@@ -77,3 +77,63 @@ test "relay snapshot: a reader that fell off its relay copies a snapshot from th
     r.stop();
     failed = false;
 }
+
+test "relay tree: a reader two relays down copies a snapshot from its own relay" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try cl.Cluster.init(a, std.testing.io, "duck_rtree_p");
+    var r = try cl.Cluster.init(a, std.testing.io, "duck_rtree_r");
+    var s = try cl.Cluster.init(a, std.testing.io, "duck_rtree_s");
+    var t = try cl.Cluster.init(a, std.testing.io, "duck_rtree_t");
+    var failed = true;
+    defer {
+        t.deinit(failed);
+        s.deinit(failed);
+        r.deinit(failed);
+        p.deinit(failed);
+    }
+    try p.init_db(conf);
+    try p.start();
+    try p.waitListening(try p.mainSock(), 100);
+    _ = try p.psql(p.db_name, "CREATE TABLE kv(k bigint PRIMARY KEY, v text)");
+    _ = try p.psql(p.db_name, "CREATE PUBLICATION duck_ext_pub FOR TABLE kv");
+    try p.waitEndpoint("SELECT count(*) FROM kv", "0", 60);
+    _ = try p.query("INSERT INTO kv SELECT range, 'a' || range FROM range(0, 1000)");
+
+    try r.startStandbyOnPortEnv(&p, p.pg_port + 1, "", "DUCK_TEST_LOG_SEGMENT=65536");
+    try r.waitListening(try r.mainSock(), 600);
+    try s.startStandbyOnPortEnv(&p, p.pg_port + 2, try relayConf(a, &r), "DUCK_TEST_LOG_SEGMENT=65536");
+    try s.waitListening(try s.mainSock(), 600);
+    try t.startStandbyOnPort(&p, p.pg_port + 3, try relayConf(a, &s));
+    try t.waitListening(try t.mainSock(), 600);
+    try waitSameKv(&p, &t, 120);
+
+    t.stop();
+    for (0..4) |i| {
+        var sql: []const u8 = "INSERT INTO kv VALUES ";
+        for (0..300) |j| {
+            const k = 10_000 + i * 300 + j;
+            const row = try std.fmt.allocPrint(a, "({d}, '{s}')", .{ k, pad[0..512] });
+            sql = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ sql, if (j > 0) "," else "", row });
+        }
+        _ = try p.query(sql);
+    }
+    try waitSameKv(&p, &s, 180);
+
+    // The primary goes away. T can only catch up from S, which must send it a snapshot.
+    p.stopImmediate();
+    try t.restart();
+    try t.waitListening(try t.mainSock(), 600);
+    try waitSameKv(&s, &t, 180);
+
+    const t_log = try t.readLog();
+    try cl.expect(std.mem.count(u8, t_log, "replica copied a snapshot") >= 2, "T did not copy a second snapshot: {s}", .{t_log});
+    const s_log = try s.readLog();
+    try cl.expect(std.mem.indexOf(u8, s_log, "taken at log position") != null, "S did not take the snapshot for T: {s}", .{s_log});
+
+    t.stop();
+    s.stop();
+    r.stop();
+    failed = false;
+}
