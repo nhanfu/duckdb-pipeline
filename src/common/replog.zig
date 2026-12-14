@@ -96,6 +96,45 @@ pub fn nondeterministic(sql: []const u8) ?[]const u8 {
     return null;
 }
 
+pub fn writesRows(sql: []const u8) bool {
+    var lx: sqllex.Lexer = .{ .sql = sql };
+    while (lx.next()) |t| {
+        if (sym(t, "(")) continue;
+        if (!t.word) return false;
+        const dml = [_][]const u8{ "INSERT", "UPDATE", "DELETE", "MERGE", "COPY", "WITH" };
+        for (dml) |k| if (sqllex.kw(t, k)) return true;
+        return false;
+    }
+    return false;
+}
+
+test "writesRows" {
+    const T = std.testing;
+    try T.expect(writesRows("INSERT INTO ev VALUES (1)"));
+    try T.expect(writesRows("(WITH x AS (SELECT 1) INSERT INTO ev SELECT * FROM x)"));
+    try T.expect(writesRows("COPY ev FROM 'x.csv'"));
+    try T.expect(!writesRows("ALTER TABLE ev ALTER COLUMN ts DROP DEFAULT"));
+    try T.expect(!writesRows("SELECT * FROM ev"));
+}
+
+pub fn mentions(sql: []const u8, table: []const u8) bool {
+    var lx: sqllex.Lexer = .{ .sql = sql };
+    while (lx.next()) |t| {
+        if (!t.word) continue;
+        if (std.ascii.eqlIgnoreCase(t.text, table)) return true;
+    }
+    return false;
+}
+
+test "mentions" {
+    const T = std.testing;
+    try T.expect(mentions("INSERT INTO ev(k) VALUES (1)", "ev"));
+    try T.expect(mentions("INSERT INTO main.ev VALUES (1)", "ev"));
+    try T.expect(mentions("INSERT INTO \"EV\" VALUES (1)", "ev"));
+    try T.expect(!mentions("INSERT INTO evx VALUES (1)", "ev"));
+    try T.expect(!mentions("INSERT INTO t VALUES ('ev')", "ev"));
+}
+
 test "classify" {
     const T = std.testing;
     try T.expectEqual(Class.read, classify("SELECT * FROM t"));

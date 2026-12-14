@@ -596,9 +596,38 @@ fn forward(fd: c_int, cap: Captured) bool {
     return writeAll(fd, cap.bytes) and cap.keep;
 }
 
-fn guardMessage(a: std.mem.Allocator, sql: []const u8) ?[]const u8 {
-    const f = replog.nondeterministic(sql) orelse return null;
-    return std.fmt.allocPrint(a, "duck log: {s}() gives another value on each replica, so a write that uses it cannot be replicated; compute the value in the client and pass it as a literal", .{f}) catch "duck log: a write uses a function whose value differs on each replica";
+fn guardMessage(sess: *Session, a: std.mem.Allocator, sql: []const u8) ?[]const u8 {
+    if (replog.nondeterministic(sql)) |f| {
+        return std.fmt.allocPrint(a, "duck log: {s}() gives another value on each replica, so a write that uses it cannot be replicated; compute the value in the client and pass it as a literal", .{f}) catch "duck log: a write uses a function whose value differs on each replica";
+    }
+    return defaultGuardMessage(sess.conn, a, sql);
+}
+
+fn defaultGuardMessage(conn: c.duckdb_connection, a: std.mem.Allocator, sql: []const u8) ?[]const u8 {
+    if (!replog.writesRows(sql)) return null;
+    var r: c.duckdb_result = undefined;
+    const q = "SELECT table_name, column_default FROM duckdb_columns() WHERE column_default IS NOT NULL";
+    if (c.duckdb_query(conn, q, &r) != c.DuckDBSuccess) {
+        c.duckdb_destroy_result(&r);
+        return "duck log: cannot read the column defaults, so this write cannot be checked for replication";
+    }
+    defer c.duckdb_destroy_result(&r);
+    var i: usize = 0;
+    const rows: usize = @intCast(c.duckdb_row_count(&r));
+    while (i < rows) : (i += 1) {
+        const tv = c.duckdb_value_varchar(&r, 0, i);
+        if (tv == null) continue;
+        defer c.duckdb_free(tv);
+        const dv = c.duckdb_value_varchar(&r, 1, i);
+        if (dv == null) continue;
+        defer c.duckdb_free(dv);
+        const dflt = std.mem.span(dv);
+        const f = replog.nondeterministic(dflt) orelse continue;
+        const table = std.mem.span(tv);
+        if (!replog.mentions(sql, table)) continue;
+        return std.fmt.allocPrint(a, "duck log: table {s} has a column default that calls {s}(), so writes to it cannot be replicated; drop that default first (ALTER TABLE ... ALTER COLUMN ... DROP DEFAULT)", .{ table, f }) catch "duck log: a write to a table with a volatile column default cannot be replicated";
+    }
+    return null;
 }
 
 fn loggedRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: std.mem.Allocator) bool {
@@ -621,7 +650,7 @@ fn loggedRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: st
         },
         'P' => {
             if (!abandonAuto(sess, a)) return false;
-            if (guardMessage(a, handlers.splitDesc(payload).rest)) |m| return sendFrame(fd, 'E', m);
+            if (guardMessage(sess, a, handlers.splitDesc(payload).rest)) |m| return sendFrame(fd, 'E', m);
             if (!sess.wtxn) {
                 if (sess.in_txn) return sendFrame(fd, 'E', "duck log: COPY in a transaction that was opened before the duck log was on");
                 if (!lockFor(fd, sess)) return true;
@@ -673,7 +702,7 @@ fn loggedRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: st
             return forward(fd, cap);
         },
         .write => {
-            if (guardMessage(a, sql)) |m| return sendFrame(fd, 'E', m);
+            if (guardMessage(sess, a, sql)) |m| return sendFrame(fd, 'E', m);
             if (sess.wtxn) {
                 const cap = runCaptured(sess, kind, payload, a) orelse return false;
                 if (!logFrame(sess, kind, cap, payload, a)) return false;
