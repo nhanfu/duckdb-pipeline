@@ -96,12 +96,14 @@ typedef struct Ctx
 	List	   *exec_exprs;		/* values Postgres computes when the query runs */
 	int			nrels;			/* compat tables read */
 	struct DExpr *case_test;	/* value of the CASE being translated */
+	bool		numtext_ok;		/* the caller of expr() takes a numeric held as text */
 } Ctx;
 
 typedef struct DExpr
 {
 	char	   *sql;
 	char	   *scale;			/* numeric only: SQL of the scale (digits when constant) */
+	bool		numtext;		/* numeric held as Postgres's exact text (VARCHAR), see expr() */
 } DExpr;
 
 static void fail(Ctx *ctx, const char *fmt,...) pg_attribute_printf(2, 3) pg_attribute_noreturn();
@@ -120,6 +122,7 @@ fail(Ctx *ctx, const char *fmt,...)
 }
 
 static DExpr expr(Ctx *ctx, Node *node);
+static DExpr expr_numtext(Ctx *ctx, Node *node);
 static char *deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top,
 						   OutInfo **outp);
 
@@ -130,6 +133,7 @@ dexpr(char *sql, char *scale)
 
 	e.sql = sql;
 	e.scale = scale;
+	e.numtext = false;
 	return e;
 }
 
@@ -182,6 +186,7 @@ scalar_ok(Oid t)
 		case INTERVALOID:
 		case UUIDOID:
 		case BYTEAOID:
+		case JSONBOID:
 			return true;
 		default:
 			return false;
@@ -276,6 +281,13 @@ static char *
 scale_of_value(const char *sql)
 {
 	return psprintf("length(regexp_extract(CAST(%s AS VARCHAR), '\\.([0-9]*[1-9])', 1))", sql);
+}
+
+/* The scale of numeric text that keeps Postgres's trailing zeros (a numtext DExpr). */
+static char *
+scale_of_text(const char *sql)
+{
+	return psprintf("length(regexp_extract(%s, '\\.([0-9]*)', 1))", sql);
 }
 
 static char *
@@ -448,6 +460,8 @@ scalar_literal(Oid type, int32 typmod, Datum value)
 			}
 		case UUIDOID:
 			return psprintf("CAST('%s' AS UUID)", DatumGetCString(DirectFunctionCall1(uuid_out, value)));
+		case JSONBOID:
+			return quoted(DatumGetCString(DirectFunctionCall1(jsonb_out, value)));
 		case BYTEAOID:
 			{
 				bytea	   *b = DatumGetByteaPP(value);
@@ -625,6 +639,22 @@ div_or_mod(const char *l, const char *r, const char *op, const char *cast)
 static DExpr
 binop(Ctx *ctx, const char *op, Oid lt, DExpr L, Oid rt, DExpr R, Oid collid, Oid restype)
 {
+	if (lt == JSONBOID)
+	{
+		char	   *j = psprintf("CAST(%s AS VARCHAR)", L.sql);
+		bool		get = strcmp(op, "->") == 0,
+					get_text = strcmp(op, "->>") == 0;
+
+		if ((get || get_text) && is_str(rt))
+			return dexpr(psprintf("duckpg_jsonb_get%s(%s, %s)", get_text ? "_text" : "", j, R.sql), NULL);
+		if ((get || get_text) && is_int(rt))
+			return dexpr(psprintf("duckpg_jsonb_get%s_idx(%s, CAST(%s AS BIGINT))", get_text ? "_text" : "", j, R.sql), NULL);
+		if (strcmp(op, "?") == 0 && is_str(rt))
+			return dexpr(psprintf("duckpg_jsonb_exists(%s, %s)", j, R.sql), NULL);
+		if (strcmp(op, "||") == 0 && rt == JSONBOID)
+			return dexpr(psprintf("duckpg_jsonb_concat(%s, CAST(%s AS VARCHAR))", j, R.sql), NULL);
+		fail(ctx, "jsonb operator %s", op);
+	}
 	if (is_comparison(op))
 	{
 		check_comparison(ctx, op, lt, rt, collid);
@@ -672,6 +702,18 @@ binop(Ctx *ctx, const char *op, Oid lt, DExpr L, Oid rt, DExpr R, Oid collid, Oi
 		{
 			if (o == '+' || o == '-')
 				return dexpr(psprintf("(%s %c %s)", L.sql, o, R.sql), scale_max(L.scale, R.scale));
+			if (o == '/')
+			{
+				DExpr		q = dexpr(psprintf("duckpg_numeric_div(CAST(%s AS VARCHAR), %s, CAST(%s AS VARCHAR), %s)",
+											   L.sql, L.scale, R.sql, R.scale), NULL);
+
+				q.scale = scale_of_text(q.sql);
+				q.numtext = true;
+				return q;
+			}
+			if (o == '%')
+				return dexpr(psprintf("(CASE WHEN %s = 0 THEN error('division by zero') ELSE %s %% %s END)",
+									  R.sql, L.sql, R.sql), scale_max(L.scale, R.scale));
 			if (o == '*')
 			{
 				int			ka = const_scale(L.scale) ? atoi(L.scale) : 9;
@@ -795,6 +837,52 @@ const_text(Node *n)
 	if (!IsA(n, Const) || c->constisnull || !is_str(c->consttype))
 		return NULL;
 	return c->consttype == UNKNOWNOID ? DatumGetCString(c->constvalue) : TextDatumGetCString(c->constvalue);
+}
+
+/*
+ * The strftime format of a to_char format, for the fields whose text is the same in both:
+ * YYYY MM DD HH24 HH12 HH MI SS MS US, and characters that are not letters. Any other
+ * pattern (month names, FM, TH, ...) keeps the query in Postgres.
+ */
+static char *
+to_char_format(Ctx *ctx, const char *f)
+{
+	static const struct
+	{
+		const char *pg;
+		const char *duck;
+	}			fields[] = {
+		{"YYYY", "%Y"}, {"HH24", "%H"}, {"HH12", "%I"}, {"HH", "%I"}, {"MI", "%M"}, {"MM", "%m"},
+		{"DD", "%d"}, {"SSSS", NULL}, {"SS", "%S"}, {"MS", "%g"}, {"US", "%f"}, {NULL, NULL}
+	};
+	StringInfoData buf;
+
+	initStringInfo(&buf);
+	while (*f)
+	{
+		bool		found = false;
+
+		for (int i = 0; fields[i].pg; i++)
+			if (strncmp(f, fields[i].pg, strlen(fields[i].pg)) == 0)
+			{
+				if (fields[i].duck == NULL)
+					break;
+				appendStringInfoString(&buf, fields[i].duck);
+				f += strlen(fields[i].pg);
+				found = true;
+				break;
+			}
+		if (found)
+			continue;
+		if ((*f >= 'A' && *f <= 'Z') || (*f >= 'a' && *f <= 'z') || *f == '"' || *f == '\\')
+			fail(ctx, "to_char pattern at \"%s\"", f);
+		if (*f == '%')
+			appendStringInfoString(&buf, "%%");
+		else
+			appendStringInfoChar(&buf, *f);
+		f++;
+	}
+	return buf.data;
 }
 
 static DExpr
@@ -950,7 +1038,15 @@ func_expr(Ctx *ctx, FuncExpr *f)
 	}
 	if (strcmp(fn, "round") == 0 && nargs >= 1)
 	{
-		A = expr(ctx, a0);
+		A = expr_numtext(ctx, a0);
+		if (A.numtext)
+		{
+			/* VARCHAR to DECIMAL rounds half away from zero, as Postgres's round() does. */
+			n = nargs == 1 ? 0 : const_int(a1, &ok);
+			if (nargs == 1 || (ok && n >= 0 && n <= 18))
+				return dexpr(psprintf("CAST(%s AS DECIMAL(38,%d))", A.sql, n), psprintf("%d", n));
+			fail(ctx, "round() of a numeric division to a scale that is not a constant");
+		}
 		if (t0 == FLOAT8OID && nargs == 1)
 			return dexpr(psprintf("round_even(%s, 0)", A.sql), NULL);
 		if (is_num(t0) && nargs == 1)
@@ -993,6 +1089,71 @@ func_expr(Ctx *ctx, FuncExpr *f)
 			if (strcmp(field, time_fields[i]) == 0)
 				return dexpr(psprintf("CAST(date_part('%s', %s) AS BIGINT)", field, expr(ctx, a1).sql), "0");
 	}
+	/* AT TIME ZONE: DuckDB's ICU has the same zone database; an unknown zone is an error there. */
+	if (nargs == 2 && strcmp(fn, "timezone") == 0 && is_str(t0) &&
+		((exprType(a1) == TIMESTAMPOID && rt == TIMESTAMPTZOID) || (exprType(a1) == TIMESTAMPTZOID && rt == TIMESTAMPOID)))
+	{
+		char	   *zone = const_text(a0);
+
+		if (zone && strcmp(zone, "UTC") != 0 && strcmp(zone, "GMT") != 0 && strchr(zone, '/') == NULL)
+			fail(ctx, "time zone '%s'", zone);
+		return dexpr(psprintf("timezone(%s, %s)", expr(ctx, a0).sql, expr(ctx, a1).sql), NULL);
+	}
+	if (nargs == 2 && strcmp(fn, "to_char") == 0 && const_text(a1))
+	{
+		Node	   *v = a0;
+		char	   *fmt;
+
+		/* to_char(date) is to_char(date::timestamptz), which prints the date's own fields. */
+		if (IsA(v, FuncExpr) && list_length(((FuncExpr *) v)->args) == 1 && exprType(v) == TIMESTAMPTZOID &&
+			exprType(linitial(((FuncExpr *) v)->args)) == DATEOID)
+			v = linitial(((FuncExpr *) v)->args);
+		if (exprType(v) != TIMESTAMPOID && exprType(v) != DATEOID)
+			fail(ctx, "to_char(%s)", format_type_be(exprType(v)));
+		fmt = to_char_format(ctx, const_text(a1));
+		return dexpr(psprintf("strftime(%s, %s)", expr(ctx, v).sql, quoted(fmt)), NULL);
+	}
+	if (strcmp(fn, "jsonb_build_object") == 0 && rt == JSONBOID && nargs % 2 == 0)
+	{
+		StringInfoData buf;
+		ListCell   *lc;
+
+		initStringInfo(&buf);
+		appendStringInfoString(&buf, "duckpg_jsonb_norm('{'");
+		foreach(lc, f->args)
+		{
+			Node	   *arg = lfirst(lc);
+			Oid			t = exprType(arg);
+			int			i = foreach_current_index(lc);
+			DExpr		e;
+			char	   *j;
+
+			if (i % 2 == 0)
+			{
+				if (!is_str(t) || t == BPCHAROID)
+					fail(ctx, "a jsonb_build_object key of type %s", format_type_be(t));
+				appendStringInfo(&buf, " || %s || duckpg_json_quote(%s) || ': '", i ? "', '" : "''",
+								 expr(ctx, arg).sql);
+				continue;
+			}
+			e = expr(ctx, arg);
+			if (is_str(t) && t != BPCHAROID)
+				j = psprintf("duckpg_json_quote(%s)", e.sql);
+			else if (is_int(t))
+				j = psprintf("CAST(%s AS VARCHAR)", e.sql);
+			else if (is_num(t))
+				j = psprintf("duckpg_numeric_text(CAST(%s AS VARCHAR), %s)", e.sql, e.scale);
+			else if (t == BOOLOID)
+				j = psprintf("CASE WHEN %s THEN 'true' ELSE 'false' END", e.sql);
+			else if (t == JSONBOID)
+				j = psprintf("CAST(%s AS VARCHAR)", e.sql);
+			else
+				fail(ctx, "a jsonb_build_object value of type %s", format_type_be(t));
+			appendStringInfo(&buf, " || coalesce(%s, 'null')", j);
+		}
+		appendStringInfoString(&buf, " || '}')");
+		return dexpr(buf.data, NULL);
+	}
 
 	fail(ctx, "function %s(%s)", fn, nargs > 0 ? format_type_be(t0) : "");
 }
@@ -1018,6 +1179,7 @@ sort_key(Ctx *ctx, SortGroupClause *sgc, List *tlist, bool ordinal)
 {
 	TargetEntry *te = get_sortgroupref_tle(sgc->tleSortGroupRef, tlist);
 	Oid			t = exprType((Node *) te->expr);
+	char	   *key;
 
 	if (!OidIsValid(sgc->sortop))
 		fail(ctx, "sorting without an ordering operator");
@@ -1025,9 +1187,11 @@ sort_key(Ctx *ctx, SortGroupClause *sgc, List *tlist, bool ordinal)
 		fail(ctx, "ORDER BY on %s", format_type_be(t));
 	if (family(t) == FAM_STR && !collation_is_c(exprCollation((Node *) te->expr)))
 		fail(ctx, "ORDER BY under a collation DuckDB does not have");
+	/* Translated even when the ordinal is used: a value DuckDB holds as text cannot be sorted. */
+	key = expr(ctx, (Node *) te->expr).sql;
 	if (ordinal && !te->resjunk && t != BPCHAROID && t != TIMESTAMPTZOID)
 		return psprintf("%d %s", te->resno, sort_direction(ctx, sgc));
-	return psprintf("%s %s", rtrim_if_bpchar(t, expr(ctx, (Node *) te->expr).sql), sort_direction(ctx, sgc));
+	return psprintf("%s %s", rtrim_if_bpchar(t, key), sort_direction(ctx, sgc));
 }
 
 static char *
@@ -1072,6 +1236,28 @@ agg_call(Ctx *ctx, Oid fnoid, bool star, List *args, const char *distinct, const
 		if (is_num(t0))
 			return dexpr(psprintf("sum(%s%s%s)%s", distinct, A.sql, mods, after),
 						 const_scale(A.scale) ? A.scale : psprintf("max(%s%s%s)%s", distinct, A.scale, mods, after));
+	}
+	if (strcmp(fn, "avg") == 0 && nargs == 1)
+	{
+		char	   *cnt = psprintf("CAST(count(%s%s%s)%s AS VARCHAR)", distinct, A.sql, mods, after);
+		char	   *sum_scale = NULL;
+		DExpr		q;
+
+		if (is_float(t0))
+			return dexpr(psprintf("(CAST(sum(%s%s%s)%s AS DOUBLE) / count(%s%s%s)%s)",
+								  distinct, A.sql, mods, after, distinct, A.sql, mods, after), NULL);
+		if (is_int(t0))
+			sum_scale = "0";
+		else if (is_num(t0))
+			sum_scale = const_scale(A.scale) ? A.scale : psprintf("max(%s%s%s)%s", distinct, A.scale, mods, after);
+		else
+			fail(ctx, "avg(%s)", format_type_be(t0));
+		/* numeric_avg and int8_avg divide the sum by the count with numeric division. */
+		q = dexpr(psprintf("duckpg_numeric_div(CAST(sum(%s%s%s)%s AS VARCHAR), %s, %s, 0)",
+						   distinct, A.sql, mods, after, sum_scale, cnt), NULL);
+		q.scale = scale_of_text(q.sql);
+		q.numtext = true;
+		return q;
 	}
 	if ((strcmp(fn, "min") == 0 || strcmp(fn, "max") == 0) && nargs == 1)
 	{
@@ -1415,8 +1601,41 @@ scales_case(List *conds, List *scales, char *else_scale)
 	return buf.data;
 }
 
+/*
+ * Translates `node`. Numeric division gives Postgres's exact result only as text (a
+ * "numtext" DExpr, from duckpg_numeric_div), so only callers that read it as text take one
+ * (expr_numtext): the output columns and round(). Anywhere else the query stays with Postgres.
+ */
+static DExpr expr_inner(Ctx *ctx, Node *node);
+
 static DExpr
 expr(Ctx *ctx, Node *node)
+{
+	bool		ok = ctx->numtext_ok;
+	DExpr		e;
+
+	ctx->numtext_ok = false;
+	e = expr_inner(ctx, node);
+	ctx->numtext_ok = ok;
+	if (e.numtext && !ok)
+		fail(ctx, "a numeric division whose result is used in another expression");
+	return e;
+}
+
+static DExpr
+expr_numtext(Ctx *ctx, Node *node)
+{
+	bool		ok = ctx->numtext_ok;
+	DExpr		e;
+
+	ctx->numtext_ok = true;
+	e = expr(ctx, node);
+	ctx->numtext_ok = ok;
+	return e;
+}
+
+static DExpr
+expr_inner(Ctx *ctx, Node *node)
 {
 	Oid			type;
 
@@ -1517,6 +1736,14 @@ expr(Ctx *ctx, Node *node)
 						return dexpr(psprintf("(%s IS NOT NULL)", a), NULL);
 				}
 				break;
+			}
+		case T_CollateExpr:
+			{
+				CollateExpr *ce = (CollateExpr *) node;
+
+				if (!lc_collate_is_c(ce->collOid))
+					fail(ctx, "COLLATE with a collation DuckDB does not have");
+				return expr(ctx, (Node *) ce->arg);
 			}
 		case T_RelabelType:
 			{
@@ -1878,6 +2105,8 @@ output_conversion(Oid t, const char *sql)
 		return psprintf("('\\x' || lower(hex(%s)))", sql);
 	if (t == TIMESTAMPTZOID)
 		return psprintf("CAST(%s AS VARCHAR)", sql);
+	if (t == JSONBOID)
+		return psprintf("duckpg_jsonb_norm(CAST(%s AS VARCHAR))", sql);
 	return (char *) sql;
 }
 
@@ -2014,7 +2243,10 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 			fail(ctx, "output columns out of order");
 		if (!type_ok(t))
 			fail(ctx, "an output column of type %s", format_type_be(t));
-		e = expr(ctx, (Node *) te->expr);
+		if (q->distinctClause != NIL && family(t) == FAM_NONE)
+			fail(ctx, "DISTINCT on %s", format_type_be(t));
+		/* Numeric division as text only where the text is the result (not compared by DISTINCT). */
+		e = top && q->distinctClause == NIL ? expr_numtext(ctx, (Node *) te->expr) : expr(ctx, (Node *) te->expr);
 		if (force_types != NIL)
 		{
 			Oid			ft = list_nth_oid(force_types, k);
@@ -2047,7 +2279,8 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 												   q->targetList);
 			Oid			t = exprType((Node *) te->expr);
 
-			if (t == BPCHAROID || (family(t) == FAM_STR && !collation_deterministic(exprCollation((Node *) te->expr))))
+			if (t == BPCHAROID || family(t) == FAM_NONE ||
+				(family(t) == FAM_STR && !collation_deterministic(exprCollation((Node *) te->expr))))
 				fail(ctx, "GROUP BY on char(n) or under a nondeterministic collation");
 			appendStringInfo(&buf, "%s%s", foreach_current_index(lc) ? ", " : "", expr(ctx, (Node *) te->expr).sql);
 		}

@@ -107,6 +107,21 @@ pub fn build(b: *std.Build) void {
         compat_install = compat_step;
     }
 
+    // Unit tests of the DuckDB functions duck_compat registers (compat/zig/pgfuncs.zig).
+    const compat_unit_mod = b.createModule(.{
+        .root_source_file = b.path("compat/zig/pgfuncs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    compat_unit_mod.addImport("c", c_mod);
+    compat_unit_mod.addLibraryPath(.{ .cwd_relative = duckdb_dir });
+    compat_unit_mod.linkSystemLibrary("duckdb", .{});
+    compat_unit_mod.addRPath(.{ .cwd_relative = duckdb_dir });
+    const compat_unit = b.addTest(.{ .root_module = compat_unit_mod });
+    const compat_unit_step = b.step("compat-unit", "Run the unit tests of compat/zig");
+    compat_unit_step.dependOn(&b.addRunArtifact(compat_unit).step);
+
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
     const win_tc = b.addTranslateC(.{
         .root_source_file = b.path("src/common/c.h"),

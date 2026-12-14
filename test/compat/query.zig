@@ -174,3 +174,57 @@ test "a SQL injection in a literal stays a literal in DuckDB" {
 
     failed = false;
 }
+
+test "numeric division, avg, jsonb, to_char, COLLATE and time zones run in DuckDB as in Postgres" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try cl.Cluster.init(a, std.testing.io, "compat_query_b");
+    var failed = true;
+    defer c.deinit(failed);
+    try c.linkCompat();
+    try c.init_db(try h.compatConf(a, "*"));
+    try c.start();
+    try setup(&c);
+    _ = try c.psql(db, "CREATE TABLE product(id int PRIMARY KEY, name jsonb, price numeric(12,2), qty int, rate numeric(12,6), info jsonb, created timestamp)");
+    // The JSON is written as a client would write it (keys out of order, 1e2, escapes);
+    // Postgres keeps jsonb in its own form, and DuckDB must give that same text back.
+    try insertBoth(&c, "product",
+        \\(1, '{"vi_VN": "Bàn", "en_US": "Desk"}', 10.50, 3, 1.000000, '{"b": 1.50, "a": [1, "x", null], "aa": {"z": true}}', '2024-01-05 20:00:00'),
+        \\(2, '{"en_US": "Chair"}', 0.00, -7, 24500.5, '{"n": 1e2, "s": "à\/"}', '2024-02-29 16:59:59.5'),
+        \\(3, NULL, NULL, NULL, NULL, NULL, NULL),
+        \\(4, '{"en_US": "O\"Brien\\n", "fr_FR": "Bureau"}', 99999.99, 12, 0.333333, '[]', '1999-12-31 23:30:00')
+    );
+
+    // Numeric division keeps Postgres's scale (at least 16 significant digits), and avg()
+    // divides the same way (gap 6.3).
+    try same(&c, "SELECT id, price / 3, price / nullif(qty, 0), price / rate, qty / 2.0, price % 3, round(price / 3, 2) FROM product ORDER BY id");
+    try same(&c, "SELECT avg(qty), avg(price), avg(rate), avg(qty::float8) FROM product");
+    try same(&c, "SELECT company_id, avg(qty), avg(price) FROM partner GROUP BY company_id ORDER BY 1");
+    try same(&c, "SELECT id, 1 / 3.0, 0.001 / 3, 3::numeric / 3, 12345678901234567890.5 / price FROM product WHERE price > 0 ORDER BY id");
+
+    // jsonb, the way Odoo reads translated fields.
+    try same(&c, "SELECT id, name, name->>'vi_VN', name->'en_US', coalesce(name->>'vi_VN', name->>'en_US'), info, info->'a', info->'aa', info->>'aa' FROM product ORDER BY id");
+    try same(&c, "SELECT id FROM product WHERE name ? 'vi_VN' OR name->>'en_US' = 'Chair' ORDER BY id");
+    try same(&c, "SELECT id, name || '{\"fr_FR\": \"Bureau\", \"en_US\": null}', jsonb_build_object('en_US', name->>'en_US', 'id', id, 'p', price) FROM product ORDER BY id");
+    try same(&c, "SELECT id FROM product ORDER BY name->>'en_US' NULLS FIRST");
+
+    // to_char with the patterns Odoo uses.
+    try same(&c, "SELECT id, to_char(created, 'YYYY-MM-DD HH24:MI:SS'), to_char(created, 'DD/MM/YYYY'), to_char(created::date, 'YYYY-MM') FROM product ORDER BY id");
+
+    // COLLATE "C" is the database's own order (gap 6.4); other collations stay with Postgres.
+    try same(&c, "SELECT name FROM partner ORDER BY name COLLATE \"C\"");
+    try same(&c, "SELECT id FROM partner WHERE name COLLATE \"C\" < 'b' ORDER BY id");
+    try fallsBack(&c, "SELECT name FROM partner ORDER BY name COLLATE \"C.utf8\"");
+
+    // Time zones: the read_group of Odoo turns UTC timestamps into the user's zone.
+    _ = try c.psql(db, "ALTER DATABASE odoo_like SET TimeZone = 'Asia/Ho_Chi_Minh'");
+    try same(&c, "SELECT id, timezone('Asia/Ho_Chi_Minh', timezone('UTC', created)), created AT TIME ZONE 'UTC', date_trunc('day', timezone('Asia/Ho_Chi_Minh', timezone('UTC', created))) FROM product ORDER BY id");
+
+    // The DuckDB file cannot be used to read files of the server (gap 6.16).
+    const sock = try h.dbSock(&c, db);
+    const out = try c.queryAt(sock, "SELECT count(*) FROM read_text('/etc/hostname')");
+    try cl.expect(std.mem.indexOf(u8, out, "E ") != null, "DuckDB read a file of the server: {s}", .{out});
+
+    failed = false;
+}

@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("c");
 const duck = @import("duck");
+const pgfuncs = @import("pgfuncs.zig");
 
 const partmanager = duck.partmanager;
 const sqlendpoint = duck.sqlendpoint;
@@ -29,6 +30,7 @@ pub export fn duckpg_worker_run(dir: [*:0]const u8, memory_limit: [*:0]const u8,
     }
     defer c.duckdb_close(&db);
     if (!prepareMeta(db)) return 1;
+    if (!prepareSession(db)) return 1;
     if (!sqlendpoint.start(.{ .path = sock, .db = db, .dir = d })) {
         log("cannot start the SQL endpoint at {s}", .{sock});
         return 1;
@@ -62,6 +64,27 @@ fn prepareMeta(db: c.duckdb_database) bool {
             log("cannot prepare the metadata tables: {s}", .{if (e != null) std.mem.span(e) else "unknown error"});
             return false;
         }
+    }
+    return true;
+}
+
+/// Registers the Postgres functions translated queries call (pgfuncs.zig), then closes the
+/// database to files of the server: a query that reaches DuckDB cannot read or write any
+/// file but the database's own (gap 6.16 of the plan).
+fn prepareSession(db: c.duckdb_database) bool {
+    var conn: c.duckdb_connection = null;
+    if (!partmanager.connectFile(db, &conn)) return false;
+    defer c.duckdb_disconnect(&conn);
+    if (!pgfuncs.registerAll(conn)) {
+        log("cannot register the Postgres functions", .{});
+        return false;
+    }
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_query(conn, "SET GLOBAL enable_external_access = false", &r) != c.DuckDBSuccess) {
+        const e = c.duckdb_result_error(&r);
+        log("cannot turn off external access: {s}", .{if (e != null) std.mem.span(e) else "unknown error"});
+        return false;
     }
     return true;
 }
