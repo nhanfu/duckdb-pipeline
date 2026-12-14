@@ -26,9 +26,8 @@ Status: plan, revised after review. No code changed yet.
 
 ## Phases
 
-0. **Decide the data model.** Full copy of the whole database on every node (assumed here),
-   or a subset of tables or partitions. A subset filters snapshots and logs, which changes
-   phases 2 and 3.
+0. **Data model (decided): full copy.** Every node holds the whole database. Snapshots and logs
+   are not filtered, so phases 2 and 3 work on whole files.
 1. **Measure the stall.** Primary with N rows and one autocommit writer; start a new replica;
    record the writer's maximum latency during the snapshot. Test name:
    `perf: writes on the primary while a replica copies a snapshot`. This is the baseline.
@@ -76,7 +75,7 @@ Status: plan, revised after review. No code changed yet.
 
 ## Decisions needed
 
-- Full copies or a subset of tables (phase 0).
+- Decided: full copies on every node (phase 0).
 - Whether `node/` (the read node, `node/DESIGN.md`) is a replica in this tree (it would use
   `duck.log_read` and `duck.snapshot_read` from an upstream) or a separate system.
 - Which phase-2 option to take: (a), (b), or (d).
