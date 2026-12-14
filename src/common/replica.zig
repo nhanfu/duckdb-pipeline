@@ -349,6 +349,13 @@ fn copySnapshot(db_path: []const u8, should_stop: ?*const fn () bool) !State {
     if (!dlog.makeDirs(staging)) return error.Staging;
     var total: u64 = 0;
     const id_z = try a.dupeSentinel(u8, man.id, 0);
+    // The primary keeps a copy of its files for this snapshot until it is told the copy is no
+    // longer needed: tell it on every way out of the download, not only on success.
+    var ended = false;
+    defer if (!ended) {
+        const params = [_][:0]const u8{id_z};
+        _ = callBytes(conn, "SELECT duck.snapshot_end($1)::text", &params, &buf, a);
+    };
     for (man.entries.items) |e| {
         const dst = try std.fmt.allocPrintSentinel(a, "{s}/{d}", .{ staging, e.idx }, 0);
         const fd = c.open(dst.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, @as(c_uint, 0o600));
@@ -375,6 +382,7 @@ fn copySnapshot(db_path: []const u8, should_stop: ?*const fn () bool) !State {
     {
         const params = [_][:0]const u8{id_z};
         _ = callBytes(conn, "SELECT duck.snapshot_end($1)::text", &params, &buf, a);
+        ended = true;
     }
 
     // Install: drop what an earlier snapshot put here, then move the new files into place.
