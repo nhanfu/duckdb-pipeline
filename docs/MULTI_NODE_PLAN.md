@@ -82,10 +82,32 @@ Status: plan, revised after review. No code changed yet.
 - Order: phase 3 (relay) first, then phase 2(a). The relay pauses its own applier while it
   copies, which delays only its children.
 
-## Decisions still open
+## Decisions made later
 
-- Whether `node/` (the read node) is a replica in this tree or a separate system.
-- The concrete relay protocol details (see phase 3).
+- `node/` (the read node) is a separate program, built and deployed on its own (see
+  `node/DESIGN.md`). It is not a replica in this tree.
+- Sync commit: `duck.sync_replicas` counts only the primary's direct replicas. A relay's
+  children never reach the primary, so their acknowledgements do not count.
+- Concurrent snapshots from one relay: one at a time. A second request is answered "busy" and
+  retried. The primary's snapshots are already serialized by its database lock.
+- A reader bootstraps and resnapshots from its log source (its relay) when it has one.
+
+## Status
+
+- Phase 0: done (decision).
+- Phase 1: test exists on branch `perf/snapshot-stall` (ccf0824); not re-run here.
+- Phase 2(a): done. A relay parks its applier, copies its files, and serves S/T/U
+  (tests: "relay snapshot", "relay tree").
+- Phase 3: done for the points that need a test. Retention (relay keeps what its children
+  need), wait-path log spam, epoch on receive, one snapshot at a time per relay, and a
+  four-node chain. Not done: the wait-versus-divergence case (not reproduced).
+- Phase 4: not done. `duck.upstream` rename, dynamic `max_replicas`, and a tree in
+  `replication_status()` are still to do.
+- Phase 5: partly done. Epochs are recorded on receive, so a relay answers readers after a
+  promotion. Automatic re-pointing of children to another upstream is not done.
+- Phase 6: partly done. 4-node chain test exists. Promotion and relay-down tests exist. The
+  benchmark with 0, 4 and 16 replicas is not done.
+- `node/`: design only. No `build.zig` and no code yet.
 
 ## Decisions needed (old list, kept for reference)
 
