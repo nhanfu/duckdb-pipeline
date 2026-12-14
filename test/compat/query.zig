@@ -226,6 +226,9 @@ test "numeric division, avg, jsonb, to_char, COLLATE and time zones run in DuckD
     // jsonb, the way Odoo reads translated fields.
     try same(&c, "SELECT id, name, name->>'vi_VN', name->'en_US', coalesce(name->>'vi_VN', name->>'en_US'), info, info->'a', info->'aa', info->>'aa' FROM product ORDER BY id");
     try same(&c, "SELECT id FROM product WHERE name ? 'vi_VN' OR name->>'en_US' = 'Chair' ORDER BY id");
+    // ->> with an index: Odoo reads a company-dependent field as (coalesce(col->'1', to_jsonb(NULL))->>0),
+    // and on a scalar ->>0 gives the scalar's text.
+    try same(&c, "SELECT id, (COALESCE(name->('en_US'::varchar), to_jsonb(NULL::varchar))->>0)::varchar, info->'a'->>0, info->'a'->>1, info->'a'->>-1, info->'b'->>0, info->'aa'->>0, info->'a'->0, info->'b'->0 FROM product ORDER BY id");
     try same(&c, "SELECT id, name || '{\"fr_FR\": \"Bureau\", \"en_US\": null}', jsonb_build_object('en_US', name->>'en_US', 'id', id, 'p', price) FROM product ORDER BY id");
     try same(&c, "SELECT id FROM product ORDER BY name->>'en_US' NULLS FIRST");
 

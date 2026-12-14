@@ -473,7 +473,9 @@ fn get(v: Value, key: Key) ?Value {
                 const i = if (idx < 0) n + idx else idx;
                 if (i >= 0 and i < n) return items[@intCast(i)];
             },
-            else => {},
+            .object => {},
+            // Postgres keeps a scalar as a one-element array: '"x"'::jsonb ->> 0 is x.
+            else => if (idx == 0 or idx == -1) return v,
         },
     }
     return null;
