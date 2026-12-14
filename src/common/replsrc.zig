@@ -115,6 +115,25 @@ pub fn waitReplicas(pos: u64, want: u32, timeout_ms: u32) void {
     }
 }
 
+/// Replicas seen in the last 10 minutes hold the log they still need, as long as that keeps it
+/// under `max_bytes`; a replica further behind copies a new snapshot when it comes back.
+const retain_ms: u64 = 10 * 60 * 1000;
+
+/// The oldest position a recent replica still needs, or null.
+pub fn retainFrom(end: u64, max_bytes: u64) ?u64 {
+    if (!g_rinit) return null;
+    _ = c.pthread_mutex_lock(&g_rmu);
+    defer _ = c.pthread_mutex_unlock(&g_rmu);
+    const now = msNow();
+    var low: ?u64 = null;
+    for (&g_replicas) |*r| {
+        if (!r.used or now - r.seen_ms > retain_ms) continue;
+        if (end -| r.flushed > max_bytes) continue;
+        if (low == null or r.flushed < low.?) low = r.flushed;
+    }
+    return low;
+}
+
 // ---------------------------------------------------------------- requests
 
 const Reader = struct {

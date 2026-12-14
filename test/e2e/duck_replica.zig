@@ -276,3 +276,158 @@ test "synchronous commit: a commit answers once a replica has it, read-your-writ
     p.stop();
     failed = false;
 }
+
+/// Autocommit inserts through one endpoint until stopped or the server goes away; remembers
+/// the highest key whose commit was answered.
+const AckWriter = struct {
+    c: cl.Cluster,
+    sock: []const u8,
+    first: usize,
+    acked: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn main(self: *AckWriter) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        self.c.gpa = arena.allocator();
+        var k = self.first;
+        while (!self.stop.load(.acquire)) : (k += 1) {
+            const sql = std.fmt.allocPrint(self.c.gpa, "INSERT INTO kv VALUES ({d}, 'acked')", .{k}) catch return;
+            const out = self.c.queryAt(self.sock, sql) catch return;
+            if (!std.mem.startsWith(u8, cl.lastLine(out), "C ")) return;
+            self.acked.store(k, .release);
+        }
+    }
+};
+
+fn waitStatus(c: *cl.Cluster, needle: []const u8, timeout_s: usize) ![]const u8 {
+    var st: []const u8 = "";
+    for (0..timeout_s * 10) |_| {
+        st = c.psqlQuiet(c.db_name, "SELECT duck.replication_status()") orelse "";
+        if (std.mem.indexOf(u8, st, needle) != null) return st;
+        c.io.sleep(.fromMilliseconds(100), .awake) catch {};
+    }
+    return cl.fail("status never showed {s}: {s}", .{ needle, st });
+}
+
+test "failover: a standby is promoted after the primary crashes, keeps every answered commit, and the other standby follows it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try cl.Cluster.init(a, std.testing.io, "duck_failover_p");
+    var s1 = try cl.Cluster.init(a, std.testing.io, "duck_failover_s1");
+    var s2 = try cl.Cluster.init(a, std.testing.io, "duck_failover_s2");
+    var failed = true;
+    defer {
+        s2.deinit(failed);
+        s1.deinit(failed);
+        p.deinit(failed);
+    }
+    // Both standbys confirm each commit, so either one can take over without losing it.
+    try p.init_db(conf ++ "\nduck.sync_replicas = 2\nduck.sync_timeout = 5000");
+    try p.start();
+    try p.waitListening(try p.mainSock(), 100);
+    _ = try p.psql(p.db_name, "CREATE TABLE kv(k int PRIMARY KEY, v text)");
+    _ = try p.psql(p.db_name, "CREATE PUBLICATION duck_ext_pub FOR TABLE kv");
+    try p.waitEndpoint("SELECT count(*) FROM kv", "0", 60);
+    _ = try p.psql(p.db_name, "INSERT INTO kv SELECT i, 'seed' FROM generate_series(1, 200) AS t(i)");
+    try s1.startStandbyOnPort(&p, p.pg_port + 1, "duck.route_reads = on");
+    try s2.startStandbyOnPort(&p, p.pg_port + 2, "duck.route_reads = on");
+    try s1.waitListening(try s1.mainSock(), 600);
+    try s2.waitListening(try s2.mainSock(), 600);
+    try waitConverged(&p, &s1, 60);
+    try waitConverged(&p, &s2, 60);
+    _ = try waitStatus(&p, "\"live\":true},{", 30);
+
+    // The primary crashes in the middle of a stream of commits.
+    var w = AckWriter{ .c = p, .sock = try p.mainSock(), .first = 10_000 };
+    const th = try std.Thread.spawn(.{}, AckWriter.main, .{&w});
+    p.sleepSec(2);
+    p.stopImmediate();
+    w.stop.store(true, .release);
+    th.join();
+    const acked = w.acked.load(.acquire);
+    try cl.expect(acked > 10_000, "the writer got no commit through before the crash", .{});
+
+    // s1 is promoted; its worker restarts as the primary of a new epoch.
+    try s1.promote();
+    const st1 = try waitStatus(&s1, "\"role\":\"primary\"", 60);
+    try cl.expect(jsonInt(st1, "epoch") == 1, "the promoted server should be in epoch 1: {s}", .{st1});
+    try s1.waitEndpoint("SELECT count(*) FROM kv WHERE k = 1", "1", 30);
+    const lost = endpointValue(&s1, try std.fmt.allocPrint(a, "SELECT count(*) FROM generate_series(10000, {d}) AS t(i) WHERE i NOT IN (SELECT k FROM kv)", .{acked}));
+    try cl.expect(std.mem.eql(u8, lost, "0"), "{s} answered commits up to {d} are missing on the promoted standby", .{ lost, acked });
+    const log1 = try s1.readLog();
+    try cl.expect(std.mem.indexOf(u8, log1, "promoted: epoch 1 starts at log position") != null, "no promotion record in the log", .{});
+    try cl.expect(std.mem.indexOf(u8, log1, "generation 1048576") != null, "the new epoch must take its own generation range", .{});
+
+    // The new primary takes writes (no other replica yet, so they do not wait).
+    const ins = try s1.query("INSERT INTO kv VALUES (50000, 'after failover')");
+    try cl.expect(std.mem.startsWith(u8, cl.lastLine(ins), "C "), "the promoted server refused a write: {s}", .{ins});
+
+    // s2 is pointed at s1 and follows it into epoch 1.
+    s2.stop();
+    try s2.followPrimary(&s1);
+    try s2.restart();
+    try s2.waitListening(try s2.mainSock(), 600);
+    _ = try s1.psql(s1.db_name, "INSERT INTO kv VALUES (50001, 'to the new standby')");
+    try waitConverged(&s1, &s2, 120);
+    const st2 = try waitStatus(&s2, "\"epoch\":1", 30);
+    try cl.expect(std.mem.indexOf(u8, st2, "\"role\":\"replica\"") != null, "s2 status: {s}", .{st2});
+    try cl.expect(std.mem.eql(u8, endpointValue(&s2, "SELECT v FROM kv WHERE k = 50001"), "to the new standby"), "s2 lost a write of the new primary", .{});
+
+    // A restart of the new primary is an ordinary restart, not a second promotion.
+    s1.stop();
+    try s1.restart();
+    try s1.waitListening(try s1.mainSock(), 600);
+    const st1b = try waitStatus(&s1, "\"role\":\"primary\"", 60);
+    try cl.expect(jsonInt(st1b, "epoch") == 1, "a restart started another epoch: {s}", .{st1b});
+    _ = try s1.psql(s1.db_name, "INSERT INTO kv VALUES (50002, 'after restart')");
+    try waitConverged(&s1, &s2, 60);
+
+    s2.stop();
+    s1.stop();
+    failed = false;
+}
+
+test "the primary keeps the log a recently seen standby still needs, past duck.log_keep_size" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try cl.Cluster.init(a, std.testing.io, "duck_replica_keep_p");
+    var s = try cl.Cluster.init(a, std.testing.io, "duck_replica_keep_s");
+    var failed = true;
+    defer {
+        s.deinit(failed);
+        p.deinit(failed);
+    }
+    // Segments of 64 kB and a log kept at two of them (128 kB). A standby seen in the last
+    // 10 minutes holds up to four times that (512 kB).
+    try p.init_db(conf);
+    try p.startWithEnv("DUCK_TEST_LOG_SEGMENT=65536");
+    try p.waitListening(try p.mainSock(), 100);
+    _ = try p.psql(p.db_name, "CREATE TABLE kv(k int PRIMARY KEY, v text)");
+    _ = try p.psql(p.db_name, "CREATE PUBLICATION duck_ext_pub FOR TABLE kv");
+    try p.waitEndpoint("SELECT count(*) FROM kv", "0", 60);
+    try s.startStandby(&p, "duck.route_reads = on");
+    try s.waitListening(try s.mainSock(), 600);
+    try waitConverged(&p, &s, 60);
+    s.stop();
+    // About 300 kB of log while the standby is down: more than the 128 kB kept for nobody,
+    // less than the 512 kB a standby can hold.
+    const big = try a.alloc(u8, 20_000);
+    @memset(big, 'y');
+    for (0..15) |i| {
+        _ = try p.psql(p.db_name, try std.fmt.allocPrint(a, "INSERT INTO kv VALUES ({d}, '{s}')", .{ i, big }));
+    }
+    // Let the primary's trim run (every 10 s).
+    _ = try p.psql(p.db_name, "SELECT pg_sleep(12)");
+    const pst = try p.psql(p.db_name, "SELECT duck.replication_status()");
+    try cl.expect(jsonInt(pst, "log_bytes") > 2 * 65536, "the primary trimmed the log the standby needs: {s}", .{pst});
+    try s.restart();
+    try s.waitListening(try s.mainSock(), 600);
+    try waitConverged(&p, &s, 120);
+    try cl.expect(countOf(try s.readLog(), "copied a snapshot") == 1, "the standby copied a new snapshot although the primary kept its log", .{});
+    s.stop();
+    p.stop();
+    failed = false;
+}

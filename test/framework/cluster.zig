@@ -116,7 +116,12 @@ pub const Cluster = struct {
     /// Makes this cluster a hot standby of `primary` (pg_basebackup -R), one port above it,
     /// with its own DuckDB file and duck.primary_conninfo pointing at the primary, and starts it.
     pub fn startStandby(self: *Cluster, primary: *Cluster, extra: []const u8) !void {
-        self.pg_port = primary.pg_port + 1;
+        return self.startStandbyOnPort(primary, primary.pg_port + 1, extra);
+    }
+
+    /// Like startStandby, on the given port (for more than one standby).
+    pub fn startStandbyOnPort(self: *Cluster, primary: *Cluster, port: u16, extra: []const u8) !void {
+        self.pg_port = port;
         const pport = try std.fmt.allocPrint(self.gpa, "{d}", .{primary.pg_port});
         const r = try run(self, &.{ try join(self.gpa, self.pg_bin, "pg_basebackup"), "-h", primary.sock, "-p", pport, "-U", primary.user, "-D", self.pgdata, "-X", "stream", "-R", "-c", "fast" });
         if (!exitedOk(r.term)) return fail("pg_basebackup: {s}", .{tail(r.stderr)});
@@ -168,6 +173,27 @@ pub const Cluster = struct {
         self.refreshKeys();
         _ = run(self, &.{ self.pg_bin_path("pg_ctl"), "-D", self.pgdata, "-m", "immediate", "stop" }) catch {};
         self.started = false;
+    }
+
+    /// Promotes a hot standby (pg_ctl promote) and waits for Postgres to take writes.
+    pub fn promote(self: *Cluster) !void {
+        const r = try run(self, &.{ self.pg_bin_path("pg_ctl"), "-D", self.pgdata, "-w", "promote" });
+        if (!exitedOk(r.term)) return fail("pg_ctl promote: {s}", .{tail(r.stderr)});
+    }
+
+    /// Points a stopped standby at another primary, for Postgres and for duck.
+    pub fn followPrimary(self: *Cluster, primary: *Cluster) !void {
+        const conf = try std.fmt.allocPrint(self.gpa,
+            \\
+            \\primary_conninfo = 'host={s} port={d} user={s}'
+            \\duck.primary_conninfo = 'host={s} port={d} dbname={s}'
+            \\
+        , .{ primary.sock, primary.pg_port, primary.user, primary.sock, primary.pg_port, primary.db_name });
+        // pg_basebackup -R wrote primary_conninfo to postgresql.auto.conf, which is read last.
+        const auto_path = try join(self.gpa, self.pgdata, "postgresql.auto.conf");
+        var file = try Dir.cwd().openFile(self.io, auto_path, .{ .mode = .read_write });
+        defer file.close(self.io);
+        try file.writePositionalAll(self.io, conf, try file.length(self.io));
     }
 
     fn pg_bin_path(self: *Cluster, name: []const u8) []const u8 {

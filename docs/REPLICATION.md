@@ -42,6 +42,8 @@ endpoint, and read replicas replay it. This file describes the design and how to
   `gen_random_uuid()`, `uuid()`, `uuidv4()`, `uuidv7()`. Compute such values in the client
   and pass them as literals. Reads may use them.
 - Retention: the log is kept at about `duck.log_keep_size` (whole old segments are removed).
+  A replica seen in the last 10 minutes holds the segments it still needs, up to four times
+  `duck.log_keep_size`; a replica further behind copies a new snapshot when it comes back.
 
 ### Settings
 
@@ -97,7 +99,7 @@ How it works:
   "this DuckDB file is a read-only replica", `SET`/`RESET` are allowed. Through Postgres, the
   standby already refuses writes; reads of wtdo tables go to the replica's DuckDB file.
 - Promotion: when the standby is promoted, the worker finishes replaying what it has and
-  restarts as a primary on the same files and log.
+  restarts as a primary on the same files and log (see Failover below).
 
 Functions on the primary (created by the worker when `duck.log = on`, `EXECUTE` revoked from
 `PUBLIC`, so the replica connects as a superuser or a role granted them):
@@ -113,6 +115,34 @@ Functions on the primary (created by the worker when `duck.log = on`, `EXECUTE` 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `duck.primary_conninfo` | empty | libpq connection string to the primary, used by a standby. Without `dbname`, the worker's own database name is used. A standby without it keeps no DuckDB copy and waits to be promoted. |
+
+### Failover
+
+Promote a standby the usual Postgres way (`pg_ctl promote`, `SELECT pg_promote()`, or the HA
+manager). Its duck worker then:
+
+1. applies every record it received, and stops (Postgres restarts it as a primary after 5 s);
+2. starts a new epoch: it writes an `E` record at the end of its log, holding the new epoch
+   and the position where it starts, and adds the pair to `<database_file>.dlog/history`;
+3. takes a generation range of its own (epoch × 2^20), so no record it writes reuses an
+   encryption nonce of the old primary, which may have written past this log's end;
+4. drops `<database_file>.repl/` and answers writes.
+
+A commit the old primary had not finished when the replica's log ends (an intent without its
+`C`) is rolled back: the `E` record ends it on every replica. With `duck.sync_replicas` at
+least 1 and the promoted replica among the confirming ones, every commit the old primary
+answered is in the new primary's log.
+
+Point the other standbys at the new primary (Postgres `primary_conninfo` and
+`duck.primary_conninfo`) and restart them. Each sends its epoch and position with every log
+request. A replica whose log ends at or before the position where the new epoch starts goes
+on from its own log and follows the new epoch; one that received records past it (from the
+old primary only) copies a new snapshot. A restart of the new primary is an ordinary restart,
+not another promotion.
+
+The old primary must not take writes again (fence it); to bring it back, rebuild it as a
+standby of the new primary (`pg_basebackup`, or `pg_rewind` for Postgres). Its duck worker
+then copies a snapshot because it has no replica state.
 
 ### Synchronous commit and read-your-writes
 
@@ -154,7 +184,12 @@ run `SELECT duck.wait_seq(<seq>)` on the replica before reading. Both are open t
 - A replica that restarts loses the `SET` state of the primary sessions that were open.
 - Dropping a partition file through the endpoint does not wait for `duck.sync_replicas`.
 - Not supported on Windows.
-- Fencing a failed primary is left to the HA manager (Patroni or similar).
+- Fencing a failed primary, choosing which standby to promote and pointing the others at it
+  are left to the HA manager (Patroni or similar).
+- A standby promoted while it was about to copy a new snapshot (after it diverged or fell
+  behind) has no replica state and opens its DuckDB file as it is; rebuild it from the new
+  primary's data instead.
+- At most 4095 promotions over the life of a log (generation range).
 
 ### Cost
 
