@@ -14,6 +14,16 @@ pub fn build(b: *std.Build) void {
     tc.addIncludePath(.{ .cwd_relative = duckdb_dir });
     const duck_c = tc.createModule();
 
+    const pq_include = b.option([]const u8, "pq_include", "Directory containing libpq-fe.h") orelse "/usr/include/postgresql";
+    const pqtc = b.addTranslateC(.{
+        .root_source_file = b.path("src/pq_c.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    pqtc.addIncludePath(.{ .cwd_relative = pq_include });
+    const pq_c = pqtc.createModule();
+
     const exe = b.addExecutable(.{
         .name = "duck-node",
         .root_module = b.createModule(.{
@@ -24,6 +34,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addImport("duckc", duck_c);
+    exe.root_module.addImport("pqc", pq_c);
+    exe.root_module.linkSystemLibrary("pq", .{});
     exe.root_module.addLibraryPath(.{ .cwd_relative = duckdb_dir });
     exe.root_module.linkSystemLibrary("duckdb", .{});
     exe.root_module.addRPath(.{ .cwd_relative = duckdb_dir });
@@ -41,6 +53,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     tests.root_module.addImport("duckc", duck_c);
+    tests.root_module.addImport("pqc", pq_c);
+    tests.root_module.linkSystemLibrary("pq", .{});
     tests.root_module.addLibraryPath(.{ .cwd_relative = duckdb_dir });
     tests.root_module.linkSystemLibrary("duckdb", .{});
     tests.root_module.addRPath(.{ .cwd_relative = duckdb_dir });

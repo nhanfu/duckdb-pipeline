@@ -11,6 +11,8 @@ pub const Config = struct {
     read_idle_timeout_s: u32 = 300,
     read_tls_cert: []const u8 = "",
     read_tls_key: []const u8 = "",
+    upstream: []const u8 = "",
+    data_file: []const u8 = "",
 };
 
 pub const ParseError = error{ BadLine, UnknownKey, BadValue, MissingValue, TlsHalfSet };
@@ -54,6 +56,10 @@ fn setKey(cfg: *Config, key: []const u8, val: []const u8) ParseError!void {
         cfg.read_tls_cert = val;
     } else if (std.mem.eql(u8, key, "duck.read_tls_key")) {
         cfg.read_tls_key = val;
+    } else if (std.mem.eql(u8, key, "duck.upstream")) {
+        cfg.upstream = val;
+    } else if (std.mem.eql(u8, key, "duck.data_file")) {
+        cfg.data_file = val;
     } else {
         return error.UnknownKey;
     }

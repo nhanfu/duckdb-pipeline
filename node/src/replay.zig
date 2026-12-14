@@ -138,6 +138,38 @@ test "splitFrame reads the tag and the request text" {
     try std.testing.expectEqualStrings("SEL", f.sql);
 }
 
+/// How many entries can be applied now: everything before the first commit intent whose
+/// decision is not in `entries` yet. The rest waits for the next batch.
+pub fn safeCut(entries: []const Entry) usize {
+    for (entries, 0..) |e, i| {
+        if (e.h.kind != .frame or e.h.flags & record.flag_intent == 0) continue;
+        var decided = false;
+        for (entries[i + 1 ..]) |f| {
+            switch (f.h.kind) {
+                .restart, .in_doubt, .epoch => {
+                    decided = true;
+                    break;
+                },
+                .commit, .abort => if (f.h.session == e.h.session) {
+                    decided = true;
+                    break;
+                },
+                else => {},
+            }
+        }
+        if (!decided) return i;
+    }
+    return entries.len;
+}
+
+test "safeCut holds back a commit intent until its decision arrives" {
+    const intent: Entry = .{ .h = .{ .kind = .frame, .flags = record.flag_intent, .req = 'Q', .len = 0, .gen = 1, .session = 3, .lsn = 0 }, .payload = "" };
+    const commit: Entry = .{ .h = .{ .kind = .commit, .flags = 0, .req = 0, .len = 0, .gen = 1, .session = 3, .lsn = 0 }, .payload = "" };
+    const other: Entry = .{ .h = .{ .kind = .frame, .flags = 0, .req = 'Q', .len = 0, .gen = 1, .session = 4, .lsn = 0 }, .payload = "" };
+    try std.testing.expectEqual(@as(usize, 1), safeCut(&.{ other, intent }));
+    try std.testing.expectEqual(@as(usize, 3), safeCut(&.{ other, intent, commit }));
+}
+
 fn scalarText(db: c.duckdb_database, sql: [:0]const u8, a: std.mem.Allocator) ![]u8 {
     var conn: c.duckdb_connection = undefined;
     if (c.duckdb_connect(db, &conn) != c.DuckDBSuccess) return error.ReplayFailed;
