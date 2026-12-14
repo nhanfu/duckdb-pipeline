@@ -44,6 +44,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
 #include "utils/array.h"
@@ -2341,6 +2342,14 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 		{
 			if (!scale_cols && const_scale(e.scale))
 				out->cols[k].scale = e.scale;
+			else if ((q->groupClause != NIL || q->hasAggs) && !contain_agg_clause((Node *) te->expr))
+			{
+				/*
+				 * A group key: its scale reads the rows of the group too, and equal values
+				 * (1.0, 1.00) share a group, so the group shows the widest scale.
+				 */
+				appendStringInfo(&scales, ", max(%s) AS c%d_s", e.scale, k + 1);
+			}
 			else
 				appendStringInfo(&scales, ", %s AS c%d_s", e.scale, k + 1);
 		}

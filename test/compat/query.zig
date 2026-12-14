@@ -110,6 +110,9 @@ test "SELECTs on compat tables run in DuckDB and give the rows Postgres gives" {
     // Aggregates and grouping.
     try same(&c, "SELECT count(*), count(qty), sum(qty), min(name), max(created), sum(big), sum(price) FROM partner");
     try same(&c, "SELECT company_id, count(*), sum(qty) FROM partner GROUP BY company_id HAVING count(*) > 1 ORDER BY company_id");
+    // A numeric without a typmod (its scale comes from each value) as a GROUP BY key, as in stock.
+    try same(&c, "SELECT amount, company_id, count(*) FROM partner GROUP BY amount, company_id ORDER BY 1, 2");
+    try same(&c, "SELECT amount * 2, sum(qty) FROM partner GROUP BY amount ORDER BY 1");
     try same(&c, "SELECT company_id, bool_and(active), bool_or(active), string_agg(name, ',' ORDER BY id) FROM partner GROUP BY company_id ORDER BY company_id NULLS FIRST");
     try same(&c, "SELECT count(DISTINCT company_id), array_agg(id ORDER BY id) FROM partner");
     // Joins, subqueries, CTEs and set operations.
