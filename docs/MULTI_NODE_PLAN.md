@@ -101,10 +101,15 @@ Status: plan, revised after review. No code changed yet.
 - Phase 3: done for the points that need a test. Retention (relay keeps what its children
   need), wait-path log spam, epoch on receive, one snapshot at a time per relay, and a
   four-node chain. Not done: the wait-versus-divergence case (not reproduced).
-- Phase 4: not done. `duck.upstream` rename, dynamic `max_replicas`, and a tree in
-  `replication_status()` are still to do.
+- Phase 4: partly done. `duck.upstream` takes an ordered list of upstreams; the reader
+  uses the first that answers and moves on when a read fails. `replication_status` reports
+  the index and count. Not done: `duck.upstream` replaces `duck.log_source_conninfo` (the old
+  name still works), `max_replicas` is still a fixed 32, and the status does not show the
+  tree of children below a relay.
 - Phase 5: partly done. Epochs are recorded on receive, so a relay answers readers after a
-  promotion. Automatic re-pointing of children to another upstream is not done.
+  promotion. A reader moves to the next upstream when its relay is down (test
+  "upstream list"). Not done: children are not re-pointed by the server; the list is set in
+  configuration, and a reader that is ahead of its new upstream is not tested.
 - Phase 6: partly done. 4-node chain test exists. Promotion and relay-down tests exist. The
   benchmark with 0, 4 and 16 replicas is not done.
 - `node/`: design only. No `build.zig` and no code yet.
