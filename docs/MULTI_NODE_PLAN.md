@@ -145,8 +145,8 @@ Status: plan, revised after review. No code changed yet.
   file attached READ_ONLY. Checked with psql against a node synced from a real primary: the right
   token returns 2000 rows, a wrong one is refused, an INSERT is refused by the read-only attach.
   Not done: TLS, extended query protocol, concurrent clients, and a Zig integration test of the
-  endpoint (the psql checks above were manual). Not done: the endpoint itself, TLS (OpenSSL), client authentication, and the
-  read-key role (the node needs SELECT on `duck.encryption_key`, which is revoked from PUBLIC). Resume with new primary writes is not yet tested.
+  endpoint (the psql checks above were manual). Not done: TLS (OpenSSL), client authentication
+  beyond the token, and the read-key role (the node needs SELECT on `duck.encryption_key`, which is revoked from PUBLIC). Resume with new primary writes is not yet tested.
 
 ## Decisions needed (old list, kept for reference)
 
