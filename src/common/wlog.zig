@@ -41,17 +41,18 @@ pub fn openPrimary(db_path: []const u8, key_hex: []const u8) bool {
     g_db_path = db_path;
     const key = dlog.deriveKey(key_hex) orelse return refuse("the encryption key is not 64 hex characters");
     replog.applyLogSegmentEnv();
+    // A replica that was promoted starts a new epoch where its log ends. Every record after
+    // that point is the new primary's, so the old primary's records past it (which this
+    // server never received) are cut off from the history. A log with no records after the
+    // replica's snapshot starts at the snapshot's position, the same as the primary's log.
+    const promo = replica.promotionInfo(db_path);
     const dir = logDir(gpa, db_path) catch return refuse("out of memory");
-    const log = dlog.Log.open(dir, key, replog.settings.seg_size, replog.settings.keep_bytes, 0) catch |e| {
+    const log = dlog.Log.open(dir, key, replog.settings.seg_size, replog.settings.keep_bytes, if (promo) |pr| pr.st.applied else 0) catch |e| {
         std.debug.print("duck: cannot open the duck log {s}: {s}\n", .{ dir, @errorName(e) });
         return false;
     };
     const hist_path = std.fmt.allocPrint(gpa, "{s}/history", .{dir}) catch return refuse("out of memory");
     g_history = dlog.History.load(hist_path);
-    // A replica that was promoted starts a new epoch where its log ends. Every record after
-    // that point is the new primary's, so the old primary's records past it (which this
-    // server never received) are cut off from the history.
-    const promo = replica.promotionInfo(db_path);
     var new_epoch: u64 = 0;
     if (promo) |pr| {
         new_epoch = @max(pr.history.current(), pr.st.epoch, g_history.current()) + 1;

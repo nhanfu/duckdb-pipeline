@@ -193,6 +193,20 @@ fn noteEpoch(db_path: []const u8, epoch: u64, fork: u64) !void {
     replsrc.noteRelayEpoch(epoch, fork);
 }
 
+/// Adds the epochs of records that are now on disk to the history. A relay serves its readers
+/// from this history, so it must know an epoch as soon as its record is durable, not when the
+/// applier gets to it.
+fn noteReceivedEpochs(db_path: []const u8, recs: []const u8, start_pos: u64, key: dlog.Key, plain: *std.ArrayList(u8)) !void {
+    var off: usize = 0;
+    var pos = start_pos;
+    while (off < recs.len) {
+        const rec = dlog.decodeRecord(recs[off..], pos, key, plain, gpa) orelse return;
+        if (rec.h.kind == .epoch) if (decodeEpoch(rec.payload)) |e| try noteEpoch(db_path, e[0], e[1]);
+        off += @intCast(rec.h.size());
+        pos += rec.h.size();
+    }
+}
+
 pub fn decodeEpoch(payload: []const u8) ?[2]u64 {
     if (payload.len < 16) return null;
     return .{ std.mem.readInt(u64, payload[0..8], .little), std.mem.readInt(u64, payload[8..16], .little) };
@@ -825,7 +839,9 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         if (recs.len == 0) continue;
         // Check every record before it is kept: whole, at the right position, and authentic.
         var off: usize = 0;
+        const batch_start = log.end;
         var pos = log.end;
+        var saw_epoch = false;
         while (off < recs.len) {
             const rec = dlog.decodeRecord(recs[off..], pos, key, &check_plain, gpa) orelse {
                 std.debug.print("duck: replica got a log record it cannot read at position {d}; asking again\n", .{pos});
@@ -833,6 +849,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
             };
             if (rec.h.kind == .epoch) if (decodeEpoch(rec.payload)) |e| {
                 recv_epoch = e[0];
+                saw_epoch = true;
             };
             off += @intCast(rec.h.size());
             pos += rec.h.size();
@@ -848,6 +865,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         };
         log.unlock();
         try log.sync();
+        if (saw_epoch) try noteReceivedEpochs(db_path, recs[0..off], batch_start, key, &check_plain);
         setStatus("received", log.end);
         log.trim(appliedPos());
     }
