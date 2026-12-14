@@ -129,6 +129,13 @@ test "SELECTs on compat tables run in DuckDB and give the rows Postgres gives" {
     try same(&c, "SELECT id FROM partner WHERE company_id IN (SELECT id FROM company WHERE name <> 'Acme') ORDER BY id");
     try same(&c, "SELECT c.id FROM company c WHERE NOT EXISTS (SELECT 1 FROM partner p WHERE p.company_id = c.id) ORDER BY 1");
     try same(&c, "SELECT id, (SELECT name FROM company c WHERE c.id = p.company_id) FROM partner p ORDER BY id");
+    // Subqueries of a numeric whose scale comes from the rows (unconstrained numeric).
+    try same(&c, "SELECT id, (SELECT max(amount) FROM partner q WHERE q.company_id = p.company_id) FROM partner p ORDER BY id");
+    try same(&c, "SELECT id, (SELECT amount FROM partner q WHERE q.company_id = p.company_id ORDER BY q.id DESC LIMIT 1) FROM partner p ORDER BY id");
+    try same(&c, "SELECT id, COALESCE((SELECT amount FROM partner q WHERE q.id = p.id + 1), 1.0) FROM partner p ORDER BY id");
+    try same(&c, "SELECT id, (SELECT amount FROM partner q WHERE q.id = p.id) * 2 FROM partner p ORDER BY id");
+    try same(&c, "SELECT id FROM partner WHERE amount IN (SELECT amount FROM partner WHERE amount > 0) ORDER BY id");
+    try same(&c, "SELECT id FROM partner WHERE amount > ALL (SELECT amount FROM partner WHERE id <> 2 AND amount IS NOT NULL) ORDER BY id");
     try same(&c, "WITH t AS (SELECT company_id, count(*) AS n FROM partner GROUP BY company_id) SELECT c.name, t.n FROM t JOIN company c ON c.id = t.company_id ORDER BY 1");
     // Recursive CTEs, shaped like the ir_ui_view inheritance walk.
     try same(&c, "WITH RECURSIVE t(n, s) AS (SELECT id, price FROM partner WHERE id = 1 UNION SELECT p.id, p.price FROM partner p JOIN t ON p.id = t.n + 1 WHERE p.id <= 4) SELECT * FROM t ORDER BY n");

@@ -1541,6 +1541,23 @@ scalar_array_expr(Ctx *ctx, ScalarArrayOpExpr *s)
 	return dexpr(buf.data, NULL);
 }
 
+/*
+ * A one-column subquery whose values are compared (IN / ANY / ALL). A numeric whose scale comes
+ * from the rows has its scale as a second column (c1_s), which a comparison does not need.
+ */
+static char *
+subquery_value(Ctx *ctx, Query *sub, OutInfo **outp)
+{
+	char	   *sql = deparse_query(ctx, sub, NIL, false, false, outp);
+	OutInfo    *out = *outp;
+
+	if (out->n != 1)
+		fail(ctx, "a subquery of %d columns", out->n);
+	if (is_num(out->cols[0].type) && out->cols[0].scale == NULL)
+		return psprintf("SELECT c1 FROM (%s) AS sub_v", sql);
+	return sql;
+}
+
 static DExpr
 sublink_expr(Ctx *ctx, SubLink *s)
 {
@@ -1578,9 +1595,7 @@ sublink_expr(Ctx *ctx, SubLink *s)
 					fail(ctx, "%s ANY / ALL subquery", info.name);
 				check_comparison(ctx, info.name, lt, rt, op->inputcollid);
 				L = expr(ctx, l);
-				sql = deparse_query(ctx, sub, NIL, false, false, &out);
-				if (out->n != 1)
-					fail(ctx, "a subquery of %d columns", out->n);
+				sql = subquery_value(ctx, sub, &out);
 				if (strcmp(info.name, "=") == 0 && s->subLinkType == ANY_SUBLINK)
 					return dexpr(psprintf("(%s IN (%s))", L.sql, sql), NULL);
 				return dexpr(psprintf("(%s %s %s (%s))", L.sql, info.name,
@@ -1590,14 +1605,18 @@ sublink_expr(Ctx *ctx, SubLink *s)
 			{
 				Oid			t;
 
-				sql = deparse_query(ctx, sub, NIL, false, false, &out);
+				char	   *full = deparse_query(ctx, sub, NIL, false, false, &out);
+
 				if (out->n != 1)
 					fail(ctx, "a subquery of %d columns", out->n);
 				t = out->cols[0].type;
-				sql = psprintf("(%s)", sql);
 				if (!is_num(t))
-					return dexpr(sql, NULL);
-				return dexpr(sql, out->cols[0].scale ? out->cols[0].scale : scale_of_value(sql));
+					return dexpr(psprintf("(%s)", full), NULL);
+				if (out->cols[0].scale)
+					return dexpr(psprintf("(%s)", full), out->cols[0].scale);
+				/* The scale comes from the rows: the subquery gives it as a second column, c1_s. */
+				return dexpr(psprintf("(SELECT c1 FROM (%s) AS sub_v)", full),
+							 psprintf("(SELECT c1_s FROM (%s) AS sub_s)", full));
 			}
 		default:
 			fail(ctx, "a subquery of kind %d", (int) s->subLinkType);
