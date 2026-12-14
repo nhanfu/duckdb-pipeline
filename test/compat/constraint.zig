@@ -223,6 +223,17 @@ const script =
     \\INSERT INTO selfdel VALUES (1, NULL), (2, 1), (3, 2), (4, 3), (5, NULL);
     \\DELETE FROM selfdel WHERE id = 2;
     \\SELECT * FROM selfdel ORDER BY id;
+    \\CREATE TABLE jn(id int PRIMARY KEY);
+    \\CREATE TABLE co(id int, j1 int REFERENCES jn ON DELETE SET NULL, j2 int REFERENCES jn ON DELETE SET NULL);
+    \\INSERT INTO jn VALUES (1), (2), (3), (4), (5), (6);
+    \\INSERT INTO co VALUES (3, 5, 6);
+    \\BEGIN;
+    \\INSERT INTO co VALUES (1, 1, 2), (2, 3, 2);
+    \\DELETE FROM jn WHERE id IN (1, 2);
+    \\SELECT * FROM co ORDER BY id;
+    \\COMMIT;
+    \\DELETE FROM jn WHERE id IN (5, 6);
+    \\SELECT * FROM co ORDER BY id;
     \\
     \\\echo == deferred foreign keys
     \\CREATE TABLE dp(id int PRIMARY KEY);

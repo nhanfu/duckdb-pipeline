@@ -209,6 +209,7 @@ typedef struct Frame
 	SubTransactionId subid;
 	MemoryContext cxt;
 	List	   *events;
+	bool		spill;			/* a foreign key action's statement: its events wait for the outer one */
 } Frame;
 
 /* What SET CONSTRAINTS said: about one constraint, or (conoid invalid) about all. */
@@ -272,6 +273,15 @@ struct DuckpgChecks
 
 static List *frames = NIL;		/* of Frame, newest first */
 static List *deferred = NIL;	/* of Event, in TopTransactionContext */
+
+/*
+ * The events of the statements that foreign key actions ran (ON DELETE SET NULL...), in
+ * TopTransactionContext. Postgres runs those statements without firing their triggers and
+ * fires them after the rest of the outer statement's: a row that two actions change is checked
+ * once both have.
+ */
+static List *spilled = NIL;
+static Oid	spill_relid = InvalidOid;	/* the table of the action statement starting now */
 static List *set_states = NIL;	/* of SetState, newest first */
 static List *active = NIL;		/* of DuckpgChecks: the writes running now */
 static bool callbacks_registered = false;
@@ -290,6 +300,8 @@ reset_all(void)
 {
 	frames = NIL;
 	deferred = NIL;
+	spilled = NIL;
+	spill_relid = InvalidOid;
 	set_states = NIL;
 	active = NIL;
 	new_relids = NIL;
@@ -366,6 +378,8 @@ constraint_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTra
 	{
 		frames = drop_newer(frames, offsetof(Frame, subid), mySubid);
 		deferred = drop_newer(deferred, offsetof(Event, subid), mySubid);
+		spilled = drop_newer(spilled, offsetof(Event, subid), mySubid);
+		spill_relid = InvalidOid;
 		set_states = drop_newer(set_states, offsetof(SetState, subid), mySubid);
 		active = drop_newer(active, offsetof(DuckpgChecks, subid), mySubid);
 		new_relids = NIL;
@@ -377,6 +391,7 @@ constraint_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTra
 	{
 		retag(frames, offsetof(Frame, subid), mySubid, parentSubid);
 		retag(deferred, offsetof(Event, subid), mySubid, parentSubid);
+		retag(spilled, offsetof(Event, subid), mySubid, parentSubid);
 		retag(set_states, offsetof(SetState, subid), mySubid, parentSubid);
 		retag(active, offsetof(DuckpgChecks, subid), mySubid, parentSubid);
 	}
@@ -954,6 +969,7 @@ duckpg_checks_begin(Relation rel, EState *estate, void (*flush) (void *arg), voi
 	ListCell   *lc;
 	HASHCTL		ctl;
 	MemoryContext old;
+	Frame	   *f;
 	int			i;
 
 	c->rel = rel;
@@ -996,7 +1012,12 @@ duckpg_checks_begin(Relation rel, EState *estate, void (*flush) (void *arg), voi
 	old = MemoryContextSwitchTo(TopTransactionContext);
 	active = lappend(active, c);
 	MemoryContextSwitchTo(old);
-	(void) find_frame(estate, true);
+	f = find_frame(estate, true);
+	if (OidIsValid(spill_relid) && spill_relid == c->relid)
+	{
+		f->spill = true;
+		spill_relid = InvalidOid;
+	}
 	return c;
 }
 
@@ -1440,7 +1461,7 @@ ri_run(RiInfo *ri, int kind, Relation fk, Relation pk, Datum *vals, bool *nulls,
 	Relation	owner_rel = (kind == PLAN_CHECK || kind == PLAN_PKMATCH) ? pk : fk;
 	Oid			save_userid;
 	int			save_sec;
-	int			rc;
+	volatile int rc;
 	int			i;
 
 	if (ri->plans[kind] == NULL)
@@ -1474,8 +1495,18 @@ ri_run(RiInfo *ri, int kind, Relation fk, Relation pk, Datum *vals, bool *nulls,
 	GetUserIdAndSecContext(&save_userid, &save_sec);
 	SetUserIdAndSecContext(RelationGetForm(owner_rel)->relowner,
 						   save_sec | SECURITY_LOCAL_USERID_CHANGE | SECURITY_NOFORCE_RLS);
-	rc = SPI_execute_plan(ri->plans[kind], args, argnulls, false,
-						  (kind == PLAN_CHECK || kind == PLAN_PKMATCH || kind == PLAN_RESTRICT || kind == PLAN_LIVE) ? 1 : 0);
+	if (kind >= PLAN_CASCADE_DEL)
+		spill_relid = ri->fk_relid;
+	PG_TRY();
+	{
+		rc = SPI_execute_plan(ri->plans[kind], args, argnulls, false,
+							  (kind == PLAN_CHECK || kind == PLAN_PKMATCH || kind == PLAN_RESTRICT || kind == PLAN_LIVE) ? 1 : 0);
+	}
+	PG_FINALLY();
+	{
+		spill_relid = InvalidOid;
+	}
+	PG_END_TRY();
 	SetUserIdAndSecContext(save_userid, save_sec);
 	if (rc < 0)
 		elog(ERROR, "duckpg: SPI_execute_plan failed: %s", SPI_result_code_string(rc));
@@ -1735,6 +1766,40 @@ fire_one(Event *e, bool deferred_check, EState *estate)
 		fire_fk(e, deferred_check);
 }
 
+/* Whether `e` waits for commit; then it joins `deferred`. */
+static bool
+defer_event(Event *e)
+{
+	MemoryContext old;
+
+	if (!e->deferrable || !is_deferred(e->conoid, e->initdeferred))
+		return false;
+	old = MemoryContextSwitchTo(TopTransactionContext);
+	deferred = lappend(deferred, copy_event(e, TopTransactionContext));
+	MemoryContextSwitchTo(old);
+	return true;
+}
+
+/*
+ * Fires the events that foreign key actions' statements left after the first `from` of
+ * `spilled` (those left before belong to an outer statement), with the ones they leave in turn.
+ * A check finds its row gone when a later action changed it again.
+ */
+static void
+fire_spilled(int from, EState *estate)
+{
+	while (list_length(spilled) > from)
+	{
+		Event	   *e = list_nth(spilled, from);
+
+		spilled = list_delete_nth_cell(spilled, from);
+		if (defer_event(e))
+			continue;
+		fire_one(e, true, estate);
+		ResetPerTupleExprContext(estate);
+	}
+}
+
 /* Fires `events`, but those of constraints deferred now, which wait for commit. */
 static void
 fire_events(List *events)
@@ -1742,6 +1807,7 @@ fire_events(List *events)
 	EState	   *estate = NULL;
 	ListCell   *lc;
 	bool		connected = false;
+	int			from = list_length(spilled);
 
 	foreach(lc, events)
 	{
@@ -1766,6 +1832,8 @@ fire_events(List *events)
 		ResetPerTupleExprContext(estate);
 	}
 	if (connected)
+		fire_spilled(from, estate);
+	if (connected)
 	{
 		FreeExecutorState(estate);
 		if (SPI_finish() != SPI_OK_FINISH)
@@ -1778,6 +1846,7 @@ static void
 fire_deferred(bool all)
 {
 	EState	   *estate;
+	int			from = list_length(spilled);
 
 	if (deferred == NIL)
 		return;
@@ -1804,6 +1873,7 @@ fire_deferred(bool all)
 		deferred = list_delete_ptr(deferred, pick);
 		fire_one(pick, true, estate);
 		ResetPerTupleExprContext(estate);
+		fire_spilled(from, estate);
 	}
 	FreeExecutorState(estate);
 	if (SPI_finish() != SPI_OK_FINISH)
@@ -1821,7 +1891,16 @@ duckpg_checks_fire(void *estate)
 		return;
 	frames = list_delete_ptr(frames, f);
 	events = f->events;
-	if (events != NIL)
+	if (f->spill)
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+		ListCell   *lc;
+
+		foreach(lc, events)
+			spilled = lappend(spilled, copy_event(lfirst(lc), TopTransactionContext));
+		MemoryContextSwitchTo(old);
+	}
+	else if (events != NIL)
 		fire_events(events);
 	MemoryContextDelete(f->cxt);
 }
