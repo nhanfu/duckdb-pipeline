@@ -630,6 +630,14 @@ const ApplyThread = struct {
 
     fn main(self: *ApplyThread) void {
         while (true) {
+            if (build_options.test_hooks and testPaused(self.ap.db_path, ".pause_apply")) {
+                if (self.stop.load(.acquire)) {
+                    self.result.store(3, .release);
+                    return;
+                }
+                os.sleepMs(100);
+                continue;
+            }
             const seen = self.ap.log.flushedPos();
             self.ap.applyAvailable() catch |e| {
                 if (e != error.Diverged) std.debug.print("duck: replica cannot apply the log: {s}\n", .{@errorName(e)});
@@ -656,8 +664,8 @@ fn sleepOrStop(ms: u32, should_stop: ?*const fn () bool) bool {
     return false;
 }
 
-fn testPaused(db_path: []const u8) bool {
-    const p = std.fmt.allocPrintSentinel(gpa, "{s}.pause", .{db_path}, 0) catch return false;
+fn testPaused(db_path: []const u8, suffix: []const u8) bool {
+    const p = std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ db_path, suffix }, 0) catch return false;
     defer gpa.free(p);
     return std.c.access(p.ptr, std.c.F_OK) == 0;
 }
@@ -783,7 +791,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         }
         _ = arena.reset(.retain_capacity);
         const a = arena.allocator();
-        if (build_options.test_hooks and testPaused(db_path)) {
+        if (build_options.test_hooks and testPaused(db_path, ".pause")) {
             if (sleepOrStop(100, should_stop)) return .stopped;
             continue;
         }
