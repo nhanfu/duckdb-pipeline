@@ -17,6 +17,9 @@
  * "DuckScan": a scan that reads the columns the query needs from DuckDB, on the same
  * connection and transaction, so it sees this transaction's own rows. Postgres evaluates
  * the conditions and everything above the scan.
+ *
+ * Writes go to DuckDB too (modify.c), so every read of a compat table is a DuckScan or a
+ * DuckQuery, whatever duckpg.query says: the Postgres table itself stays empty.
  */
 #include "compat.h"
 
@@ -34,6 +37,7 @@
 #include "optimizer/planner.h"
 #include "optimizer/prep.h"
 #include "optimizer/restrictinfo.h"
+#include "catalog/heap.h"
 #include "parser/parsetree.h"
 #include "access/table.h"
 #include "utils/rel.h"
@@ -129,6 +133,37 @@ make_duck_plan(Plan *orig, List *tlist, char *sql, List *columns, List *exprs)
 	return (Plan *) cs;
 }
 
+/*
+ * Row locks of compat tables (FOR UPDATE and the like) are not taken yet: their rows are not in
+ * the Postgres table that a LockRows node would lock. Removing the clause keeps the rest of the
+ * query as it is.
+ */
+static bool
+strip_rowmarks_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+	{
+		Query	   *q = (Query *) node;
+		List	   *kept = NIL;
+		ListCell   *lc;
+
+		foreach(lc, q->rowMarks)
+		{
+			RowMarkClause *rc = lfirst(lc);
+			RangeTblEntry *rte = rt_fetch(rc->rti, q->rtable);
+
+			if (rte->rtekind == RTE_RELATION && duckpg_is_compat_relation(rte->relid))
+				continue;
+			kept = lappend(kept, rc);
+		}
+		q->rowMarks = kept;
+		return query_tree_walker(q, strip_rowmarks_walker, context, 0);
+	}
+	return expression_tree_walker(node, strip_rowmarks_walker, context);
+}
+
 static PlannedStmt *
 duckpg_planner(Query *parse, const char *query_string, int cursorOptions, ParamListInfo boundParams)
 {
@@ -146,12 +181,17 @@ duckpg_planner(Query *parse, const char *query_string, int cursorOptions, ParamL
 		if (sql == NULL && why != NULL)
 			elog(DEBUG1, "duckpg: the query stays in Postgres: %s", why);
 	}
+	if (parse->utilityStmt == NULL)
+		(void) strip_rowmarks_walker((Node *) parse, NULL);
 	if (prev_planner_hook)
 		stmt = prev_planner_hook(parse, query_string, cursorOptions, boundParams);
 	else
 		stmt = standard_planner(parse, query_string, cursorOptions, boundParams);
 	if (sql == NULL)
+	{
+		duckpg_modify_plan(stmt);
 		return stmt;
+	}
 
 	stmt->planTree = make_duck_plan(stmt->planTree, parse->targetList, sql, columns, exprs);
 	stmt->subplans = NIL;
@@ -358,19 +398,84 @@ duckq_explain(CustomScanState *node, List *ancestors, ExplainState *es)
 	ExplainPropertyText("DuckDB", buf.data, es);
 }
 
+/* ---------------------------------------------------------------- reading rows */
+
+void
+duckpg_reader_init(DuckpgReader *r, TupleDesc desc, List *attnos, bool rowid)
+{
+	StringInfoData buf;
+	int			n = 0;
+	int			max = attnos == NIL ? desc->natts : list_length(attnos);
+	int			i;
+
+	r->attnos = palloc0(sizeof(AttrNumber) * Max(max, 1));
+	r->in_funcs = palloc0(sizeof(FmgrInfo) * Max(max, 1));
+	r->ioparams = palloc0(sizeof(Oid) * Max(max, 1));
+	r->typmods = palloc0(sizeof(int32) * Max(max, 1));
+	r->rowid = rowid;
+	initStringInfo(&buf);
+	for (i = 0; i < max; i++)
+	{
+		AttrNumber	attno = attnos == NIL ? (AttrNumber) (i + 1) : (AttrNumber) list_nth_int(attnos, i);
+		Form_pg_attribute att = TupleDescAttr(desc, attno - 1);
+		Oid			func;
+
+		if (att->attisdropped)
+			continue;
+		r->attnos[n] = attno;
+		r->typmods[n] = att->atttypmod;
+		getTypeInputInfo(att->atttypid, &func, &r->ioparams[n]);
+		fmgr_info(func, &r->in_funcs[n]);
+		appendStringInfo(&buf, "%s%s", n ? ", " : "",
+						 duckpg_scan_column(att->atttypid, att->atttypmod, psprintf("\"a%d\"", attno)));
+		n++;
+	}
+	if (rowid)
+		appendStringInfo(&buf, "%srowid", n ? ", " : "");
+	else if (n == 0)
+		appendStringInfoString(&buf, "1");
+	r->ncols = n;
+	r->select_list = buf.data;
+}
+
+void
+duckpg_reader_values(DuckpgReader *r, char **row, Datum *values, bool *isnull, int natts, int64 *rowid)
+{
+	int			i;
+
+	for (i = 0; i < natts; i++)
+	{
+		values[i] = (Datum) 0;
+		isnull[i] = true;
+	}
+	for (i = 0; i < r->ncols; i++)
+	{
+		int			k = r->attnos[i] - 1;
+
+		if (row[i] == NULL)
+			continue;
+		values[k] = InputFunctionCall(&r->in_funcs[i], row[i], r->ioparams[i], r->typmods[i]);
+		isnull[k] = false;
+	}
+	if (r->rowid && rowid != NULL)
+		*rowid = row[r->ncols] ? strtoll(row[r->ncols], NULL, 10) : -1;
+}
+
 /* ---------------------------------------------------------------- DuckScan */
+
+/* What a DuckScan reads besides the columns. */
+#define DUCKS_TARGET	1		/* the rows an UPDATE or DELETE changes: every column and the rowid */
 
 typedef struct DuckRelScanState
 {
 	CustomScanState css;
+	Oid			relid;
+	int			flags;
 	char	   *sql;
-	int			ncols;
-	AttrNumber *attnos;			/* the table column of each result column */
-	FmgrInfo   *in_funcs;
-	Oid		   *in_ioparams;
-	int32	   *typmods;
+	DuckpgReader reader;
 	DuckpgResult *result;
 	ListCell   *next;
+	int64		pos;			/* index of the next row in result->rows */
 } DuckRelScanState;
 
 static Plan *ducks_plan_path(PlannerInfo *root, RelOptInfo *rel, struct CustomPath *best_path,
@@ -402,26 +507,35 @@ static const CustomExecMethods ducks_exec_methods = {
 };
 
 /*
- * Every path of a compat table read by a query becomes one DuckScan, unless the query needs
- * something only the Postgres table has: a system column (ctid, xmin), or a row lock or
- * row identity (the target of UPDATE or DELETE, FOR UPDATE), which later parts handle.
+ * The rows of a compat table are in DuckDB only, so every scan of one is a DuckScan. Its row
+ * identity (ctid) is the place of the row in what the scan read, which DuckModify (modify.c)
+ * turns back into the DuckDB rowid of the row; tableoid is the table's oid. Other system
+ * columns have no meaning there.
  */
 static void
 duckpg_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
 {
 	CustomPath *cp;
 	Path	   *seq;
+	int			i;
 
 	if (prev_set_rel_pathlist_hook)
 		prev_set_rel_pathlist_hook(root, rel, rti, rte);
-	if (!duckpg_query_enabled || rel->reloptkind != RELOPT_BASEREL || rte->rtekind != RTE_RELATION ||
-		rte->relkind != RELKIND_RELATION || rte->tablesample != NULL || rte->inh ||
-		rti == (Index) root->parse->resultRelation || root->parse->rowMarks != NIL ||
-		get_plan_rowmark(root->rowMarks, rti) != NULL || !duckpg_is_compat_relation(rte->relid))
+	if ((rel->reloptkind != RELOPT_BASEREL && rel->reloptkind != RELOPT_OTHER_MEMBER_REL) ||
+		rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION || rte->inh ||
+		!duckpg_is_compat_relation(rte->relid))
 		return;
-	for (int i = rel->min_attr; i < 0; i++)
-		if (!bms_is_empty(rel->attr_needed[i - rel->min_attr]))
-			return;
+	if (rte->tablesample != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("duckpg: TABLESAMPLE on compat table \"%s\" is not supported", get_rel_name(rte->relid))));
+	for (i = rel->min_attr; i < 0; i++)
+		if (i != SelfItemPointerAttributeNumber && i != TableOidAttributeNumber &&
+			!bms_is_empty(rel->attr_needed[i - rel->min_attr]))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("duckpg: system column \"%s\" of compat table \"%s\" is not supported",
+							NameStr(SystemAttributeDefinition(i)->attname), get_rel_name(rte->relid))));
 
 	seq = create_seqscan_path(root, rel, NULL, 0);
 	cp = makeNode(CustomPath);
@@ -454,22 +568,26 @@ ducks_plan_path(PlannerInfo *root, RelOptInfo *rel, struct CustomPath *best_path
 	Bitmapset  *attrs = NULL;
 	List	   *quals = extract_actual_clauses(clauses, false);
 	List	   *cols = NIL;
-	bool		whole_row;
+	bool		all;
+	int			flags = 0;
 	int			k;
 
+	if (rel->relid == (Index) root->parse->resultRelation &&
+		(root->parse->commandType == CMD_UPDATE || root->parse->commandType == CMD_DELETE))
+		flags |= DUCKS_TARGET;
 	pull_varattnos((Node *) rel->reltarget->exprs, rel->relid, &attrs);
 	pull_varattnos((Node *) quals, rel->relid, &attrs);
 	pull_varattnos((Node *) tlist, rel->relid, &attrs);
-	whole_row = bms_is_member(0 - FirstLowInvalidHeapAttributeNumber, attrs);
+	all = (flags & DUCKS_TARGET) || bms_is_member(0 - FirstLowInvalidHeapAttributeNumber, attrs);
 	for (k = 1; k <= rel->max_attr; k++)
-		if (whole_row || bms_is_member(k - FirstLowInvalidHeapAttributeNumber, attrs))
+		if (all || bms_is_member(k - FirstLowInvalidHeapAttributeNumber, attrs))
 			cols = lappend_int(cols, k);
 
 	cs->scan.scanrelid = rel->relid;
 	cs->scan.plan.targetlist = tlist;
 	cs->scan.plan.qual = quals;
 	cs->custom_scan_tlist = NIL;
-	cs->custom_private = list_make2(makeInteger((int) rte->relid), cols);
+	cs->custom_private = list_make3(makeInteger((int) rte->relid), cols, makeInteger(flags));
 	cs->methods = &ducks_plan_methods;
 	return &cs->scan.plan;
 }
@@ -480,6 +598,8 @@ ducks_create_state(CustomScan *cscan)
 	DuckRelScanState *s = (DuckRelScanState *) newNode(sizeof(DuckRelScanState), T_CustomScanState);
 
 	s->css.methods = &ducks_exec_methods;
+	/* A heap tuple carries the row identity (ctid) and tableoid. */
+	s->css.slotOps = &TTSOpsHeapTuple;
 	return (Node *) s;
 }
 
@@ -488,41 +608,18 @@ ducks_begin(CustomScanState *node, EState *estate, int eflags)
 {
 	DuckRelScanState *s = (DuckRelScanState *) node;
 	CustomScan *cs = (CustomScan *) node->ss.ps.plan;
-	Oid			relid = (Oid) intVal(linitial(cs->custom_private));
-	List	   *cols = lsecond(cs->custom_private);
-	TupleDesc	desc = RelationGetDescr(node->ss.ss_currentRelation);
-	StringInfoData buf;
-	ListCell   *lc;
-	int			n = 0;
 
-	s->ncols = list_length(cols);
-	s->attnos = palloc0(sizeof(AttrNumber) * Max(s->ncols, 1));
-	s->in_funcs = palloc0(sizeof(FmgrInfo) * Max(s->ncols, 1));
-	s->in_ioparams = palloc0(sizeof(Oid) * Max(s->ncols, 1));
-	s->typmods = palloc0(sizeof(int32) * Max(s->ncols, 1));
-	initStringInfo(&buf);
-	appendStringInfoString(&buf, "SELECT ");
-	foreach(lc, cols)
-	{
-		AttrNumber	attno = (AttrNumber) lfirst_int(lc);
-		Form_pg_attribute att = TupleDescAttr(desc, attno - 1);
-		Oid			func;
+	s->relid = (Oid) intVal(linitial(cs->custom_private));
+	s->flags = intVal(lthird(cs->custom_private));
+	duckpg_reader_init(&s->reader, RelationGetDescr(node->ss.ss_currentRelation),
+					   lsecond(cs->custom_private), (s->flags & DUCKS_TARGET) != 0);
+	s->sql = psprintf("SELECT %s FROM \"r%u\"", s->reader.select_list, s->relid);
+}
 
-		if (att->attisdropped)
-			continue;
-		s->attnos[n] = attno;
-		s->typmods[n] = att->atttypmod;
-		getTypeInputInfo(att->atttypid, &func, &s->in_ioparams[n]);
-		fmgr_info(func, &s->in_funcs[n]);
-		appendStringInfo(&buf, "%s%s", n ? ", " : "",
-						 duckpg_scan_column(att->atttypid, att->atttypmod, psprintf("a%d", attno)));
-		n++;
-	}
-	s->ncols = n;
-	if (n == 0)
-		appendStringInfoString(&buf, "1");
-	appendStringInfo(&buf, " FROM r%u", relid);
-	s->sql = buf.data;
+static void
+tid_of(int64 pos, ItemPointer tid)
+{
+	ItemPointerSet(tid, (BlockNumber) (pos >> 15), (OffsetNumber) ((pos & 0x7fff) + 1));
 }
 
 static TupleTableSlot *
@@ -530,34 +627,37 @@ ducks_next(ScanState *ss)
 {
 	DuckRelScanState *s = (DuckRelScanState *) ss;
 	TupleTableSlot *slot = ss->ss_ScanTupleSlot;
-	char	  **row;
-	int			i;
+	TupleDesc	desc = slot->tts_tupleDescriptor;
+	MemoryContext old;
+	Datum	   *values;
+	bool	   *isnull;
+	HeapTuple	tup;
 
 	if (s->result == NULL)
 	{
-		MemoryContext old = MemoryContextSwitchTo(s->css.ss.ps.state->es_query_cxt);
-
+		old = MemoryContextSwitchTo(s->css.ss.ps.state->es_query_cxt);
 		s->result = duckpg_conn_exec(duckpg_session(), s->sql);
 		s->next = list_head(s->result->rows);
+		s->pos = 0;
 		MemoryContextSwitchTo(old);
 	}
 	ExecClearTuple(slot);
 	if (s->next == NULL)
 		return slot;
-	row = lfirst(s->next);
+	/* The tuple lives until the scan's next row: ExecScan resets this context before each row. */
+	old = MemoryContextSwitchTo(s->css.ss.ps.ps_ExprContext->ecxt_per_tuple_memory);
+	values = palloc(sizeof(Datum) * Max(desc->natts, 1));
+	isnull = palloc(sizeof(bool) * Max(desc->natts, 1));
+	duckpg_reader_values(&s->reader, lfirst(s->next), values, isnull, desc->natts, NULL);
+	tup = heap_form_tuple(desc, values, isnull);
+	tid_of(s->pos, &tup->t_self);
+	tup->t_tableOid = s->relid;
+	MemoryContextSwitchTo(old);
 	s->next = lnext(s->result->rows, s->next);
-	memset(slot->tts_isnull, true, sizeof(bool) * slot->tts_tupleDescriptor->natts);
-	for (i = 0; i < s->ncols; i++)
-	{
-		int			k = s->attnos[i] - 1;
-
-		slot->tts_values[k] = (Datum) 0;
-		if (row[i] == NULL)
-			continue;
-		slot->tts_values[k] = InputFunctionCall(&s->in_funcs[i], row[i], s->in_ioparams[i], s->typmods[i]);
-		slot->tts_isnull[k] = false;
-	}
-	return ExecStoreVirtualTuple(slot);
+	s->pos++;
+	ExecStoreHeapTuple(tup, slot, false);
+	slot->tts_tableOid = s->relid;
+	return slot;
 }
 
 static TupleTableSlot *
@@ -578,13 +678,52 @@ ducks_rescan(CustomScanState *node)
 	DuckRelScanState *s = (DuckRelScanState *) node;
 
 	if (s->result)
+	{
 		s->next = list_head(s->result->rows);
+		s->pos = 0;
+	}
 }
 
 static void
 ducks_explain(CustomScanState *node, List *ancestors, ExplainState *es)
 {
 	ExplainPropertyText("DuckDB", ((DuckRelScanState *) node)->sql, es);
+}
+
+static bool
+find_target_walker(PlanState *ps, void *context)
+{
+	PlanState **found = context;
+
+	if (ps == NULL)
+		return false;
+	if (IsA(ps, CustomScanState) && ((CustomScanState *) ps)->methods == &ducks_exec_methods &&
+		(((DuckRelScanState *) ps)->flags & DUCKS_TARGET))
+	{
+		*found = ps;
+		return true;
+	}
+	return planstate_tree_walker(ps, find_target_walker, context);
+}
+
+PlanState *
+duckpg_find_target_scan(PlanState *ps)
+{
+	PlanState  *found = NULL;
+
+	(void) find_target_walker(ps, &found);
+	return found;
+}
+
+void
+duckpg_target_row(PlanState *scan, ItemPointer tid, Datum *values, bool *isnull, int natts, int64 *rowid)
+{
+	DuckRelScanState *s = (DuckRelScanState *) scan;
+	int64		pos = ((int64) ItemPointerGetBlockNumberNoCheck(tid) << 15) + ItemPointerGetOffsetNumberNoCheck(tid) - 1;
+
+	if (s->result == NULL || pos < 0 || pos >= list_length(s->result->rows))
+		elog(ERROR, "duckpg: no row %lld in the scan of the table being changed", (long long) pos);
+	duckpg_reader_values(&s->reader, list_nth(s->result->rows, (int) pos), values, isnull, natts, rowid);
 }
 
 /* ---------------------------------------------------------------- setup */
@@ -601,4 +740,5 @@ duckpg_query_init(void)
 	set_rel_pathlist_hook = duckpg_set_rel_pathlist;
 	prev_planner_hook = planner_hook;
 	planner_hook = duckpg_planner;
+	duckpg_modify_init();
 }

@@ -446,6 +446,14 @@ pub const Cluster = struct {
         return p;
     }
 
+    /// Runs every statement of the SQL file at `file` (unaligned output with command tags), going
+    /// on after errors, and returns what psql printed on stdout and stderr.
+    pub fn psqlScript(self: *Cluster, db: []const u8, file: []const u8) !Outcome {
+        const port = try std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port});
+        const r = try run(self, &.{ "psql", "-X", "-A", "-h", self.sock, "-p", port, "-U", self.user, "-d", db, "-f", file });
+        return .{ .ok = exitedOk(r.term), .out = std.mem.trim(u8, r.stdout, " \r\n\t"), .err = r.stderr };
+    }
+
     /// Runs the SQL file at `file` through psql (-f) and returns trimmed stdout.
     pub fn psqlFile(self: *Cluster, db: []const u8, file: []const u8) ![]const u8 {
         const port = try std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port});

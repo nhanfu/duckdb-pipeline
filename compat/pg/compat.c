@@ -27,6 +27,7 @@
 #include "commands/dbcommands.h"
 #include "commands/defrem.h"
 #include "nodes/parsenodes.h"
+#include "parser/parse_node.h"
 #include "pgstat.h"
 #include "port/pg_bswap.h"
 #include "postmaster/bgworker.h"
@@ -741,6 +742,7 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	Node	   *parsetree = pstmt->utilityStmt;
 	char	   *copy_dir = NULL;
 	CreatedbStmt *createdb = NULL;
+	List	   *truncate_targets = NIL;
 
 	if (IsA(parsetree, CreatedbStmt))
 	{
@@ -751,6 +753,27 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 		if (template_name != NULL && duckpg_managed(createdb->dbname))
 			copy_dir = duckpg_copy_template(template_name);
 	}
+
+	/* COPY FROM into a compat table writes to DuckDB. */
+	if (IsA(parsetree, CopyStmt) && duckpg_managed(get_database_name(MyDatabaseId)))
+	{
+		ParseState *pstate = make_parsestate(NULL);
+		uint64		processed = 0;
+		bool		done;
+
+		pstate->p_sourcetext = queryString;
+		pstate->p_queryEnv = queryEnv;
+		done = duckpg_copy_from(pstate, (CopyStmt *) parsetree, &processed);
+		free_parsestate(pstate);
+		if (done)
+		{
+			if (qc)
+				SetQueryCompletion(qc, CMDTAG_COPY, processed);
+			return;
+		}
+	}
+	if (IsA(parsetree, TruncateStmt) && duckpg_managed(get_database_name(MyDatabaseId)))
+		truncate_targets = duckpg_truncate_targets((TruncateStmt *) parsetree);
 
 	duckpg_schema_before_utility(parsetree);
 	PG_TRY();
@@ -769,6 +792,8 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	}
 	PG_END_TRY();
 	duckpg_schema_after_utility();
+	if (truncate_targets != NIL)
+		duckpg_truncate(truncate_targets);
 
 	if (copy_dir != NULL)
 	{

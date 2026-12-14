@@ -7,6 +7,13 @@
 #include "postgres.h"
 #include "nodes/parsenodes.h"
 #include "nodes/pg_list.h"
+#include "access/tupdesc.h"
+#include "catalog/pg_attribute.h"
+#include "nodes/plannodes.h"
+#include "parser/parse_node.h"
+#include "fmgr.h"
+#include "storage/itemptr.h"
+#include "utils/relcache.h"
 
 /* compat.c */
 extern bool duckpg_managed(const char *dbname);
@@ -48,6 +55,8 @@ extern void duckpg_schema_init(void);
 extern void duckpg_schema_before_utility(Node *parsetree);
 extern void duckpg_schema_after_utility(void);
 extern void duckpg_schema_utility_failed(void);
+/* Notes that this transaction changed rows of `relid` in DuckDB (see alter_table in schema.c). */
+extern void duckpg_note_write(Oid relid);
 
 /* query.c and deparse.c: reads of compat tables run in DuckDB */
 extern bool duckpg_query_enabled;
@@ -75,5 +84,40 @@ extern char *duckpg_literal(Oid type, int32 typmod, Datum value, bool isnull);
 /* The number of digits after the point of a numeric value (0 for other types). */
 extern int	duckpg_value_scale(Oid type, Datum value, bool isnull);
 extern char *duckpg_scan_column(Oid type, int32 typmod, const char *col);
+
+/* query.c: reading rows of a compat table */
+typedef struct DuckpgReader
+{
+	int			ncols;			/* columns read, then the rowid when `rowid` */
+	AttrNumber *attnos;
+	FmgrInfo   *in_funcs;
+	Oid		   *ioparams;
+	int32	   *typmods;
+	bool		rowid;
+	char	   *select_list;	/* the SELECT list that reads them from "r<oid>" */
+} DuckpgReader;
+
+/* Reads the columns `attnos` of `desc` (NIL: every column), and the rowid when `rowid`. */
+extern void duckpg_reader_init(DuckpgReader *r, TupleDesc desc, List *attnos, bool rowid);
+/* Turns one row of the result into values of the table (NULL in columns not read). */
+extern void duckpg_reader_values(DuckpgReader *r, char **row, Datum *values, bool *isnull, int natts, int64 *rowid);
+/* The DuckScan under `ps` that reads the rows an UPDATE or DELETE changes, or NULL. */
+extern struct PlanState *duckpg_find_target_scan(struct PlanState *ps);
+/* The row of that scan whose row identity is `tid`: every column and the DuckDB rowid. */
+extern void duckpg_target_row(struct PlanState *scan, ItemPointer tid, Datum *values, bool *isnull, int natts, int64 *rowid);
+
+/* modify.c: writes to compat tables */
+extern void duckpg_modify_init(void);
+/* Replaces each write to a compat table in `stmt` with a DuckModify node. */
+extern void duckpg_modify_plan(struct PlannedStmt *stmt);
+/* COPY FROM into a compat table; false when `stmt` is anything else. */
+extern bool duckpg_copy_from(struct ParseState *pstate, struct CopyStmt *stmt, uint64 *processed);
+/* The compat tables that a TRUNCATE empties. */
+extern List *duckpg_truncate_targets(struct TruncateStmt *stmt);
+extern void duckpg_truncate(List *relids);
+/* The DuckDB expression that stores `v` in the column `att`. */
+extern char *duckpg_value_sql(Form_pg_attribute att, Datum v, bool isnull);
+/* Gives the rows a new column's value after ALTER TABLE ... ADD COLUMN (schema.c). */
+extern void duckpg_fill_new_column(Relation rel, Form_pg_attribute att);
 
 #endif

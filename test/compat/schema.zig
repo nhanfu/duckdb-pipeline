@@ -49,7 +49,7 @@ test "CREATE, ALTER and DROP TABLE give the DuckDB file the same tables, and seq
 
     _ = try c.psql(db, "CREATE TABLE items(id serial PRIMARY KEY, name varchar(20) NOT NULL, price numeric(12,2), tags text[], data jsonb, created timestamptz DEFAULT now())");
     const items = try tableOid(&c, db, "items");
-    try expectShape(&c, db, items, "a1 INTEGER NO, a2 VARCHAR NO, a3 DECIMAL(12,2) YES, a4 VARCHAR[] YES, a5 JSON YES, a6 TIMESTAMP WITH TIME ZONE YES");
+    try expectShape(&c, db, items, "a1 INTEGER YES, a2 VARCHAR YES, a3 DECIMAL(12,2) YES, a4 VARCHAR[] YES, a5 JSON YES, a6 TIMESTAMP WITH TIME ZONE YES");
     // The serial's sequence and every default stay in Postgres.
     try cl.expect(std.mem.eql(u8, try h.duckValue(&c, db, "SELECT count(*) FROM duckdb_sequences()"), "0"), "DuckDB got a sequence", .{});
     try cl.expect(std.mem.eql(u8, try h.duckValue(&c, db, try std.fmt.allocPrint(a, "SELECT count(*) FROM duckdb_columns() WHERE table_name = 'r{s}' AND column_default IS NOT NULL", .{items})), "0"), "DuckDB got a column default", .{});
@@ -68,15 +68,15 @@ test "CREATE, ALTER and DROP TABLE give the DuckDB file the same tables, and seq
     _ = try c.psql(db, "ALTER TABLE goods ALTER COLUMN title DROP NOT NULL");
     _ = try c.psql(db, "UPDATE goods SET price = 1; ALTER TABLE goods ALTER COLUMN price SET NOT NULL");
     _ = try c.psql(db, "ALTER TABLE goods ALTER COLUMN qty TYPE bigint");
-    try expectShape(&c, db, items, "a1 INTEGER NO, a2 VARCHAR YES, a3 DECIMAL(14,4) NO, a5 JSON YES, a6 TIMESTAMP WITH TIME ZONE YES, a7 BIGINT NO");
+    try expectShape(&c, db, items, "a1 INTEGER YES, a2 VARCHAR YES, a3 DECIMAL(14,4) YES, a5 JSON YES, a6 TIMESTAMP WITH TIME ZONE YES, a7 BIGINT YES");
 
     // A rollback to a savepoint undoes the DDL after it in DuckDB too, and so does a rollback.
     _ = try c.psql(db, "BEGIN; ALTER TABLE goods ADD COLUMN kept int; SAVEPOINT s; ALTER TABLE goods ADD COLUMN undone int; ALTER TABLE goods DROP COLUMN qty; CREATE TABLE inner_t(a int); ROLLBACK TO s; COMMIT");
-    try expectShape(&c, db, items, "a1 INTEGER NO, a2 VARCHAR YES, a3 DECIMAL(14,4) NO, a5 JSON YES, a6 TIMESTAMP WITH TIME ZONE YES, a7 BIGINT NO, a8 INTEGER YES");
+    try expectShape(&c, db, items, "a1 INTEGER YES, a2 VARCHAR YES, a3 DECIMAL(14,4) YES, a5 JSON YES, a6 TIMESTAMP WITH TIME ZONE YES, a7 BIGINT YES, a8 INTEGER YES");
     try expectNotMirrored(&c, db, "inner_t");
     _ = try c.psql(db, "BEGIN; CREATE TABLE gone(a int); ALTER TABLE goods ADD COLUMN gone int; ROLLBACK");
     try expectNotMirrored(&c, db, "gone");
-    try expectShape(&c, db, items, "a1 INTEGER NO, a2 VARCHAR YES, a3 DECIMAL(14,4) NO, a5 JSON YES, a6 TIMESTAMP WITH TIME ZONE YES, a7 BIGINT NO, a8 INTEGER YES");
+    try expectShape(&c, db, items, "a1 INTEGER YES, a2 VARCHAR YES, a3 DECIMAL(14,4) YES, a5 JSON YES, a6 TIMESTAMP WITH TIME ZONE YES, a7 BIGINT YES, a8 INTEGER YES");
 
     // DDL run by PL/pgSQL, also inside an exception block that rolls back.
     _ = try c.psql(db, "DO $$ BEGIN EXECUTE 'CREATE TABLE from_do(a int)'; BEGIN CREATE TABLE caught(a int); RAISE EXCEPTION 'no'; EXCEPTION WHEN others THEN NULL; END; END $$");

@@ -5,8 +5,9 @@
  * usual, and this file then gives DuckDB the same shape. In DuckDB a table is named by its
  * Postgres oid ("r<oid>") and a column by its attribute number ("a<attnum>"), so renames
  * cost nothing and never clash. duckpg_meta.tables and duckpg_meta.columns record what each
- * DuckDB table stands for; defaults, sequences, constraints other than NOT NULL, indexes,
- * triggers and privileges stay in Postgres only.
+ * DuckDB table stands for; defaults, sequences, constraints (NOT NULL too: every write
+ * goes through Postgres, which checks them), indexes, triggers and privileges stay in
+ * Postgres only.
  *
  * A "compat table" is an ordinary table (relkind 'r') that is not temporary, not a partition
  * and not in a system schema, in a managed database.
@@ -15,7 +16,7 @@
  *   - object_access_hook notes every relation that is created, altered or dropped;
  *   - when the outermost utility command returns, and before commit, each noted relation is
  *     compared with duckpg_meta and DuckDB gets the difference (CREATE, ADD/DROP COLUMN,
- *     ALTER TYPE, SET/DROP NOT NULL, DROP TABLE);
+ *     ALTER TYPE, DROP TABLE);
  *   - this happens in one DuckDB transaction per Postgres transaction, on one connection to
  *     the database's worker that the backend keeps open. It commits at PRE_COMMIT, so a
  *     failure there aborts the Postgres transaction, and rolls back when Postgres aborts;
@@ -28,6 +29,7 @@
 #include "compat.h"
 
 #include "access/htup_details.h"
+#include "access/tupdesc_details.h"
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "access/relation.h"
@@ -68,6 +70,7 @@ static bool resync_needed = false;		/* a subtransaction rolled back */
 static int	utility_depth = 0;
 static List *pending = NIL;				/* relids noted since the last reconcile */
 static List *touched = NIL;				/* relids reconciled in this transaction */
+static List *written = NIL;				/* relids whose rows this transaction changed */
 static List *partition_cmds = NIL;		/* RangeVars of ATTACH/DETACH PARTITION being run */
 static bool callbacks_registered = false;
 
@@ -416,6 +419,182 @@ write_meta(Oid relid, Form_pg_class c, Relation rel, bool marker)
 		(void) duckpg_conn_exec(&conn, buf.data);
 }
 
+/* The value that a new column gives the rows there, when Postgres computed it once. */
+static char *
+missing_value(Relation rel, Form_pg_attribute a)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+
+	if (desc->constr && desc->constr->missing && desc->constr->missing[a->attnum - 1].am_present)
+		return duckpg_value_sql(a, desc->constr->missing[a->attnum - 1].am_value, false);
+	return NULL;
+}
+
+static MetaCol *
+meta_col(List *meta, int attnum)
+{
+	ListCell   *lc;
+
+	foreach(lc, meta)
+		if (((MetaCol *) lfirst(lc))->attnum == attnum)
+			return lfirst(lc);
+	return NULL;
+}
+
+/*
+ * Gives the DuckDB table of `rel` the columns it has in Postgres now, keeping its rows.
+ *
+ * DuckDB cannot commit a transaction that changed rows of a table and then added, dropped or
+ * retyped one of its columns. When this transaction has written to the table, it is rebuilt
+ * instead: a new table with the new columns gets every row, and takes the old one's name.
+ */
+static void
+alter_table(Oid relid, Relation rel, List *meta, bool marker)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	bool		has_marker = meta_col(meta, 0) != NULL;
+	bool		changed = marker != has_marker;
+	bool		rebuild;
+	List	   *added = NIL;
+	ListCell   *lc;
+	int			i;
+
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(desc, i);
+		MetaCol    *m;
+
+		if (a->attisdropped)
+			continue;
+		m = meta_col(meta, a->attnum);
+		if (m == NULL)
+		{
+			added = lappend(added, a);
+			changed = true;
+		}
+		else if (strcmp(duck_type(a->atttypid, a->atttypmod), m->type) != 0)
+			changed = true;
+	}
+	foreach(lc, meta)
+	{
+		MetaCol    *m = lfirst(lc);
+
+		if (m->attnum > 0 &&
+			(m->attnum > desc->natts || TupleDescAttr(desc, m->attnum - 1)->attisdropped))
+			changed = true;
+	}
+	if (!changed)
+		return;
+
+	/*
+	 * DuckDB fills a new column's default by writing every row, unless the default is a plain
+	 * constant, so a column that gives the rows a value counts as a write too.
+	 */
+	rebuild = list_member_oid(written, relid);
+	foreach(lc, added)
+		if (!rebuild && missing_value(rel, lfirst(lc)) != NULL)
+		{
+			DuckpgResult *r = duckpg_conn_exec(&conn, psprintf("SELECT 1 FROM \"r%u\" LIMIT 1", relid));
+
+			rebuild = r->rows != NIL;
+			break;
+		}
+
+	if (rebuild)
+	{
+		StringInfoData create;
+		StringInfoData select;
+		bool		first = true;
+
+		initStringInfo(&create);
+		initStringInfo(&select);
+		appendStringInfo(&create, "CREATE TABLE \"r%u_rebuild\" (", relid);
+		if (marker)
+		{
+			appendStringInfoString(&create, "_duckpg_empty BOOLEAN");
+			appendStringInfoString(&select, has_marker ? "_duckpg_empty" : "NULL");
+			first = false;
+		}
+		for (i = 0; i < desc->natts; i++)
+		{
+			Form_pg_attribute a = TupleDescAttr(desc, i);
+			const char *t;
+			char	   *v;
+
+			if (a->attisdropped)
+				continue;
+			t = duck_type(a->atttypid, a->atttypmod);
+			if (meta_col(meta, a->attnum) == NULL)
+				v = missing_value(rel, a) ? missing_value(rel, a) : "NULL";
+			else if (strcmp(t, meta_col(meta, a->attnum)->type) != 0)
+				v = psprintf("CAST(\"a%d\" AS %s)", a->attnum, t);
+			else
+				v = psprintf("\"a%d\"", a->attnum);
+			appendStringInfo(&create, "%s\"a%d\" %s", first ? "" : ", ", a->attnum, t);
+			appendStringInfo(&select, "%s%s", first ? "" : ", ", v);
+			first = false;
+		}
+		run("%s)", create.data);
+		run("INSERT INTO \"r%u_rebuild\" SELECT %s FROM \"r%u\"", relid, select.data, relid);
+		run("DROP TABLE \"r%u\"", relid);
+		run("ALTER TABLE \"r%u_rebuild\" RENAME TO \"r%u\"", relid, relid);
+		duckpg_note_write(relid);
+	}
+	else
+	{
+		/* New columns first, so the table never runs out of columns. */
+		foreach(lc, added)
+		{
+			Form_pg_attribute a = lfirst(lc);
+
+			run("ALTER TABLE \"r%u\" ADD COLUMN \"a%d\" %s", relid, a->attnum,
+				duck_type(a->atttypid, a->atttypmod));
+		}
+		if (marker && !has_marker)
+			run("ALTER TABLE \"r%u\" ADD COLUMN _duckpg_empty BOOLEAN", relid);
+		foreach(lc, meta)
+		{
+			MetaCol    *m = lfirst(lc);
+			Form_pg_attribute a = NULL;
+			const char *t;
+
+			if (m->attnum == 0)
+			{
+				if (!marker)
+					run("ALTER TABLE \"r%u\" DROP COLUMN _duckpg_empty", relid);
+				continue;
+			}
+			if (m->attnum <= desc->natts && !TupleDescAttr(desc, m->attnum - 1)->attisdropped)
+				a = TupleDescAttr(desc, m->attnum - 1);
+			if (a == NULL)
+			{
+				run("ALTER TABLE \"r%u\" DROP COLUMN \"a%d\"", relid, m->attnum);
+				continue;
+			}
+			t = duck_type(a->atttypid, a->atttypmod);
+			if (strcmp(t, m->type) != 0)
+				run("ALTER TABLE \"r%u\" ALTER COLUMN \"a%d\" TYPE %s", relid, m->attnum, t);
+		}
+	}
+
+	/* A default computed for each row (or a stored generated column) is computed last. */
+	foreach(lc, added)
+		duckpg_fill_new_column(rel, lfirst(lc));
+}
+
+/* Notes that this transaction changed rows of `relid` in DuckDB. */
+void
+duckpg_note_write(Oid relid)
+{
+	MemoryContext old;
+
+	if (list_member_oid(written, relid))
+		return;
+	old = MemoryContextSwitchTo(TopTransactionContext);
+	written = lappend_oid(written, relid);
+	MemoryContextSwitchTo(old);
+}
+
 /*
  * Gives DuckDB the shape that `relid` has in the Postgres catalog now. With `lock_first`
  * (comparing every table), the relation is locked first, so a table created or dropped by a
@@ -513,72 +692,15 @@ reconcile_relid(Oid relid, bool lock_first)
 
 				if (a->attisdropped)
 					continue;
-				appendStringInfo(&buf, "%s\"a%d\" %s%s", first ? "" : ", ", a->attnum,
-								 duck_type(a->atttypid, a->atttypmod), a->attnotnull ? " NOT NULL" : "");
+				appendStringInfo(&buf, "%s\"a%d\" %s", first ? "" : ", ", a->attnum,
+								 duck_type(a->atttypid, a->atttypmod));
 				first = false;
 			}
 			appendStringInfoChar(&buf, ')');
 			(void) duckpg_conn_exec(&conn, buf.data);
 		}
 		else
-		{
-			bool		has_marker = false;
-
-			foreach(lc, meta)
-				if (((MetaCol *) lfirst(lc))->attnum == 0)
-					has_marker = true;
-
-			/* New columns first, so the table never runs out of columns. */
-			for (i = 0; i < desc->natts; i++)
-			{
-				Form_pg_attribute a = TupleDescAttr(desc, i);
-				bool		found = false;
-
-				if (a->attisdropped)
-					continue;
-				foreach(lc, meta)
-					if (((MetaCol *) lfirst(lc))->attnum == a->attnum)
-						found = true;
-				if (!found)
-				{
-					run("ALTER TABLE \"r%u\" ADD COLUMN \"a%d\" %s", relid, a->attnum,
-						duck_type(a->atttypid, a->atttypmod));
-					if (a->attnotnull)
-						run("ALTER TABLE \"r%u\" ALTER COLUMN \"a%d\" SET NOT NULL", relid, a->attnum);
-				}
-			}
-			if (marker && !has_marker)
-				run("ALTER TABLE \"r%u\" ADD COLUMN _duckpg_empty BOOLEAN", relid);
-
-			foreach(lc, meta)
-			{
-				MetaCol    *m = lfirst(lc);
-				Form_pg_attribute a = NULL;
-
-				if (m->attnum == 0)
-				{
-					if (!marker)
-						run("ALTER TABLE \"r%u\" DROP COLUMN _duckpg_empty", relid);
-					continue;
-				}
-				if (m->attnum <= desc->natts && !TupleDescAttr(desc, m->attnum - 1)->attisdropped)
-					a = TupleDescAttr(desc, m->attnum - 1);
-				if (a == NULL)
-				{
-					run("ALTER TABLE \"r%u\" DROP COLUMN \"a%d\"", relid, m->attnum);
-					continue;
-				}
-				{
-					const char *t = duck_type(a->atttypid, a->atttypmod);
-
-					if (strcmp(t, m->type) != 0)
-						run("ALTER TABLE \"r%u\" ALTER COLUMN \"a%d\" TYPE %s", relid, m->attnum, t);
-					if (a->attnotnull != m->notnull)
-						run("ALTER TABLE \"r%u\" ALTER COLUMN \"a%d\" %s NOT NULL", relid, m->attnum,
-							a->attnotnull ? "SET" : "DROP");
-				}
-			}
-		}
+			alter_table(relid, rel, meta, marker);
 		write_meta(relid, c, rel, marker);
 		relation_close(rel, NoLock);
 	}
@@ -645,6 +767,7 @@ reset_txn_state(void)
 {
 	pending = NIL;
 	touched = NIL;
+	written = NIL;
 	partition_cmds = NIL;
 	resync_needed = false;
 	utility_depth = 0;

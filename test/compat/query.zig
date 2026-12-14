@@ -4,9 +4,9 @@
 //!
 //! The tests use a database made the way Odoo makes one: LC_COLLATE 'C', and a UTF-8 LC_CTYPE.
 //!
-//! Until writes go to DuckDB, each test writes the same rows to the Postgres table and to its
-//! DuckDB table, then compares every query with duckpg.query off (Postgres reads its own rows)
-//! and on (DuckDB answers).
+//! Writes go to DuckDB, and so does every read of a compat table. Each query is compared with
+//! duckpg.query off (Postgres plans it and reads the rows through "DuckScan") and on (DuckDB
+//! answers the whole query).
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
 const h = @import("common.zig");
@@ -17,11 +17,9 @@ fn tableOid(c: *cl.Cluster, name: []const u8) ![]const u8 {
     return c.psql(db, try std.fmt.allocPrint(c.gpa, "SELECT '{s}'::regclass::oid", .{name}));
 }
 
-/// Inserts `rows` (a VALUES list that both Postgres and DuckDB read the same way, in column
-/// order) into table `name` on both sides.
+/// Inserts `rows` (a VALUES list in column order) into table `name`.
 fn insertBoth(c: *cl.Cluster, name: []const u8, rows: []const u8) !void {
     _ = try c.psql(db, try std.fmt.allocPrint(c.gpa, "INSERT INTO {s} VALUES {s}", .{ name, rows }));
-    try h.duckOk(c, db, try std.fmt.allocPrint(c.gpa, "INSERT INTO r{s} VALUES {s}", .{ try tableOid(c, name), rows }));
 }
 
 fn withQuery(c: *cl.Cluster, on: bool, sql: []const u8) ![]const u8 {
@@ -130,7 +128,7 @@ test "SELECTs on compat tables run in DuckDB and give the rows Postgres gives" {
     // A row that exists only in DuckDB shows that DuckDB answered.
     try h.duckOk(&c, db, try std.fmt.allocPrint(a, "INSERT INTO r{s}(a1, a2) VALUES (99, 'only in duckdb')", .{try tableOid(&c, "partner")}));
     try cl.expect(std.mem.endsWith(u8, try withQuery(&c, true, "SELECT count(*) FROM partner"), "\n6"), "DuckDB did not answer count(*)", .{});
-    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, false, "SELECT count(*) FROM partner"), "\n5"), "duckpg.query = off read DuckDB", .{});
+    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, false, "SELECT count(*) FROM partner"), "\n6"), "duckpg.query = off did not read DuckDB", .{});
     try h.duckOk(&c, db, try std.fmt.allocPrint(a, "DELETE FROM r{s} WHERE a1 = 99", .{try tableOid(&c, "partner")}));
 
     // Prepared statements with parameters.
@@ -264,17 +262,11 @@ test "queries DuckDB cannot run whole still read compat tables from DuckDB (Duck
         \\  tz timestamptz, t time, v5 varchar(5), n51 numeric(5,1), dropped int, f4 real)
     );
     _ = try c.psql(db, "ALTER TABLE misc DROP COLUMN dropped");
-    // The values in each database's own syntax.
     _ = try c.psql(db,
         \\INSERT INTO misc VALUES (1, '\x00ff', '{1,NULL,3}', '{"a b","x,y",NULL}', '{"b": 1, "a": [true]}', '1 year 2 mons 3 days 04:05:06.5',
         \\ 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-01-05 10:00:00+00', '23:59:59.25', 'abc', 12.5, 1.25),
         \\(2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
     );
-    try h.duckOk(&c, db, try std.fmt.allocPrint(a,
-        \\INSERT INTO r{s} VALUES (1, '\x00\xff'::BLOB, [1, NULL, 3], ['a b', 'x,y', NULL], '{{"b": 1, "a": [true]}}', INTERVAL '1 year 2 months 3 days 04:05:06.5',
-        \\ 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-01-05 10:00:00+00', '23:59:59.25', 'abc', 12.5, 1.25),
-        \\(2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
-    , .{try tableOid(&c, "misc")}));
 
     // Functions with no DuckDB translation: Postgres computes them over rows read from DuckDB.
     try scansDuck(&c, "SELECT id, md5(name) FROM partner ORDER BY id");
@@ -297,7 +289,7 @@ test "queries DuckDB cannot run whole still read compat tables from DuckDB (Duck
     try h.duckOk(&c, db, try std.fmt.allocPrint(a, "INSERT INTO r{s}(a1, a2) VALUES (99, 'only in duckdb')", .{try tableOid(&c, "partner")}));
     try cl.expect(std.mem.endsWith(u8, try withQuery(&c, true, "SELECT count(md5(name)) FROM partner"), "\n6"), "DuckScan did not read DuckDB", .{});
     try cl.expect(std.mem.eql(u8, try withQuery(&c, true, "SELECT md5(name) FROM partner WHERE id = 99"), try withQuery(&c, true, "SELECT md5('only in duckdb')")), "DuckScan did not read the row of DuckDB", .{});
-    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, false, "SELECT count(md5(name)) FROM partner"), "\n5"), "duckpg.query = off read DuckDB", .{});
+    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, false, "SELECT count(md5(name)) FROM partner"), "\n6"), "duckpg.query = off did not read DuckDB", .{});
 
     failed = false;
 }
