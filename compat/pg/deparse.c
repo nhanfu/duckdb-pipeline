@@ -1437,6 +1437,27 @@ array_elements(Ctx *ctx, Node *arr, bool *is_list)
 	List	   *out = NIL;
 
 	*is_list = false;
+	/*
+	 * `varchar_col IN ('a', 'b')`: a varchar[] list coerced to text[] element by element,
+	 * each element only relabelled (no function), so the values stay as they are.
+	 */
+	for (;;)
+	{
+		if (IsA(arr, RelabelType))
+			arr = (Node *) ((RelabelType *) arr)->arg;
+		else if (IsA(arr, ArrayCoerceExpr))
+		{
+			Node	   *e = (Node *) ((ArrayCoerceExpr *) arr)->elemexpr;
+
+			while (IsA(e, RelabelType))
+				e = (Node *) ((RelabelType *) e)->arg;
+			if (!IsA(e, CaseTestExpr))
+				break;
+			arr = (Node *) ((ArrayCoerceExpr *) arr)->arg;
+		}
+		else
+			break;
+	}
 	if (IsA(arr, ArrayExpr) && !((ArrayExpr *) arr)->multidims)
 	{
 		ListCell   *lc;
@@ -2094,6 +2115,45 @@ setop_sql(Ctx *ctx, Level *lv, Node *n, List *types)
 	fail(ctx, "a set operation item of kind %d", (int) nodeTag(n));
 }
 
+/*
+ * The body of a recursive CTE.  DuckDB sees the recursion only when the body is the set
+ * operation itself, so a body that just passes on the set operation's columns is written
+ * as that set operation (its branches already name their columns c1..cn).
+ */
+static char *
+recursive_body(Ctx *ctx, Query *q, List *types)
+{
+	SetOperationStmt *so = (SetOperationStmt *) q->setOperations;
+	Level	   *lv;
+	ListCell   *lc;
+	int			left;
+	char	   *sql;
+
+	if (so == NULL || q->cteList != NIL || q->jointree->quals || q->groupClause != NIL ||
+		q->havingQual || q->sortClause != NIL || q->limitCount || q->limitOffset ||
+		q->distinctClause != NIL || q->hasAggs || q->hasWindowFuncs || q->hasSubLinks ||
+		list_length(q->targetList) != list_length(types) || list_length(so->colTypes) != list_length(types))
+		fail(ctx, "a recursive CTE that is more than its set operation");
+	left = leftmost_rtindex((Node *) so);
+	foreach(lc, q->targetList)
+	{
+		TargetEntry *te = lfirst(lc);
+		Var		   *v = (Var *) te->expr;
+
+		if (te->resjunk || !IsA(v, Var) || v->varno != left || v->varlevelsup != 0 ||
+			v->varattno != te->resno || list_nth_oid(so->colTypes, te->resno - 1) != list_nth_oid(types, te->resno - 1))
+			fail(ctx, "a recursive CTE that is more than its set operation");
+	}
+	lv = palloc0(sizeof(Level));
+	lv->q = q;
+	lv->id = ctx->next_id++;
+	lv->rte_out = palloc0(sizeof(OutInfo *) * (list_length(q->rtable) + 1));
+	ctx->levels = lcons(lv, ctx->levels);
+	sql = setop_sql(ctx, lv, (Node *) so, types);
+	ctx->levels = list_delete_first(ctx->levels);
+	return sql;
+}
+
 /* ---------------------------------------------------------------- one query level */
 
 /* Text DuckDB returns for a top-level column whose values duckdb_value_varchar cannot print. */
@@ -2106,7 +2166,8 @@ output_conversion(Oid t, const char *sql)
 						sql);
 	if (t == BYTEAOID)
 		return psprintf("('\\x' || lower(hex(%s)))", sql);
-	if (t == TIMESTAMPTZOID)
+	/* duckdb_value_varchar gives no text for a UUID: the worker would drop the connection. */
+	if (t == TIMESTAMPTZOID || t == UUIDOID)
 		return psprintf("CAST(%s AS VARCHAR)", sql);
 	if (t == JSONBOID)
 		return psprintf("duckpg_jsonb_norm(CAST(%s AS VARCHAR))", sql);
@@ -2190,7 +2251,7 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 				ci->out = make_out(n);
 				for (int i = 0; i < n; i++)
 					ci->out->cols[i].type = list_nth_oid(cte->ctecoltypes, i);
-				body = deparse_query(ctx, (Query *) cte->ctequery, cte->ctecoltypes, true, false, &o);
+				body = recursive_body(ctx, (Query *) cte->ctequery, cte->ctecoltypes);
 			}
 			else
 			{

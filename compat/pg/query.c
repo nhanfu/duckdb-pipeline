@@ -49,7 +49,7 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 
-bool		duckpg_query_enabled = false;
+bool		duckpg_query_enabled = true;
 
 static planner_hook_type prev_planner_hook = NULL;
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
@@ -874,7 +874,7 @@ duckpg_query_init(void)
 {
 	DefineCustomBoolVariable("duckpg.query",
 							 "Runs SELECTs that read only compat tables in DuckDB",
-							 NULL, &duckpg_query_enabled, false, PGC_USERSET, 0, NULL, NULL, NULL);
+							 NULL, &duckpg_query_enabled, true, PGC_USERSET, 0, NULL, NULL, NULL);
 	RegisterCustomScanMethods(&duckq_plan_methods);
 	RegisterCustomScanMethods(&ducks_plan_methods);
 	prev_set_rel_pathlist_hook = set_rel_pathlist_hook;

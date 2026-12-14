@@ -89,6 +89,15 @@ test "SELECTs on compat tables run in DuckDB and give the rows Postgres gives" {
     try same(&c, "SELECT id FROM partner WHERE name ILIKE 'AL%' OR name NOT ILIKE '%e%' ORDER BY id");
     try same(&c, "SELECT id FROM partner WHERE id IN (1, 3, 5) AND id <> ALL (ARRAY[3]) ORDER BY id");
     try same(&c, "SELECT id FROM partner WHERE id = ANY (ARRAY[2, 4]) ORDER BY id");
+    // IN on a varchar column: the list is varchar[] relabelled as text[], as Odoo sends it.
+    try same(&c, "SELECT id FROM partner WHERE name IN ('alpha', 'gamma') ORDER BY id");
+    try same(&c, "SELECT id FROM partner WHERE name NOT IN ('alpha', 'gamma') ORDER BY id");
+    // The shape of ir_model_data's cleanup query at the end of a module install.
+    try same(&c,
+        \\SELECT id, name || '.' || code AS xmlid, company_id,
+        \\  (SELECT COUNT(*) - 1 FROM partner AS other WHERE other.company_id = p.company_id AND other.active = p.active) AS other_count
+        \\FROM partner AS p WHERE name IN ('alpha', 'beta', 'gamma') AND company_id IS NOT NULL AND active IS NOT TRUE ORDER BY id DESC
+    );
     try same(&c, "SELECT id FROM partner WHERE created BETWEEN '2024-01-01' AND '2024-03-01' ORDER BY id");
     // Integer division and modulo truncate toward zero, as in Postgres (gap 6.2).
     try same(&c, "SELECT id, qty / 2, qty % 3, -qty / 2, big / 7, small / 2 FROM partner ORDER BY id");
@@ -111,6 +120,9 @@ test "SELECTs on compat tables run in DuckDB and give the rows Postgres gives" {
     try same(&c, "SELECT c.id FROM company c WHERE NOT EXISTS (SELECT 1 FROM partner p WHERE p.company_id = c.id) ORDER BY 1");
     try same(&c, "SELECT id, (SELECT name FROM company c WHERE c.id = p.company_id) FROM partner p ORDER BY id");
     try same(&c, "WITH t AS (SELECT company_id, count(*) AS n FROM partner GROUP BY company_id) SELECT c.name, t.n FROM t JOIN company c ON c.id = t.company_id ORDER BY 1");
+    // Recursive CTEs, shaped like the ir_ui_view inheritance walk.
+    try same(&c, "WITH RECURSIVE t(n, s) AS (SELECT id, price FROM partner WHERE id = 1 UNION SELECT p.id, p.price FROM partner p JOIN t ON p.id = t.n + 1 WHERE p.id <= 4) SELECT * FROM t ORDER BY n");
+    try same(&c, "WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT n, (SELECT name FROM partner WHERE id = t.n) FROM t ORDER BY n");
     try same(&c, "SELECT id FROM partner WHERE qty > 2 UNION SELECT id FROM company ORDER BY 1");
     try same(&c, "SELECT name FROM partner UNION ALL SELECT name FROM company ORDER BY 1 LIMIT 4 OFFSET 2");
     try same(&c, "SELECT id FROM company EXCEPT SELECT company_id FROM partner ORDER BY 1");
