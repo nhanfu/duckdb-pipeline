@@ -10,7 +10,7 @@ const tls = @import("tls.zig");
 
 const gpa = std.heap.c_allocator;
 
-pub const Error = error{ NoToken, BadHost, Listen, OpenFailed, OutOfMemory, TlsInit } || std.Io.Dir.ReadFileAllocError;
+pub const Error = error{ NoToken, BadHost, Listen, OpenFailed, OutOfMemory, TlsInit, TlsRequired } || std.Io.Dir.ReadFileAllocError;
 
 /// The token, with surrounding whitespace removed. Empty means the endpoint cannot start.
 pub fn loadToken(io: std.Io, a: std.mem.Allocator, path: []const u8) Error![]const u8 {
@@ -25,14 +25,10 @@ pub fn serve(io: std.Io, cfg: config.Config, key_hex: []const u8, data_file: []c
     const addr = std.Io.net.IpAddress.parseIp4(cfg.read_listen_host, cfg.read_listen_port) catch return error.BadHost;
     var server = addr.listen(io, .{ .reuse_address = true }) catch return error.Listen;
     defer server.deinit(io);
-    var tls_srv: ?tls.Server = null;
-    if (cfg.read_tls_cert.len > 0) {
-        tls_srv = tls.Server.init(cfg.read_tls_cert, cfg.read_tls_key, cfg.read_client_ca) catch return error.TlsInit;
-    }
+    if (cfg.read_tls_cert.len == 0) return error.TlsRequired;
+    var tls_srv: ?tls.Server = tls.Server.init(cfg.read_tls_cert, cfg.read_tls_key, cfg.read_client_ca) catch return error.TlsInit;
     defer if (tls_srv) |*t| t.deinit();
-    std.debug.print("duck-node: read endpoint listening on {s}:{d} (tls {s})\n", .{
-        cfg.read_listen_host, cfg.read_listen_port, if (tls_srv != null) "on" else "off",
-    });
+    std.debug.print("duck-node: read endpoint listening on {s}:{d} (tls on)\n", .{ cfg.read_listen_host, cfg.read_listen_port });
     serveOn(io, &server, key_hex, data_file, token, tls_srv, null);
 }
 

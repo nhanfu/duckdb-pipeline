@@ -147,8 +147,9 @@ Status: plan, revised after review. No code changed yet.
   Also a Zig integration test (`endpoint.zig`): a loopback server, the right token returns 3 rows,
   a wrong one is refused with 28P01; with the token check disabled the test fails.
 
-- TLS (`src/tls.zig`, OpenSSL): `duck.read_tls_cert`/`duck.read_tls_key` turn on TLS; a client asks
-  with an SSLRequest and gets 'S'. When TLS is configured, a plain connection is refused (08P01).
+- TLS (`src/tls.zig`, OpenSSL): TLS is required (`DESIGN.md`): `serve` refuses to start without
+  `duck.read_tls_cert`/`duck.read_tls_key` (checked on the binary). A client asks with an SSLRequest
+  and gets 'S'; a plain connection is refused (08P01).
   Checked with psql `sslmode=verify-full` against a node synced from a real primary: 2000 rows;
   a wrong token over TLS is refused; a plain connection is refused. Tests: a TLS round trip, and a
   plain attempt refused. With the server's TLS off, the TLS test fails.
@@ -158,7 +159,14 @@ Status: plan, revised after review. No code changed yet.
   can. With the requirement disabled the test fails. The test certificates in `src/fixtures/tls/`
   are for tests only (the test key is committed on purpose); the CA key was not kept.
 
-- Not done: extended query protocol, concurrent clients (one client at a time now).
+- Not done, and in `node/DESIGN.md` but not yet built:
+  - The writer and the readers share one process and one DuckDB instance (`DESIGN.md`). Now
+    `serve` opens the file read-only in its own process, so it cannot run while `sync` holds the
+    file lock. The node has no single process that does both.
+  - Concurrent readers (one client at a time now).
+  - `min_position` reads: a client asks for a log position, the reader waits until it is applied.
+  - The Unix socket listener on the same machine.
+  - The extended query protocol (prepared statements).
 
 - Read-key role (`node/sql/read_role.sql`): USAGE on schema duck, SELECT on duck.encryption_key,
   EXECUTE on the snapshot and log read functions. Checked on the test primary: with the grants the
