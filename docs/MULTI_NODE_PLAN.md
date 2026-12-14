@@ -137,8 +137,11 @@ Status: plan, revised after review. No code changed yet.
   the replica), then replays from the snapshot's position. The primary's DuckDB file is encrypted
   with the database key, so the node attaches it with `ENCRYPTION_KEY`, as the primary does. Checked:
   a new node from a real primary reaches 2000 rows with the same checksum, and a rerun resumes.
-  Not done: the read endpoint, TLS, client authentication, the token file check, and the read-key
-  role. Resume with new primary writes is not yet tested.
+  The read token file is checked at startup: a file readable or writable by group or
+  others is refused (`src/token.zig`, tested, and checked on the binary). Decided: the read
+  endpoint speaks the PostgreSQL wire protocol, read-only, as the primary does, so existing
+  libpq clients work. Not done: the endpoint itself, TLS (OpenSSL), client authentication, and the
+  read-key role (the node needs SELECT on `duck.encryption_key`, which is revoked from PUBLIC). Resume with new primary writes is not yet tested.
 
 ## Decisions needed (old list, kept for reference)
 

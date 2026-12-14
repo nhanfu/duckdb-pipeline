@@ -6,6 +6,7 @@ const replay = @import("replay.zig");
 const upstream = @import("upstream.zig");
 const sync = @import("sync.zig");
 const snapshot = @import("snapshot.zig");
+const token = @import("token.zig");
 
 pub const version = "0.1.0";
 
@@ -29,6 +30,12 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("duck-node: {s}: bad config: {s}\n", .{ path, @errorName(e) });
         std.process.exit(1);
     };
+    if (cfg.read_token_file.len > 0) {
+        token.check(init.io, cfg.read_token_file) catch |e| {
+            std.debug.print("duck-node: read token file {s}: {s}\n", .{ cfg.read_token_file, @errorName(e) });
+            std.process.exit(1);
+        };
+    }
     if (sync_mode) {
         const pos = sync.catchUp(init.io, init.arena.allocator(), cfg) catch |e| {
             std.debug.print("duck-node: sync failed: {s}\n", .{@errorName(e)});
@@ -50,4 +57,5 @@ test {
     _ = upstream;
     _ = sync;
     _ = snapshot;
+    _ = token;
 }
