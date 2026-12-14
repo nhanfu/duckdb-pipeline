@@ -60,6 +60,11 @@ fn writeState(io: std.Io, a: std.mem.Allocator, data_file: []const u8, clean: bo
     std.Io.Dir.rename(std.Io.Dir.cwd(), tmp, std.Io.Dir.cwd(), sp, io) catch return error.StateIo;
 }
 
+fn removeState(io: std.Io, a: std.mem.Allocator, data_file: []const u8) void {
+    const sp = statePath(a, data_file) catch return;
+    std.Io.Dir.cwd().deleteFile(io, sp) catch {};
+}
+
 fn dataExists(io: std.Io, data_file: []const u8) bool {
     std.Io.Dir.cwd().access(io, data_file, .{}) catch return false;
     return true;
@@ -88,7 +93,10 @@ pub fn catchUp(io: std.Io, a: std.mem.Allocator, cfg: config.Config) Error!u64 {
         start = s.pos;
     } else {
         try writeState(io, a, cfg.data_file, false, 0);
-        const man = try snapshot.fetch(conn, a, cfg.data_file);
+        const man = snapshot.fetch(conn, a, cfg.data_file) catch |e| {
+            if (!dataExists(io, cfg.data_file)) removeState(io, a, cfg.data_file);
+            return e;
+        };
         start = man.lsn;
         try writeState(io, a, cfg.data_file, true, start);
     }
