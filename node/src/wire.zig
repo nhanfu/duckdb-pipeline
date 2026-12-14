@@ -125,3 +125,9 @@ test "a ready-for-query message is idle" {
     try readyForQuery(&out, a);
     try std.testing.expectEqualSlices(u8, &.{ 'Z', 0, 0, 0, 5, 'I' }, out.items);
 }
+
+/// A message with no body: the tag and a length of 4.
+pub fn beginEmpty(out: *std.ArrayList(u8), a: std.mem.Allocator, tag: u8) !void {
+    const s = try beginMsg(out, a, tag);
+    endMsg(out, s);
+}

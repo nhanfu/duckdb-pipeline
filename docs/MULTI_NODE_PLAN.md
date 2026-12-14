@@ -175,8 +175,11 @@ Status: plan, revised after review. No code changed yet.
 - Read-only: only SELECT runs (statement types are checked before execution); file access is off on
   each connection (`enable_external_access = false`). Tests: `readers cannot write, and cannot read
   files through SQL`.
-- Not done: the extended query protocol (prepared statements). Simple queries only; drivers that
-  use prepared statements by default will not connect yet.
+- Extended query protocol (Parse, Bind, Describe, Execute, Close, Flush, Sync), text parameters
+  only, one SELECT per portal. A failed batch is skipped until Sync. Tests: a parameterised
+  SELECT, a failed batch skipped until Sync (`12EZ`), a refused write. Checked with libpq
+  (`PQexecParams`, `PQprepare`/`PQexecPrepared`) over TLS against the running node: the values
+  match the primary, and an INSERT is refused. Not built: binary parameters and results.
 
 - Read-key role (`node/sql/read_role.sql`): USAGE on schema duck, SELECT on duck.encryption_key,
   EXECUTE on the snapshot and log read functions. Checked on the test primary: with the grants the

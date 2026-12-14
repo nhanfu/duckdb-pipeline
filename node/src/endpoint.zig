@@ -106,9 +106,13 @@ test "the token comparison is exact" {
     try std.testing.expect(!sameBytes("abc", "ab"));
 }
 
+const Portal = struct { sql: []u8, params: []?[]u8 };
+
 const Session = struct {
     conn: c.duckdb_connection,
     min_pos: u64 = 0,
+    stmts: std.StringHashMap([]u8),
+    portals: std.StringHashMap(Portal),
 
     fn open(db: c.duckdb_database) !Session {
         var conn: c.duckdb_connection = undefined;
@@ -116,13 +120,31 @@ const Session = struct {
         errdefer c.duckdb_disconnect(&conn);
         if (!exec(conn, "USE duckfile")) return error.OpenFailed;
         if (!exec(conn, "SET enable_external_access = false")) return error.OpenFailed;
-        return .{ .conn = conn };
+        return .{ .conn = conn, .stmts = std.StringHashMap([]u8).init(gpa), .portals = std.StringHashMap(Portal).init(gpa) };
     }
 
     fn close(self: *Session) void {
+        var it = self.stmts.iterator();
+        while (it.next()) |e| {
+            gpa.free(e.key_ptr.*);
+            gpa.free(e.value_ptr.*);
+        }
+        self.stmts.deinit();
+        var pit = self.portals.iterator();
+        while (pit.next()) |e| {
+            gpa.free(e.key_ptr.*);
+            freePortal(e.value_ptr.*);
+        }
+        self.portals.deinit();
         c.duckdb_disconnect(&self.conn);
     }
 };
+
+fn freePortal(p: Portal) void {
+    gpa.free(p.sql);
+    for (p.params) |v| if (v) |t| gpa.free(t);
+    gpa.free(p.params);
+}
 
 fn exec(conn: c.duckdb_connection, sql: [:0]const u8) bool {
     var r: c.duckdb_result = undefined;
@@ -197,22 +219,287 @@ fn handle(io: std.Io, fd: c_int, shared: *Shared, tls_srv: ?tls.Server) !void {
     try wire.parameterStatus(&out, gpa, "client_encoding", "UTF8");
     try wire.readyForQuery(&out, gpa);
     try link.writeAll(out.items);
+    out.clearRetainingCapacity();
 
+    var skip = false;
     while (true) {
         _ = arena.reset(.retain_capacity);
         const mtag = try link.takeByte();
         const mlen = try link.takeU32();
         if (mlen < 4) return error.BadMessage;
         const body = try link.take(a, mlen - 4);
-        out.clearRetainingCapacity();
         switch (mtag) {
             'X' => return,
-            'Q' => try query(io, a, &out, &session, shared, std.mem.sliceTo(body, 0)),
-            else => try wire.errorResponse(&out, gpa, "0A000", "only simple queries are supported"),
+            'Q' => {
+                out.clearRetainingCapacity();
+                try query(io, a, &out, &session, shared, std.mem.sliceTo(body, 0));
+                try wire.readyForQuery(&out, gpa);
+                try link.writeAll(out.items);
+            },
+            'P', 'B', 'D', 'E', 'C' => {
+                if (!skip) extended(a, &out, &session, mtag, body) catch {
+                    skip = true;
+                };
+            },
+            'H' => try link.writeAll(out.items),
+            'S' => {
+                skip = false;
+                try wire.readyForQuery(&out, gpa);
+                try link.writeAll(out.items);
+                out.clearRetainingCapacity();
+            },
+            else => {
+                out.clearRetainingCapacity();
+                try wire.errorResponse(&out, gpa, "0A000", "unsupported message");
+                try wire.readyForQuery(&out, gpa);
+                try link.writeAll(out.items);
+            },
         }
-        try wire.readyForQuery(&out, gpa);
-        try link.writeAll(out.items);
     }
+}
+
+const Cursor = struct {
+    b: []const u8,
+    i: usize = 0,
+
+    fn byte(self: *Cursor) !u8 {
+        if (self.i >= self.b.len) return error.BadMessage;
+        self.i += 1;
+        return self.b[self.i - 1];
+    }
+
+    fn u16v(self: *Cursor) !u16 {
+        if (self.i + 2 > self.b.len) return error.BadMessage;
+        self.i += 2;
+        return std.mem.readInt(u16, self.b[self.i - 2 ..][0..2], .big);
+    }
+
+    fn i32v(self: *Cursor) !i32 {
+        if (self.i + 4 > self.b.len) return error.BadMessage;
+        self.i += 4;
+        return std.mem.readInt(i32, self.b[self.i - 4 ..][0..4], .big);
+    }
+
+    fn cstr(self: *Cursor) ![]const u8 {
+        const end = std.mem.indexOfScalarPos(u8, self.b, self.i, 0) orelse return error.BadMessage;
+        const s = self.b[self.i..end];
+        self.i = end + 1;
+        return s;
+    }
+
+    fn bytes(self: *Cursor, n: usize) ![]const u8 {
+        if (self.i + n > self.b.len) return error.BadMessage;
+        self.i += n;
+        return self.b[self.i - n .. self.i];
+    }
+};
+
+/// Extended-protocol messages. A failure writes an error response; the caller then skips the
+/// rest of the batch until Sync.
+fn extended(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, tag: u8, body: []const u8) !void {
+    var cur = Cursor{ .b = body };
+    switch (tag) {
+        'P' => {
+            const name = try cur.cstr();
+            const text = try cur.cstr();
+            const sql = try gpa.dupe(u8, text);
+            errdefer gpa.free(sql);
+            const key = try gpa.dupe(u8, name);
+            errdefer gpa.free(key);
+            if (sess.stmts.fetchRemove(name)) |old| {
+                gpa.free(old.key);
+                gpa.free(old.value);
+            }
+            try sess.stmts.put(key, sql);
+            try wire.beginEmpty(out, gpa, '1');
+        },
+        'B' => {
+            const portal = try cur.cstr();
+            const stmt = try cur.cstr();
+            const nfmt = try cur.u16v();
+            var fmts: [64]u16 = undefined;
+            if (nfmt > fmts.len) return wireFail(out, "08P01", "too many parameter formats");
+            for (0..nfmt) |i| fmts[i] = try cur.u16v();
+            const sql_src = sess.stmts.get(stmt) orelse return wireFail(out, "26000", "prepared statement does not exist");
+            const nparams = try cur.u16v();
+            var params = try a.alloc(?[]u8, nparams);
+            for (0..nparams) |i| {
+                const plen = try cur.i32v();
+                const fmt: u16 = if (nfmt == 0) 0 else if (nfmt == 1) fmts[0] else fmts[i];
+                if (fmt != 0) return wireFail(out, "0A000", "binary parameters are not supported");
+                if (plen < 0) {
+                    params[i] = null;
+                } else {
+                    params[i] = try gpa.dupe(u8, try cur.bytes(@intCast(plen)));
+                }
+            }
+            const nres = try cur.u16v();
+            for (0..nres) |_| {
+                if (try cur.u16v() != 0) return wireFail(out, "0A000", "binary results are not supported");
+            }
+            const owned_params = try gpa.alloc(?[]u8, nparams);
+            for (params, 0..) |v, i| owned_params[i] = v;
+            const sql_copy = try gpa.dupe(u8, sql_src);
+            const key = try gpa.dupe(u8, portal);
+            if (sess.portals.fetchRemove(portal)) |old| {
+                gpa.free(old.key);
+                freePortal(old.value);
+            }
+            try sess.portals.put(key, .{ .sql = sql_copy, .params = owned_params });
+            try wire.beginEmpty(out, gpa, '2');
+        },
+        'D' => {
+            const kind = try cur.byte();
+            const name = try cur.cstr();
+            if (kind == 'S') {
+                const sql = sess.stmts.get(name) orelse return wireFail(out, "26000", "prepared statement does not exist");
+                try describeStatement(a, out, sess, sql);
+            } else if (kind == 'P') {
+                const p = sess.portals.get(name) orelse return wireFail(out, "34000", "portal does not exist");
+                var outcome = runPortal(a, sess, p);
+                defer outcome.deinit();
+                if (outcome.err) |e| return wireFail(out, e.code, e.msg);
+                try writeDescription(a, out, &outcome.res.?);
+            } else {
+                return wireFail(out, "08P01", "unknown describe target");
+            }
+        },
+        'E' => {
+            const name = try cur.cstr();
+            _ = try cur.i32v();
+            const p = sess.portals.get(name) orelse return wireFail(out, "34000", "portal does not exist");
+            var outcome = runPortal(a, sess, p);
+            defer outcome.deinit();
+            if (outcome.err) |e| return wireFail(out, e.code, e.msg);
+            try writeRows(a, out, &outcome.res.?, false);
+        },
+        'C' => {
+            const kind = try cur.byte();
+            const name = try cur.cstr();
+            if (kind == 'S') {
+                if (sess.stmts.fetchRemove(name)) |old| {
+                    gpa.free(old.key);
+                    gpa.free(old.value);
+                }
+            } else if (kind == 'P') {
+                if (sess.portals.fetchRemove(name)) |old| {
+                    gpa.free(old.key);
+                    freePortal(old.value);
+                }
+            }
+            try wire.beginEmpty(out, gpa, '3');
+        },
+        else => unreachable,
+    }
+}
+
+fn wireFail(out: *std.ArrayList(u8), code: []const u8, msg: []const u8) error{ExtendedFailed} {
+    wire.errorResponse(out, gpa, code, msg) catch {};
+    return error.ExtendedFailed;
+}
+
+const Outcome = struct {
+    res: ?c.duckdb_result = null,
+    err: ?struct { code: []const u8, msg: []const u8 } = null,
+    fn deinit(self: *Outcome) void {
+        if (self.res) |*r| c.duckdb_destroy_result(r);
+    }
+};
+
+/// Prepares and runs a portal's single SELECT with its text parameters. Nothing else runs.
+fn runPortal(a: std.mem.Allocator, sess: *Session, p: Portal) Outcome {
+    var o: Outcome = .{};
+    const z = a.allocSentinel(u8, p.sql.len, 0) catch {
+        o.err = .{ .code = "53200", .msg = "out of memory" };
+        return o;
+    };
+    @memcpy(z[0..p.sql.len], p.sql);
+    var stmt: c.duckdb_prepared_statement = null;
+    defer c.duckdb_destroy_prepare(&stmt);
+    if (c.duckdb_prepare(sess.conn, z.ptr, &stmt) != c.DuckDBSuccess) {
+        o.err = .{ .code = "42000", .msg = std.mem.span(c.duckdb_prepare_error(stmt)) };
+        return o;
+    }
+    if (c.duckdb_prepared_statement_type(stmt) != c.DUCKDB_STATEMENT_TYPE_SELECT) {
+        o.err = .{ .code = "25006", .msg = "only SELECT runs on the read endpoint" };
+        return o;
+    }
+    if (c.duckdb_nparams(stmt) != p.params.len) {
+        o.err = .{ .code = "08P01", .msg = "wrong number of parameters" };
+        return o;
+    }
+    for (p.params, 0..) |v, i| {
+        const st = if (v) |t|
+            c.duckdb_bind_varchar_length(stmt, @intCast(i + 1), t.ptr, @intCast(t.len))
+        else
+            c.duckdb_bind_null(stmt, @intCast(i + 1));
+        if (st != c.DuckDBSuccess) {
+            o.err = .{ .code = "22023", .msg = "cannot bind a parameter" };
+            return o;
+        }
+    }
+    var res: c.duckdb_result = undefined;
+    if (c.duckdb_execute_prepared(stmt, &res) != c.DuckDBSuccess) {
+        const msg = std.mem.span(c.duckdb_result_error(&res));
+        o.err = .{ .code = "42000", .msg = a.dupe(u8, msg) catch "query failed" };
+        c.duckdb_destroy_result(&res);
+        return o;
+    }
+    o.res = res;
+    return o;
+}
+
+fn describeStatement(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sql: []const u8) !void {
+    const z = try a.allocSentinel(u8, sql.len, 0);
+    @memcpy(z[0..sql.len], sql);
+    var stmt: c.duckdb_prepared_statement = null;
+    defer c.duckdb_destroy_prepare(&stmt);
+    if (c.duckdb_prepare(sess.conn, z.ptr, &stmt) != c.DuckDBSuccess) {
+        return wireFail(out, "42000", std.mem.span(c.duckdb_prepare_error(stmt)));
+    }
+    const n: usize = @intCast(c.duckdb_nparams(stmt));
+    const s = try wire.beginMsg(out, gpa, 't');
+    try wire.writeInt16(out, gpa, @intCast(n));
+    for (0..n) |_| try wire.writeInt32(out, gpa, wire.text_oid);
+    wire.endMsg(out, s);
+    try wire.beginEmpty(out, gpa, 'n');
+}
+
+fn columnNames(a: std.mem.Allocator, res: *c.duckdb_result) ![][]const u8 {
+    const ncols: usize = @intCast(c.duckdb_column_count(res));
+    var names = try a.alloc([]const u8, ncols);
+    for (0..ncols) |i| names[i] = std.mem.span(c.duckdb_column_name(res, @intCast(i)));
+    return names;
+}
+
+fn writeDescription(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_result) !void {
+    if (c.duckdb_column_count(res) == 0) return wire.beginEmpty(out, gpa, 'n');
+    try wire.rowDescription(out, gpa, try columnNames(a, res));
+}
+
+/// Writes the rows, and the completion tag. With `with_description` the column description
+/// comes first (the simple protocol path).
+fn writeRows(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_result, with_description: bool) !void {
+    const ncols: usize = @intCast(c.duckdb_column_count(res));
+    const nrows: usize = @intCast(c.duckdb_row_count(res));
+    if (ncols == 0) return wire.commandComplete(out, gpa, "OK");
+    if (with_description) try wire.rowDescription(out, gpa, try columnNames(a, res));
+    var vals = try a.alloc(?[]const u8, ncols);
+    for (0..nrows) |row| {
+        for (0..ncols) |col| {
+            if (c.duckdb_value_is_null(res, @intCast(col), @intCast(row))) {
+                vals[col] = null;
+            } else {
+                const v = c.duckdb_value_varchar(res, @intCast(col), @intCast(row));
+                defer c.duckdb_free(v);
+                vals[col] = try a.dupe(u8, std.mem.span(v));
+            }
+        }
+        try wire.dataRow(out, gpa, vals);
+    }
+    var tagbuf: [32]u8 = undefined;
+    const tag = try std.fmt.bufPrint(&tagbuf, "SELECT {d}", .{nrows});
+    try wire.commandComplete(out, gpa, tag);
 }
 
 fn waitApplied(io: std.Io, shared: *Shared, want: u64) bool {
@@ -667,6 +954,76 @@ test "a query with a min_position waits for the log, and times out when it never
     _ = try simple(link, aa, "SET duck_min_position = 2");
     const ok = try simple(link, aa, count_sql);
     try std.testing.expect(std.mem.indexOf(u8, ok.row, "3:b") != null);
+    try link.writeAll(try frame(aa, 'X', ""));
+    thread.join();
+}
+
+fn pgMsg(a: std.mem.Allocator, tag: u8, parts: []const []const u8) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    for (parts) |p| try body.appendSlice(a, p);
+    return frame(a, tag, body.items);
+}
+
+/// Runs a batch of extended messages up to ReadyForQuery and returns the tags it saw in order,
+/// plus the first data row and the first error message.
+fn batch(link: tls.Link, a: std.mem.Allocator, msgs: []const []const u8) !struct { tags: []const u8, row: []const u8, err: []const u8 } {
+    for (msgs) |m| try link.writeAll(m);
+    var tags: std.ArrayList(u8) = .empty;
+    var row: []const u8 = "";
+    var err: []const u8 = "";
+    while (true) {
+        const m = try readMsg(link, a);
+        try tags.append(a, m.tag);
+        if (m.tag == 'D' and row.len == 0) row = m.body;
+        if (m.tag == 'E' and err.len == 0) err = m.body;
+        if (m.tag == 'Z') break;
+    }
+    return .{ .tags = tags.items, .row = row, .err = err };
+}
+
+test "the extended protocol runs a parameterised SELECT and skips a failed batch until Sync" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    var node: TestNode = undefined;
+    try node.setup("endpoint-extended-test.duckdb", aa);
+    defer node.teardown();
+
+    var server = try tcpServer(io);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &node.shared, @as(?tls.Server, null), @as(?usize, 1) });
+
+    var stream = try tcpClient(io, port);
+    defer stream.close(io);
+    const link = tls.Link{ .fd = stream.socket.handle };
+    _ = try login(link, aa, "user\x00reader\x00\x00", test_token);
+
+    const parse = try pgMsg(aa, 'P', &.{ "\x00", "SELECT v FROM kv WHERE k = $1\x00", &.{ 0, 0 } });
+    const bind = try pgMsg(aa, 'B', &.{ "\x00", "\x00", &.{ 0, 0 }, &.{ 0, 1 }, &.{ 0, 0, 0, 1 }, "2", &.{ 0, 0 } });
+    const desc = try pgMsg(aa, 'D', &.{ "P", "\x00" });
+    const exec_msg = try pgMsg(aa, 'E', &.{ "\x00", &.{ 0, 0, 0, 0 } });
+    const sync = try pgMsg(aa, 'S', &.{});
+    const ok = try batch(link, aa, &.{ parse, bind, desc, exec_msg, sync });
+    try std.testing.expectEqualSlices(u8, "12TDCZ", ok.tags);
+    try std.testing.expect(std.mem.indexOf(u8, ok.row, "b") != null);
+
+    const bad_parse = try pgMsg(aa, 'P', &.{ "\x00", "SELECT * FROM nope\x00", &.{ 0, 0 } });
+    const bad_bind = try pgMsg(aa, 'B', &.{ "\x00", "\x00", &.{ 0, 0 }, &.{ 0, 0 }, &.{ 0, 0 } });
+    const bad_exec = try pgMsg(aa, 'E', &.{ "\x00", &.{ 0, 0, 0, 0 } });
+    const failed = try batch(link, aa, &.{ bad_parse, bad_bind, bad_exec, sync });
+    try std.testing.expectEqualSlices(u8, "12EZ", failed.tags);
+    try std.testing.expect(failed.err.len > 0);
+
+    const write_parse = try pgMsg(aa, 'P', &.{ "\x00", "INSERT INTO kv VALUES (7, 'z')\x00", &.{ 0, 0 } });
+    const write_bind = try pgMsg(aa, 'B', &.{ "\x00", "\x00", &.{ 0, 0 }, &.{ 0, 0 }, &.{ 0, 0 } });
+    const write_exec = try pgMsg(aa, 'E', &.{ "\x00", &.{ 0, 0, 0, 0 } });
+    const refused = try batch(link, aa, &.{ write_parse, write_bind, write_exec, sync });
+    try std.testing.expect(std.mem.indexOf(u8, refused.err, "only SELECT") != null);
+
+    _ = try simple(link, aa, "SELECT 1");
     try link.writeAll(try frame(aa, 'X', ""));
     thread.join();
 }
