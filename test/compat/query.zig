@@ -137,6 +137,20 @@ test "SELECTs on compat tables run in DuckDB and give the rows Postgres gives" {
     try same(&c, "SELECT id FROM partner WHERE amount IN (SELECT amount FROM partner WHERE amount > 0) ORDER BY id");
     try same(&c, "SELECT id FROM partner WHERE amount > ALL (SELECT amount FROM partner WHERE id <> 2 AND amount IS NOT NULL) ORDER BY id");
     try same(&c, "WITH t AS (SELECT company_id, count(*) AS n FROM partner GROUP BY company_id) SELECT c.name, t.n FROM t JOIN company c ON c.id = t.company_id ORDER BY 1");
+    // Groups that tie on the ORDER BY come in the order of their group keys, as from Postgres's
+    // sorted GroupAggregate (Odoo's least_packages removal strategy reads the first of equal packages).
+    _ = try c.psql(db, "CREATE TABLE pk(id int PRIMARY KEY, g int, v int)");
+    _ = try c.psql(db, "INSERT INTO pk SELECT i, (i * 7) % 30 + 1, 1 FROM generate_series(1, 30) i");
+    _ = try c.psql(db, "INSERT INTO pk VALUES (31, 20, 1), (32, NULL, 1), (33, NULL, 1)");
+    for ([_][2][]const u8{
+        .{ "SELECT g, count(*) AS n FROM pk GROUP BY g ORDER BY n DESC LIMIT 5", "\n20|2\n|2\n1|1\n2|1\n3|1" },
+        .{ "SELECT g FROM pk GROUP BY g ORDER BY sum(v) DESC, 1 DESC NULLS LAST LIMIT 3", "\n20\n\n30" },
+        .{ "SELECT g FROM pk WHERE g IS NOT NULL GROUP BY g HAVING sum(v) > 0 ORDER BY sum(v) DESC LIMIT 4", "\n20\n1\n2\n3" },
+    }) |t| {
+        try cl.expect(std.mem.indexOf(u8, try plan(&c, t[0]), "DuckQuery") != null, "not run in DuckDB: {s}", .{t[0]});
+        const got = try withQuery(&c, true, t[0]);
+        try cl.expect(std.mem.endsWith(u8, got, t[1]), "ties not in group key order: {s}\n{s}", .{ t[0], got });
+    }
     // Recursive CTEs, shaped like the ir_ui_view inheritance walk.
     try same(&c, "WITH RECURSIVE t(n, s) AS (SELECT id, price FROM partner WHERE id = 1 UNION SELECT p.id, p.price FROM partner p JOIN t ON p.id = t.n + 1 WHERE p.id <= 4) SELECT * FROM t ORDER BY n");
     try same(&c, "WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT n, (SELECT name FROM partner WHERE id = t.n) FROM t ORDER BY n");

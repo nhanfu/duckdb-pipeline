@@ -1195,6 +1195,42 @@ sort_key(Ctx *ctx, SortGroupClause *sgc, List *tlist, bool ordinal)
 	return psprintf("%s %s", rtrim_if_bpchar(t, key), sort_direction(ctx, sgc));
 }
 
+/*
+ * The ORDER BY of `q`, then its group keys that it does not sort by, ascending with NULLs last.
+ * Rows that tie on the ORDER BY then come as from Postgres's sorted GroupAggregate (the plan of
+ * small inputs), where DuckDB would give them in any order. Keys DuckDB cannot sort as Postgres
+ * does are left out.
+ */
+static List *
+group_tiebreak(Query *q)
+{
+	List	   *keys = list_copy(q->sortClause);
+	ListCell   *lc,
+			   *lc2;
+
+	if (q->groupingSets != NIL)
+		return keys;
+	foreach(lc, q->groupClause)
+	{
+		SortGroupClause *g = lfirst(lc);
+		TargetEntry *te = get_sortgroupref_tle(g->tleSortGroupRef, q->targetList);
+		Oid			t = exprType((Node *) te->expr);
+		bool		sorted = false;
+		SortGroupClause *k;
+
+		foreach(lc2, q->sortClause)
+			sorted = sorted || ((SortGroupClause *) lfirst(lc2))->tleSortGroupRef == g->tleSortGroupRef;
+		/* A sortable group key's sortop is its "<". */
+		if (sorted || !OidIsValid(g->sortop) || family(t) == FAM_NONE || OidIsValid(get_element_type(t)) ||
+			t == BPCHAROID || (family(t) == FAM_STR && !collation_is_c(exprCollation((Node *) te->expr))))
+			continue;
+		k = copyObject(g);
+		k->nulls_first = false;
+		keys = lappend(keys, k);
+	}
+	return keys;
+}
+
 static char *
 sort_list(Ctx *ctx, List *clauses, List *tlist, bool ordinal)
 {
@@ -2447,7 +2483,7 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 	if (q->havingQual)
 		appendStringInfo(&buf, " HAVING %s", expr(ctx, q->havingQual).sql);
 	if (q->sortClause != NIL)
-		appendStringInfo(&buf, " ORDER BY %s", sort_list(ctx, q->sortClause, q->targetList, true));
+		appendStringInfo(&buf, " ORDER BY %s", sort_list(ctx, group_tiebreak(q), q->targetList, true));
 	if (q->limitCount && !(IsA(q->limitCount, Const) && ((Const *) q->limitCount)->constisnull))
 		appendStringInfo(&buf, " LIMIT %s", expr(ctx, q->limitCount).sql);
 	if (q->limitOffset && !(IsA(q->limitOffset, Const) && ((Const *) q->limitOffset)->constisnull))
