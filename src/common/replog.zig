@@ -26,6 +26,15 @@ pub const Settings = struct {
 
 pub var settings: Settings = .{};
 
+/// Test hook (DUCK_TEST_LOG_SEGMENT): small log segments, kept at two of them, so that tests can
+/// make the log drop old segments quickly. Called by the primary and by a replica.
+pub fn applyLogSegmentEnv() void {
+    if (std.c.getenv("DUCK_TEST_LOG_SEGMENT")) |v| {
+        settings.seg_size = std.fmt.parseInt(u64, std.mem.span(v), 10) catch settings.seg_size;
+        settings.keep_bytes = 2 * settings.seg_size;
+    }
+}
+
 /// Set by the extension: 1 while the server is a hot standby, 0 once it is promoted.
 pub var in_recovery: ?*const fn () callconv(.c) c_int = null;
 

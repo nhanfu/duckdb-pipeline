@@ -121,6 +121,11 @@ pub const Cluster = struct {
 
     /// Like startStandby, on the given port (for more than one standby).
     pub fn startStandbyOnPort(self: *Cluster, primary: *Cluster, port: u16, extra: []const u8) !void {
+        return self.startStandbyOnPortEnv(primary, port, extra, "");
+    }
+
+    /// As startStandbyOnPort, with one environment variable "NAME=value" for the standby's server ("" for none).
+    pub fn startStandbyOnPortEnv(self: *Cluster, primary: *Cluster, port: u16, extra: []const u8, env: []const u8) !void {
         self.pg_port = port;
         const pport = try std.fmt.allocPrint(self.gpa, "{d}", .{primary.pg_port});
         const r = try run(self, &.{ try join(self.gpa, self.pg_bin, "pg_basebackup"), "-h", primary.sock, "-p", pport, "-U", primary.user, "-D", self.pgdata, "-X", "stream", "-R", "-c", "fast" });
@@ -137,7 +142,11 @@ pub const Cluster = struct {
             \\
         , .{ self.pg_port, self.sock, self.sock, self.pg_port, self.db_name, self.work, primary.sock, primary.pg_port, primary.db_name, extra });
         try self.appendConf(conf);
-        const st = try run(self, &.{ try join(self.gpa, self.pg_bin, "pg_ctl"), "-D", self.pgdata, "-l", self.pg_log, "-w", "start" });
+        const pg_ctl = try join(self.gpa, self.pg_bin, "pg_ctl");
+        const st = if (env.len == 0)
+            try run(self, &.{ pg_ctl, "-D", self.pgdata, "-l", self.pg_log, "-w", "start" })
+        else
+            try run(self, &.{ "env", env, pg_ctl, "-D", self.pgdata, "-l", self.pg_log, "-w", "start" });
         if (!exitedOk(st.term)) return fail("cannot start the standby: {s}", .{tail(try readFile(self, self.pg_log))});
         self.started = true;
     }

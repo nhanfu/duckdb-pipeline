@@ -40,12 +40,7 @@ pub fn openPrimary(db_path: []const u8, key_hex: []const u8) bool {
     initLocks();
     g_db_path = db_path;
     const key = dlog.deriveKey(key_hex) orelse return refuse("the encryption key is not 64 hex characters");
-    if (std.c.getenv("DUCK_TEST_LOG_SEGMENT")) |v| {
-        // Test hook: small segments, and a log kept at two of them, so that tests can make the
-        // log drop old segments quickly.
-        replog.settings.seg_size = std.fmt.parseInt(u64, std.mem.span(v), 10) catch replog.settings.seg_size;
-        replog.settings.keep_bytes = 2 * replog.settings.seg_size;
-    }
+    replog.applyLogSegmentEnv();
     const dir = logDir(gpa, db_path) catch return refuse("out of memory");
     const log = dlog.Log.open(dir, key, replog.settings.seg_size, replog.settings.keep_bytes, 0) catch |e| {
         std.debug.print("duck: cannot open the duck log {s}: {s}\n", .{ dir, @errorName(e) });

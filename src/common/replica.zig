@@ -11,6 +11,7 @@
 //!   <db>.repl/history   the primary's epoch history
 //!   <db>.repl/files     the partition files the last snapshot installed
 const std = @import("std");
+const build_options = @import("build_options");
 const c = @import("c");
 const os = @import("os.zig");
 const dlog = @import("dlog.zig");
@@ -655,6 +656,12 @@ fn sleepOrStop(ms: u32, should_stop: ?*const fn () bool) bool {
     return false;
 }
 
+fn testPaused(db_path: []const u8) bool {
+    const p = std.fmt.allocPrintSentinel(gpa, "{s}.pause", .{db_path}, 0) catch return false;
+    defer gpa.free(p);
+    return std.c.access(p.ptr, std.c.F_OK) == 0;
+}
+
 fn promoted() bool {
     const f = replog.in_recovery orelse return false;
     return f() == 0;
@@ -666,6 +673,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
     stInit();
     const key = dlog.deriveKey(key_hex) orelse return error.BadKey;
     const ldir = try wlog.logDir(gpa, db_path);
+    replog.applyLogSegmentEnv();
     const log = try dlog.Log.open(ldir, key, replog.settings.seg_size, replog.settings.keep_bytes, start.applied);
     if (start.applied < log.firstPos() or start.applied > log.end) {
         std.debug.print("duck: replica's local log does not hold its applied position; copying a new snapshot\n", .{});
@@ -728,7 +736,6 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
     // Lives across loop turns, so it is not in the arena that is reset each turn.
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
-    var trim_tick: u32 = 0;
     // The applier thread has its own (ap.plain); this one checks records as they arrive.
     var check_plain: std.ArrayList(u8) = .empty;
     defer check_plain.deinit(gpa);
@@ -776,6 +783,10 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         }
         _ = arena.reset(.retain_capacity);
         const a = arena.allocator();
+        if (build_options.test_hooks and testPaused(db_path)) {
+            if (sleepOrStop(100, should_stop)) return .stopped;
+            continue;
+        }
         const params = [_][:0]const u8{
             num(a, log.end),            num(a, read_chunk),        num(a, 500),
             num(a, log.flushedPos()),   num(a, appliedPos()),      num(a, recv_epoch),
@@ -793,6 +804,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         setStatus("primary_flushed", primary_flushed);
         if (status == replsrc.status_need_snapshot and g_log_from_relay and log.end > primary_flushed) {
             // A relay that has not received this far yet: wait for it, do not copy a new snapshot.
+            std.debug.print("duck: the relay has not received position {d} yet (it has up to {d}); waiting\n", .{ log.end, primary_flushed });
             if (sleepOrStop(200, should_stop)) return .stopped;
             continue;
         }
@@ -829,8 +841,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         log.unlock();
         try log.sync();
         setStatus("received", log.end);
-        trim_tick += 1;
-        if (trim_tick % 256 == 0) log.trim(appliedPos());
+        log.trim(appliedPos());
     }
 }
 
