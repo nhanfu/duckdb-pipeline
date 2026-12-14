@@ -2076,8 +2076,12 @@ leftmost_rtindex(Node *n)
 	return ((RangeTblRef *) n)->rtindex;
 }
 
+/*
+ * SQL of a set operation tree.  `recursive` is the top of a recursive CTE, which DuckDB
+ * must see as a plain set operation.
+ */
 static char *
-setop_sql(Ctx *ctx, Level *lv, Node *n, List *types)
+setop_sql(Ctx *ctx, Level *lv, Node *n, List *types, bool recursive)
 {
 	if (IsA(n, RangeTblRef))
 	{
@@ -2109,8 +2113,37 @@ setop_sql(Ctx *ctx, Level *lv, Node *n, List *types)
 			default:
 				fail(ctx, "a set operation of kind %d", (int) s->op);
 		}
-		l = setop_sql(ctx, lv, s->larg, types);
-		r = setop_sql(ctx, lv, s->rarg, types);
+		l = setop_sql(ctx, lv, s->larg, types, false);
+		r = setop_sql(ctx, lv, s->rarg, types, false);
+		if (!s->all && !recursive)
+		{
+			ListCell   *lc;
+			StringInfoData vals,
+						same;
+			bool		num = false;
+			int			id = ctx->next_id++;
+
+			/*
+			 * Numeric branches carry scale columns, which are not part of the value:
+			 * 1.0 and 1.00 are one row.  So the rows are matched and made distinct on the
+			 * value columns alone.
+			 */
+			initStringInfo(&vals);
+			initStringInfo(&same);
+			foreach(lc, types)
+			{
+				int			i = foreach_current_index(lc) + 1;
+
+				num |= is_num(lfirst_oid(lc));
+				appendStringInfo(&vals, "%sc%d", i > 1 ? ", " : "", i);
+				appendStringInfo(&same, "%su%d_a.c%d IS NOT DISTINCT FROM u%d_b.c%d", i > 1 ? " AND " : "", id, i, id, i);
+			}
+			if (num && s->op == SETOP_UNION)
+				return psprintf("(SELECT DISTINCT ON (%s) * FROM (%s UNION ALL %s) AS u%d_a)", vals.data, l, r, id);
+			if (num)
+				return psprintf("(SELECT DISTINCT ON (%s) * FROM %s AS u%d_a WHERE %sEXISTS (SELECT 1 FROM %s AS u%d_b WHERE %s))",
+								vals.data, l, id, s->op == SETOP_EXCEPT ? "NOT " : "", r, id, same.data);
+		}
 		return psprintf("(%s %s%s %s)", l, op, s->all ? " ALL" : "", r);
 	}
 	fail(ctx, "a set operation item of kind %d", (int) nodeTag(n));
@@ -2150,7 +2183,7 @@ recursive_body(Ctx *ctx, Query *q, List *types)
 	lv->id = ctx->next_id++;
 	lv->rte_out = palloc0(sizeof(OutInfo *) * (list_length(q->rtable) + 1));
 	ctx->levels = lcons(lv, ctx->levels);
-	sql = setop_sql(ctx, lv, (Node *) so, types);
+	sql = setop_sql(ctx, lv, (Node *) so, types, true);
 	ctx->levels = list_delete_first(ctx->levels);
 	return sql;
 }
@@ -2212,9 +2245,11 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 	Level	   *lv = palloc0(sizeof(Level));
 	StringInfoData buf,
 				scales,
+				dvals,
 				from;
 	ListCell   *lc;
 	int			nout = 0;
+	int			distinct_at = -1;
 	OutInfo    *out;
 	int			k;
 
@@ -2272,7 +2307,7 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 		int			left = leftmost_rtindex((Node *) so);
 		int			n = list_length(so->colTypes);
 		OutInfo    *o = make_out(n);
-		char	   *sql = setop_sql(ctx, lv, (Node *) so, so->colTypes);
+		char	   *sql = setop_sql(ctx, lv, (Node *) so, so->colTypes, false);
 
 		for (int i = 0; i < n; i++)
 			o->cols[i].type = list_nth_oid(so->colTypes, i);
@@ -2310,9 +2345,10 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 			appendStringInfoString(&buf, ") ");
 		}
 		else
-			appendStringInfoString(&buf, "DISTINCT ");
+			distinct_at = buf.len;	/* written once the columns are known */
 	}
 	initStringInfo(&scales);
+	initStringInfo(&dvals);
 	k = 0;
 	foreach(lc, q->targetList)
 	{
@@ -2354,7 +2390,20 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 				appendStringInfo(&scales, ", %s AS c%d_s", e.scale, k + 1);
 		}
 		appendStringInfo(&buf, "%s%s AS c%d", k ? ", " : "", top ? output_conversion(t, e.sql) : e.sql, k + 1);
+		appendStringInfo(&dvals, "%s%s", k ? ", " : "", rtrim_if_bpchar(t, e.sql));
 		k++;
+	}
+	if (distinct_at >= 0)
+	{
+		/*
+		 * Scale columns are not part of the value: 1.0 and 1.00 are one row to DISTINCT.
+		 * DISTINCT ON the values keeps one of them.
+		 */
+		char	   *sel = scales.len ? psprintf("DISTINCT ON (%s) ", dvals.data) : "DISTINCT ";
+		char	   *all = psprintf("%.*s%s%s", distinct_at, buf.data, sel, buf.data + distinct_at);
+
+		resetStringInfo(&buf);
+		appendStringInfoString(&buf, all);
 	}
 	appendStringInfoString(&buf, scales.data);
 

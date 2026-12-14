@@ -113,6 +113,13 @@ test "SELECTs on compat tables run in DuckDB and give the rows Postgres gives" {
     // A numeric without a typmod (its scale comes from each value) as a GROUP BY key, as in stock.
     try same(&c, "SELECT amount, company_id, count(*) FROM partner GROUP BY amount, company_id ORDER BY 1, 2");
     try same(&c, "SELECT amount * 2, sum(qty) FROM partner GROUP BY amount ORDER BY 1");
+    // Equal numerics with different scales (0.0, 0.00) are one value to DISTINCT, GROUP BY and set operations.
+    try same(&c, "SELECT count(*) FROM (SELECT DISTINCT amount * 0 FROM partner) s");
+    try same(&c, "SELECT count(*) FROM (SELECT amount * 0 AS z FROM partner GROUP BY 1) s");
+    try same(&c, "SELECT count(*) FROM (SELECT amount * 0 FROM partner UNION SELECT 0) s");
+    try same(&c, "SELECT count(*) FROM (SELECT amount * 0, company_id FROM partner INTERSECT SELECT 0.0, 2) s");
+    try same(&c, "SELECT count(*) FROM (SELECT amount * 0 FROM partner EXCEPT SELECT 0.0) s");
+    try same(&c, "SELECT count(*) FROM (SELECT price * 0, note FROM partner UNION SELECT 0, NULL) s");
     try same(&c, "SELECT company_id, bool_and(active), bool_or(active), string_agg(name, ',' ORDER BY id) FROM partner GROUP BY company_id ORDER BY company_id NULLS FIRST");
     try same(&c, "SELECT count(DISTINCT company_id), array_agg(id ORDER BY id) FROM partner");
     // Joins, subqueries, CTEs and set operations.
