@@ -1,6 +1,7 @@
 const std = @import("std");
 const config = @import("config.zig");
 const format = @import("format.zig");
+const record = @import("record.zig");
 
 pub const version = "0.1.0";
 
@@ -27,4 +28,5 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = config;
     _ = format;
+    _ = record;
 }
