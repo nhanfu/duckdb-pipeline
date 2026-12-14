@@ -115,13 +115,13 @@ Status: plan, revised after review. No code changed yet.
 - Phase 4: partly done. `duck.upstream` takes an ordered list of upstreams; the reader uses
   the first that answers and moves on when a read fails. `replication_status` reports the
   index and count. `duck.max_replicas` sets the replica table size (default 32, up to 4096).
-  A relay's status lists its readers. Not done: `duck.upstream` does not yet replace
-  `duck.log_source_conninfo` (the old name still works); the status shows only one level of
-  readers below a relay, not the whole tree.
+  A relay's status lists its readers. As decided (see "Decisions made for phases 4 and 5"),
+  `duck.upstream` stays an alias next to `duck.log_source_conninfo`, and the status shows one
+  level of readers below a relay.
 - Phase 5: partly done. Epochs are recorded on receive, so a relay answers readers after a
   promotion. A reader moves to the next upstream when its relay is down (test
-  "upstream list"). Not done: children are not re-pointed by the server; the list is set in
-  configuration, and a reader that is ahead of its new upstream is not tested.
+  "upstream list"). As decided, children are not re-pointed by the server: the configured list is
+  the failover. A reader ahead of its new upstream is covered by the "divergence" test.
 - Phase 6: partly done. 4-node chain test, promotion and relay-down tests exist. The
   fan-out benchmark (0, 4, 16 replicas, `perf fanout`) is run four times: autocommit insert
   p50 about 6.4 ms, 9.6 ms and 20 ms. Debug build on one dev machine; a release build and
