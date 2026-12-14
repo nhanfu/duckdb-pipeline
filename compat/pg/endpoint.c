@@ -104,6 +104,7 @@ duckpg_conn_open(DuckpgConn *conn, Oid dboid, int wait_ms)
 
 	conn->fd = -1;
 	conn->dboid = dboid;
+	conn->after = NULL;
 	for (;;)
 	{
 		fd = try_connect(dboid);
@@ -153,9 +154,13 @@ query(DuckpgConn *conn, const char *sql, bool raise)
 		{
 			case 'C':
 				res->tag = payload;
+				if (conn->after)
+					conn->after(conn, sql, res);
 				return res;
 			case 'E':
 				res->error = payload;
+				if (conn->after)
+					conn->after(conn, sql, res);
 				return res;
 			case 'R':
 				{
@@ -197,9 +202,11 @@ broken:
 	if (conn->fd >= 0)
 		close(conn->fd);
 	conn->fd = -1;
+	res->error = "lost the connection to the DuckDB worker";
+	if (conn->after)
+		conn->after(conn, sql, res);
 	if (raise)
 		ereport(ERROR, (errmsg("duckpg: lost the connection to the DuckDB worker of database %u", conn->dboid)));
-	res->error = "lost the connection to the DuckDB worker";
 	return res;
 }
 

@@ -92,7 +92,10 @@ typedef struct OwnRow
 	uint64		key;
 	Oid			relid;
 	uint32		pad;
+	SubTransactionId subid;		/* the first subtransaction that wrote it */
 } OwnRow;
+
+#define OWN_ROW_KEYSIZE offsetof(OwnRow, subid)
 
 static HTAB *rel_locks = NULL;
 static HTAB *own_rows = NULL;
@@ -117,18 +120,27 @@ lock_xact_callback(XactEvent event, void *arg)
 	}
 }
 
-/* Locks taken in a subtransaction that rolls back are released: forget the table locks. */
+/*
+ * Locks taken in a subtransaction that rolls back are released: forget the table locks. Its
+ * writes are undone (schema.c): forget them too. Subtransactions that began later than it
+ * have larger ids and are all inside it.
+ */
 static void
 lock_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTransactionId parentSubid, void *arg)
 {
 	HASH_SEQ_STATUS seq;
 	RelLocks   *r;
+	OwnRow	   *o;
 
 	if (event != SUBXACT_EVENT_ABORT_SUB || rel_locks == NULL)
 		return;
 	hash_seq_init(&seq, rel_locks);
 	while ((r = hash_seq_search(&seq)) != NULL)
 		r->whole = 0;
+	hash_seq_init(&seq, own_rows);
+	while ((o = hash_seq_search(&seq)) != NULL)
+		if (o->subid >= mySubid)
+			(void) hash_search(own_rows, o, HASH_REMOVE, NULL);
 }
 
 static void
@@ -150,7 +162,7 @@ ensure_tables(void)
 	ctl.hcxt = TopTransactionContext;
 	rel_locks = hash_create("duckpg row locks", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	memset(&ctl, 0, sizeof(ctl));
-	ctl.keysize = sizeof(OwnRow);
+	ctl.keysize = OWN_ROW_KEYSIZE;
 	ctl.entrysize = sizeof(OwnRow);
 	ctl.hcxt = TopTransactionContext;
 	own_rows = hash_create("duckpg rows written", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
@@ -160,12 +172,16 @@ void
 duckpg_note_row_written(Oid relid, uint64 key)
 {
 	OwnRow		k;
+	OwnRow	   *o;
+	bool		found;
 
 	ensure_tables();
 	memset(&k, 0, sizeof(k));
 	k.key = key;
 	k.relid = relid;
-	(void) hash_search(own_rows, &k, HASH_ENTER, NULL);
+	o = hash_search(own_rows, &k, HASH_ENTER, &found);
+	if (!found)
+		o->subid = GetCurrentSubTransactionId();
 }
 
 static bool
@@ -735,6 +751,9 @@ duckpg_lock_init(void)
 							"0 never locks whole tables.",
 							&lock_escalation, 256, 0, INT_MAX, PGC_USERSET, 0, NULL, NULL, NULL);
 	RegisterCustomScanMethods(&dlr_plan_methods);
+	RegisterXactCallback(lock_xact_callback, NULL);
+	RegisterSubXactCallback(lock_subxact_callback, NULL);
+	callbacks_registered = true;
 	prev_executor_start = ExecutorStart_hook;
 	ExecutorStart_hook = duckpg_executor_start;
 }

@@ -699,7 +699,7 @@ duckpg_copy_template(const char *template_name)
 		return NULL;
 	/* A running worker writes its WAL into the file first, so the copy needs only the file. */
 	{
-		DuckpgConn	conn;
+		DuckpgConn	conn = {-1, InvalidOid, NULL};
 
 		if (duckpg_conn_open(&conn, src, 0))
 		{

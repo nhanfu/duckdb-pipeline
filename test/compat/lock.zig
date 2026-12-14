@@ -168,6 +168,14 @@ const script_body =
     \\send A "UPDATE t SET v = 25 WHERE id = 3;"
     \\send B "SELECT v FROM t WHERE id = 1; COMMIT;"
     \\show A; show B
+    \\
+    \\echo "== a lock taken in a savepoint that rolls back is let go"
+    \\send A "BEGIN; SAVEPOINT s; SELECT id FROM t WHERE id = 1 FOR UPDATE; ROLLBACK TO s;"
+    \\send B "SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT;"
+    \\send A "UPDATE t SET v = v WHERE id = 2; SAVEPOINT s2; UPDATE t SET v = v WHERE id = 3; ROLLBACK TO s2;"
+    \\send B "SELECT id FROM t WHERE id IN (2, 3) ORDER BY id FOR UPDATE SKIP LOCKED;"
+    \\send A "COMMIT;"
+    \\show A; show B
     \\close A; close B; close C
     \\wait
     \\rm -rf "$DIR"

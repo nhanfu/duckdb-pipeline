@@ -23,12 +23,6 @@ extern void duckpg_db_dir(Oid dboid, char *out, size_t n);
 extern uint64 duckpg_worker_generation(Oid dboid);
 
 /* endpoint.c: a client of a worker's SQL endpoint */
-typedef struct DuckpgConn
-{
-	int			fd;
-	Oid			dboid;
-} DuckpgConn;
-
 typedef struct DuckpgResult
 {
 	int			ncols;
@@ -36,6 +30,14 @@ typedef struct DuckpgResult
 	char	   *tag;			/* command tag when the statement ran */
 	char	   *error;			/* DuckDB's message when it failed */
 } DuckpgResult;
+
+typedef struct DuckpgConn
+{
+	int			fd;
+	Oid			dboid;
+	/* Called after each statement with what it gave (schema.c keeps its redo log so). */
+	void		(*after) (struct DuckpgConn *conn, const char *sql, DuckpgResult *res);
+} DuckpgConn;
 
 /* Connects to the worker of `dboid`, waiting up to `wait_ms` for it to listen. */
 extern bool duckpg_conn_open(DuckpgConn *conn, Oid dboid, int wait_ms);

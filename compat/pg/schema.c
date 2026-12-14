@@ -22,6 +22,13 @@
  *     failure there aborts the Postgres transaction, and rolls back when Postgres aborts;
  *   - when a subtransaction rolls back, every relation touched so far is compared again, so
  *     DuckDB ends with the shape that Postgres commits;
+ *   - DuckDB has no savepoints, and any error in a DuckDB transaction spoils it. So every
+ *     statement that changes something in the DuckDB transaction (rows and shape) is written
+ *     to a redo log (a temporary file). When a subtransaction rolls back after it changed
+ *     something, or after DuckDB failed, the log is cut back to where the subtransaction
+ *     began, and before DuckDB is used again (or at commit) its transaction starts over and
+ *     runs the log again. The new DuckDB transaction has a newer snapshot: under REPEATABLE
+ *     READ it sees what others committed since the first one began;
  *   - each start of the worker has a new generation. The first DuckDB transaction after a
  *     start (or after a Postgres abort that came after a DuckDB commit) compares every table,
  *     which repairs drift left by a crash between the two commits.
@@ -48,7 +55,9 @@
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
 #include "access/parallel.h"
+#include "storage/buffile.h"
 #include "storage/lmgr.h"
+#include "utils/resowner.h"
 #include "storage/lock.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
@@ -69,6 +78,25 @@ static bool duck_committed = false;		/* this Postgres transaction committed Duck
 static bool resync_needed = false;		/* a subtransaction rolled back */
 static bool duck_dirty = false;			/* this DuckDB transaction wrote (beyond `written`) */
 static bool snapshot_stale = false;		/* a READ COMMITTED statement started since BEGIN */
+
+/* The redo log of the DuckDB transaction: records of a uint32 length and the statement. */
+typedef struct RedoMark
+{
+	SubTransactionId subid;
+	int64		len;
+	int			fileno;
+	off_t		off;
+} RedoMark;
+
+static BufFile *redo = NULL;
+static int64 redo_len = 0;				/* bytes of the log that count */
+static int	redo_fileno = 0;			/* where the next record goes */
+static off_t redo_off = 0;
+static List *redo_marks = NIL;			/* where each open subtransaction began */
+static bool replay_needed = false;		/* a subtransaction that changed DuckDB rolled back */
+static bool replaying = false;
+static bool duck_broken = false;		/* a statement failed in the DuckDB transaction */
+static bool duck_unusable = false;		/* a replay did not finish */
 static int	utility_depth = 0;
 static List *pending = NIL;				/* relids noted since the last reconcile */
 static List *touched = NIL;				/* relids reconciled in this transaction */
@@ -212,6 +240,52 @@ static void duckpg_subxact_callback(SubXactEvent event, SubTransactionId mySubid
 									SubTransactionId parentSubid, void *arg);
 static void reconcile_relid(Oid relid, bool lock_first);
 
+/* Whether a statement can change anything in the DuckDB transaction. */
+static bool
+is_write(const char *sql)
+{
+	while (*sql == ' ' || *sql == '\n')
+		sql++;
+	return pg_strncasecmp(sql, "SELECT", 6) != 0 && pg_strncasecmp(sql, "BEGIN", 5) != 0 &&
+		pg_strncasecmp(sql, "COMMIT", 6) != 0 && pg_strncasecmp(sql, "ROLLBACK", 8) != 0;
+}
+
+static void
+redo_append(const char *sql)
+{
+	uint32		len = strlen(sql);
+
+	if (redo == NULL)
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+		ResourceOwner owner = CurrentResourceOwner;
+
+		/* The file lives until the transaction ends, whichever subtransaction made it. */
+		CurrentResourceOwner = TopTransactionResourceOwner;
+		redo = BufFileCreateTemp(false);
+		CurrentResourceOwner = owner;
+		MemoryContextSwitchTo(old);
+	}
+	if (BufFileSeek(redo, redo_fileno, redo_off, SEEK_SET) != 0)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: could not seek in the redo log")));
+	BufFileWrite(redo, &len, sizeof(len));
+	BufFileWrite(redo, sql, len);
+	BufFileTell(redo, &redo_fileno, &redo_off);
+	redo_len += sizeof(len) + len;
+}
+
+/* Keeps the redo log of the session connection, and notes when DuckDB failed. */
+static void
+session_after(DuckpgConn *c, const char *sql, DuckpgResult *res)
+{
+	if (!in_duck_txn || replaying)
+		return;
+	if (res->error != NULL)
+		duck_broken = true;
+	else if (is_write(sql))
+		redo_append(sql);
+}
+
 static void
 ensure_conn(void)
 {
@@ -223,6 +297,7 @@ ensure_conn(void)
 				(errmsg("duckpg: the DuckDB worker of database \"%s\" is not running",
 						get_database_name(MyDatabaseId)),
 				 errhint("Check the server log for duckpg errors; the launcher starts a worker for each managed database.")));
+	conn.after = session_after;
 }
 
 static int64
@@ -249,6 +324,57 @@ duck_begin(void)
 		ensure_conn();
 		(void) duckpg_conn_exec(&conn, "BEGIN");
 	}
+}
+
+/* Starts the DuckDB transaction over and runs the redo log in it. */
+static void
+replay(void)
+{
+	char	   *buf = NULL;
+	uint32		cap = 0;
+
+	duck_unusable = true;
+	replay_needed = false;
+	if (in_duck_txn)
+	{
+		in_duck_txn = false;
+		if (!duckpg_conn_try(&conn, "ROLLBACK"))
+			duckpg_conn_close(&conn);
+	}
+	duck_begin();
+	in_duck_txn = true;
+	duck_broken = false;
+	replaying = true;
+	PG_TRY();
+	{
+		int64		pos = 0;
+
+		if (redo_len > 0 && BufFileSeek(redo, 0, 0, SEEK_SET) != 0)
+			ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: could not seek in the redo log")));
+		while (pos < redo_len)
+		{
+			uint32		len;
+
+			BufFileReadExact(redo, &len, sizeof(len));
+			if (len + 1 > cap)
+			{
+				cap = Max(len + 1, 1024);
+				buf = buf ? repalloc(buf, cap) : palloc(cap);
+			}
+			BufFileReadExact(redo, buf, len);
+			buf[len] = '\0';
+			(void) duckpg_conn_exec(&conn, buf);
+			pos += sizeof(len) + len;
+		}
+	}
+	PG_FINALLY();
+	{
+		replaying = false;
+	}
+	PG_END_TRY();
+	if (buf)
+		pfree(buf);
+	duck_unusable = false;
 }
 
 /* Compares every table of the database with DuckDB. */
@@ -296,6 +422,12 @@ ensure_duck_txn(void)
 {
 	uint64		gen;
 
+	if (replay_needed || duck_unusable)
+	{
+		snapshot_stale = false;
+		replay();
+		return;
+	}
 	if (in_duck_txn && snapshot_stale)
 	{
 		/*
@@ -304,7 +436,7 @@ ensure_duck_txn(void)
 		 * snapshot (it cannot let go of its own changes).
 		 */
 		snapshot_stale = false;
-		if (written == NIL && touched == NIL && pending == NIL && !duck_dirty)
+		if (written == NIL && touched == NIL && pending == NIL && !duck_dirty && redo_len == 0)
 		{
 			in_duck_txn = false;
 			if (!duckpg_conn_try(&conn, "ROLLBACK"))
@@ -805,6 +937,17 @@ reset_txn_state(void)
 	resync_needed = false;
 	duck_dirty = false;
 	snapshot_stale = false;
+	if (redo != NULL)
+		BufFileClose(redo);
+	redo = NULL;
+	redo_len = 0;
+	redo_fileno = 0;
+	redo_off = 0;
+	redo_marks = NIL;
+	replay_needed = false;
+	replaying = false;
+	duck_broken = false;
+	duck_unusable = false;
 	utility_depth = 0;
 	in_duck_txn = false;
 	duck_committed = false;
@@ -817,6 +960,9 @@ duckpg_xact_callback(XactEvent event, void *arg)
 	{
 		case XACT_EVENT_PRE_COMMIT:
 		case XACT_EVENT_PARALLEL_PRE_COMMIT:
+			/* What rolled back to a savepoint must be gone before DuckDB commits. */
+			if (in_duck_txn && (replay_needed || duck_unusable))
+				ensure_duck_txn();
 			reconcile_pending();
 			if (in_duck_txn)
 			{
@@ -856,6 +1002,41 @@ static void
 duckpg_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 						SubTransactionId parentSubid, void *arg)
 {
+	RedoMark   *m;
+	MemoryContext old;
+
+	switch (event)
+	{
+		case SUBXACT_EVENT_START_SUB:
+			old = MemoryContextSwitchTo(TopTransactionContext);
+			m = palloc(sizeof(RedoMark));
+			m->subid = mySubid;
+			m->len = redo_len;
+			m->fileno = redo_fileno;
+			m->off = redo_off;
+			redo_marks = lcons(m, redo_marks);
+			MemoryContextSwitchTo(old);
+			break;
+		case SUBXACT_EVENT_COMMIT_SUB:
+		case SUBXACT_EVENT_ABORT_SUB:
+			if (redo_marks == NIL)
+				break;
+			m = linitial(redo_marks);
+			if (m->subid != mySubid)
+				break;
+			redo_marks = list_delete_first(redo_marks);
+			if (event == SUBXACT_EVENT_ABORT_SUB && in_duck_txn && (redo_len > m->len || duck_broken))
+			{
+				redo_len = m->len;
+				redo_fileno = m->fileno;
+				redo_off = m->off;
+				replay_needed = true;
+			}
+			pfree(m);
+			break;
+		default:
+			break;
+	}
 	if (event == SUBXACT_EVENT_ABORT_SUB && (touched != NIL || pending != NIL))
 		resync_needed = true;
 }
@@ -930,4 +1111,8 @@ duckpg_schema_init(void)
 {
 	prev_object_access_hook = object_access_hook;
 	object_access_hook = duckpg_object_access;
+	/* From the start, so that every savepoint is seen (its redo log mark). */
+	RegisterXactCallback(duckpg_xact_callback, NULL);
+	RegisterSubXactCallback(duckpg_subxact_callback, NULL);
+	callbacks_registered = true;
 }
