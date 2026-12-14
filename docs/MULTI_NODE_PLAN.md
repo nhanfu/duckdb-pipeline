@@ -140,7 +140,12 @@ Status: plan, revised after review. No code changed yet.
   The read token file is checked at startup: a file readable or writable by group or
   others is refused (`src/token.zig`, tested, and checked on the binary). Decided: the read
   endpoint speaks the PostgreSQL wire protocol, read-only, as the primary does, so existing
-  libpq clients work. Not done: the endpoint itself, TLS (OpenSSL), client authentication, and the
+  libpq clients work. Built (`src/wire.zig`, `src/endpoint.zig`, `duck-node serve`): cleartext
+  password checked against the token file, simple queries only, one client at a time, the data
+  file attached READ_ONLY. Checked with psql against a node synced from a real primary: the right
+  token returns 2000 rows, a wrong one is refused, an INSERT is refused by the read-only attach.
+  Not done: TLS, extended query protocol, concurrent clients, and a Zig integration test of the
+  endpoint (the psql checks above were manual). Not done: the endpoint itself, TLS (OpenSSL), client authentication, and the
   read-key role (the node needs SELECT on `duck.encryption_key`, which is revoked from PUBLIC). Resume with new primary writes is not yet tested.
 
 ## Decisions needed (old list, kept for reference)
