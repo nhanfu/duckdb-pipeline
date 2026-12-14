@@ -1,0 +1,740 @@
+/*
+ * Keeps the DuckDB file of a managed database in step with the tables of its Postgres catalog.
+ *
+ * Postgres stays the owner of the schema: CREATE, ALTER and DROP TABLE run in Postgres as
+ * usual, and this file then gives DuckDB the same shape. In DuckDB a table is named by its
+ * Postgres oid ("r<oid>") and a column by its attribute number ("a<attnum>"), so renames
+ * cost nothing and never clash. duckpg_meta.tables and duckpg_meta.columns record what each
+ * DuckDB table stands for; defaults, sequences, constraints other than NOT NULL, indexes,
+ * triggers and privileges stay in Postgres only.
+ *
+ * A "compat table" is an ordinary table (relkind 'r') that is not temporary, not a partition
+ * and not in a system schema, in a managed database.
+ *
+ * How it runs:
+ *   - object_access_hook notes every relation that is created, altered or dropped;
+ *   - when the outermost utility command returns, and before commit, each noted relation is
+ *     compared with duckpg_meta and DuckDB gets the difference (CREATE, ADD/DROP COLUMN,
+ *     ALTER TYPE, SET/DROP NOT NULL, DROP TABLE);
+ *   - this happens in one DuckDB transaction per Postgres transaction, on one connection to
+ *     the database's worker that the backend keeps open. It commits at PRE_COMMIT, so a
+ *     failure there aborts the Postgres transaction, and rolls back when Postgres aborts;
+ *   - when a subtransaction rolls back, every relation touched so far is compared again, so
+ *     DuckDB ends with the shape that Postgres commits;
+ *   - each start of the worker has a new generation. The first DuckDB transaction after a
+ *     start (or after a Postgres abort that came after a DuckDB commit) compares every table,
+ *     which repairs drift left by a crash between the two commits.
+ */
+#include "compat.h"
+
+#include "access/htup_details.h"
+#include "access/genam.h"
+#include "access/heapam.h"
+#include "access/relation.h"
+#include "access/table.h"
+#include "access/tableam.h"
+#include "access/xact.h"
+#include "catalog/catalog.h"
+#include "catalog/namespace.h"
+#include "catalog/objectaccess.h"
+#include "catalog/pg_attribute.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_namespace.h"
+#include "catalog/pg_type.h"
+#include "commands/dbcommands.h"
+#include "lib/stringinfo.h"
+#include "miscadmin.h"
+#include "nodes/parsenodes.h"
+#include "access/parallel.h"
+#include "storage/lmgr.h"
+#include "storage/lock.h"
+#include "utils/builtins.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/rel.h"
+#include "utils/syscache.h"
+
+/* Milliseconds a backend waits for the worker of its database to listen. */
+#define DUCKPG_CONNECT_WAIT_MS 30000
+/* Advisory lock key (with the database oid) taken while every table is compared. */
+#define DUCKPG_LOCK_KEY 0x6475636b
+
+static object_access_hook_type prev_object_access_hook = NULL;
+
+static DuckpgConn conn = {-1, InvalidOid};
+static bool in_duck_txn = false;		/* a DuckDB transaction is open on conn */
+static bool duck_committed = false;		/* this Postgres transaction committed DuckDB */
+static bool resync_needed = false;		/* a subtransaction rolled back */
+static int	utility_depth = 0;
+static List *pending = NIL;				/* relids noted since the last reconcile */
+static List *touched = NIL;				/* relids reconciled in this transaction */
+static List *partition_cmds = NIL;		/* RangeVars of ATTACH/DETACH PARTITION being run */
+static bool callbacks_registered = false;
+
+/* ---------------------------------------------------------------- which tables */
+
+static bool
+database_managed(void)
+{
+	char	   *name;
+
+	if (!OidIsValid(MyDatabaseId) || IsParallelWorker() || IsBackgroundWorker)
+		return false;
+	name = get_database_name(MyDatabaseId);
+	return name != NULL && duckpg_managed(name);
+}
+
+static bool
+is_compat_class(Form_pg_class c)
+{
+	if (c->relkind != RELKIND_RELATION || c->relpersistence == RELPERSISTENCE_TEMP || c->relispartition)
+		return false;
+	if (IsCatalogNamespace(c->relnamespace) || IsToastNamespace(c->relnamespace) ||
+		isAnyTempNamespace(c->relnamespace))
+		return false;
+	if (c->relnamespace == get_namespace_oid("information_schema", true))
+		return false;
+	return true;
+}
+
+/* ---------------------------------------------------------------- type mapping */
+
+static const char *
+duck_scalar_type(Oid typid, int32 typmod)
+{
+	switch (typid)
+	{
+		case BOOLOID:
+			return "BOOLEAN";
+		case INT2OID:
+			return "SMALLINT";
+		case INT4OID:
+			return "INTEGER";
+		case INT8OID:
+			return "BIGINT";
+		case FLOAT4OID:
+			return "FLOAT";
+		case FLOAT8OID:
+			return "DOUBLE";
+		case NUMERICOID:
+			if (typmod >= (int32) VARHDRSZ)
+			{
+				int			p = ((typmod - VARHDRSZ) >> 16) & 0xffff;
+				int			s = (((typmod - VARHDRSZ) & 0x7ff) ^ 1024) - 1024;
+
+				if (p >= 1 && p <= 38 && s >= 0 && s <= p)
+					return psprintf("DECIMAL(%d,%d)", p, s);
+				return "VARCHAR";
+			}
+			return "DECIMAL(38,18)";
+		case TEXTOID:
+		case VARCHAROID:
+		case BPCHAROID:
+		case NAMEOID:
+		case CHAROID:
+			return "VARCHAR";
+		case DATEOID:
+			return "DATE";
+		case TIMEOID:
+			return "TIME";
+		case TIMETZOID:
+			return "TIMETZ";
+		case TIMESTAMPOID:
+			return "TIMESTAMP";
+		case TIMESTAMPTZOID:
+			return "TIMESTAMPTZ";
+		case INTERVALOID:
+			return "INTERVAL";
+		case BYTEAOID:
+			return "BLOB";
+		case UUIDOID:
+			return "UUID";
+		case JSONOID:
+		case JSONBOID:
+			return "JSON";
+		case OIDOID:
+			return "UINTEGER";
+		default:
+			return "VARCHAR";
+	}
+}
+
+/* The DuckDB type that holds values of a Postgres column of type `typid` / `typmod`. */
+static const char *
+duck_type(Oid typid, int32 typmod)
+{
+	Oid			elem;
+
+	typid = getBaseTypeAndTypmod(typid, &typmod);
+	elem = get_element_type(typid);
+	if (OidIsValid(elem))
+	{
+		int32		emod = typmod;
+
+		elem = getBaseTypeAndTypmod(elem, &emod);
+		return psprintf("%s[]", duck_scalar_type(elem, emod));
+	}
+	return duck_scalar_type(typid, typmod);
+}
+
+/* ---------------------------------------------------------------- DuckDB transaction */
+
+static void duckpg_xact_callback(XactEvent event, void *arg);
+static void duckpg_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+									SubTransactionId parentSubid, void *arg);
+static void reconcile_relid(Oid relid, bool lock_first);
+
+static void
+ensure_conn(void)
+{
+	if (conn.fd >= 0 && conn.dboid == MyDatabaseId)
+		return;
+	duckpg_conn_close(&conn);
+	if (!duckpg_conn_open(&conn, MyDatabaseId, DUCKPG_CONNECT_WAIT_MS))
+		ereport(ERROR,
+				(errmsg("duckpg: the DuckDB worker of database \"%s\" is not running",
+						get_database_name(MyDatabaseId)),
+				 errhint("Check the server log for duckpg errors; the launcher starts a worker for each managed database.")));
+}
+
+static int64
+stored_generation(void)
+{
+	DuckpgResult *r = duckpg_conn_exec(&conn, "SELECT generation FROM duckpg_meta.state");
+	char	  **row;
+
+	if (r->rows == NIL)
+		return 0;
+	row = linitial(r->rows);
+	return row[0] ? strtoll(row[0], NULL, 10) : 0;
+}
+
+/* Starts a DuckDB transaction, BEGIN on a connection that may have broken since last time. */
+static void
+duck_begin(void)
+{
+	ensure_conn();
+	if (!duckpg_conn_try(&conn, "BEGIN"))
+	{
+		/* The worker restarted: connect again once. */
+		duckpg_conn_close(&conn);
+		ensure_conn();
+		(void) duckpg_conn_exec(&conn, "BEGIN");
+	}
+}
+
+/* Compares every table of the database with DuckDB. */
+static void
+reconcile_all(void)
+{
+	Relation	rel;
+	TableScanDesc scan;
+	HeapTuple	tup;
+	List	   *relids = NIL;
+	DuckpgResult *r;
+	ListCell   *lc;
+
+	rel = table_open(RelationRelationId, AccessShareLock);
+	scan = table_beginscan_catalog(rel, 0, NULL);
+	while ((tup = heap_getnext(scan, ForwardScanDirection)) != NULL)
+	{
+		Form_pg_class c = (Form_pg_class) GETSTRUCT(tup);
+
+		if (is_compat_class(c))
+			relids = list_append_unique_oid(relids, c->oid);
+	}
+	table_endscan(scan);
+	table_close(rel, AccessShareLock);
+
+	r = duckpg_conn_exec(&conn, "SELECT relid FROM duckpg_meta.tables");
+	foreach(lc, r->rows)
+	{
+		char	  **row = lfirst(lc);
+
+		if (row[0] != NULL)
+			relids = list_append_unique_oid(relids, (Oid) strtoul(row[0], NULL, 10));
+	}
+	foreach(lc, relids)
+		reconcile_relid(lfirst_oid(lc), true);
+}
+
+/*
+ * Opens the DuckDB transaction of this Postgres transaction when it is not open yet. When
+ * the worker started since the file was last compared with the catalog, compares every
+ * table first, holding an advisory lock so that only one backend does it.
+ */
+static void
+ensure_duck_txn(void)
+{
+	uint64		gen;
+
+	if (in_duck_txn)
+		return;
+	if (!callbacks_registered)
+	{
+		RegisterXactCallback(duckpg_xact_callback, NULL);
+		RegisterSubXactCallback(duckpg_subxact_callback, NULL);
+		callbacks_registered = true;
+	}
+	duck_begin();
+	in_duck_txn = true;
+	gen = duckpg_worker_generation(MyDatabaseId);
+	if ((uint64) stored_generation() == gen)
+		return;
+
+	/* Wait for any other backend doing the same, then look again with a fresh snapshot. */
+	(void) duckpg_conn_exec(&conn, "ROLLBACK");
+	in_duck_txn = false;
+	DirectFunctionCall2(pg_advisory_xact_lock_int4,
+						Int32GetDatum(DUCKPG_LOCK_KEY), Int32GetDatum((int32) MyDatabaseId));
+	(void) duckpg_conn_exec(&conn, "BEGIN");
+	in_duck_txn = true;
+	gen = duckpg_worker_generation(MyDatabaseId);
+	if ((uint64) stored_generation() == gen)
+		return;
+	reconcile_all();
+	(void) duckpg_conn_exec(&conn, psprintf("UPDATE duckpg_meta.state SET generation = " INT64_FORMAT, (int64) gen));
+}
+
+/* ---------------------------------------------------------------- one table */
+
+typedef struct MetaCol
+{
+	int			attnum;
+	char	   *type;
+	bool		notnull;
+} MetaCol;
+
+static void
+run(const char *fmt,...) pg_attribute_printf(1, 2);
+
+static void
+run(const char *fmt,...)
+{
+	StringInfoData buf;
+
+	initStringInfo(&buf);
+	for (;;)
+	{
+		va_list		args;
+		int			needed;
+
+		va_start(args, fmt);
+		needed = appendStringInfoVA(&buf, fmt, args);
+		va_end(args);
+		if (needed == 0)
+			break;
+		enlargeStringInfo(&buf, needed);
+	}
+	(void) duckpg_conn_exec(&conn, buf.data);
+}
+
+static char *
+duck_literal(const char *s)
+{
+	StringInfoData buf;
+
+	initStringInfo(&buf);
+	appendStringInfoChar(&buf, '\'');
+	for (; *s; s++)
+	{
+		if (*s == '\'')
+			appendStringInfoChar(&buf, '\'');
+		appendStringInfoChar(&buf, *s);
+	}
+	appendStringInfoChar(&buf, '\'');
+	return buf.data;
+}
+
+/* Rewrites the duckpg_meta rows of `relid` from the Postgres catalog. */
+static void
+write_meta(Oid relid, Form_pg_class c, Relation rel, bool marker)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	StringInfoData buf;
+	bool		any = false;
+	int			i;
+
+	run("DELETE FROM duckpg_meta.tables WHERE relid = %u", relid);
+	run("DELETE FROM duckpg_meta.columns WHERE relid = %u", relid);
+	run("INSERT INTO duckpg_meta.tables VALUES (%u, %s, %s)", relid,
+		duck_literal(get_namespace_name(c->relnamespace)), duck_literal(NameStr(c->relname)));
+	initStringInfo(&buf);
+	appendStringInfoString(&buf, "INSERT INTO duckpg_meta.columns VALUES ");
+	if (marker)
+	{
+		appendStringInfo(&buf, "(%u, 0, NULL, 'BOOLEAN', false)", relid);
+		any = true;
+	}
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(desc, i);
+
+		if (a->attisdropped)
+			continue;
+		appendStringInfo(&buf, "%s(%u, %d, %s, %s, %s)", any ? ", " : "", relid, a->attnum,
+						 duck_literal(NameStr(a->attname)), duck_literal(duck_type(a->atttypid, a->atttypmod)),
+						 a->attnotnull ? "true" : "false");
+		any = true;
+	}
+	if (any)
+		(void) duckpg_conn_exec(&conn, buf.data);
+}
+
+/*
+ * Gives DuckDB the shape that `relid` has in the Postgres catalog now. With `lock_first`
+ * (comparing every table), the relation is locked first, so a table created or dropped by a
+ * transaction that has committed in DuckDB but not yet in Postgres is seen as it will be.
+ */
+static void
+reconcile_relid(Oid relid, bool lock_first)
+{
+	HeapTuple	tup;
+	bool		compat = false;
+	bool		in_meta;
+	List	   *meta = NIL;
+	DuckpgResult *r;
+	ListCell   *lc;
+
+	if (lock_first)
+		LockRelationOid(relid, AccessShareLock);
+	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (HeapTupleIsValid(tup))
+	{
+		Form_pg_class c = (Form_pg_class) GETSTRUCT(tup);
+
+		/* Indexes, sequences, views and temp tables never become compat tables. */
+		if (c->relkind != RELKIND_RELATION || c->relpersistence == RELPERSISTENCE_TEMP)
+		{
+			ReleaseSysCache(tup);
+			if (lock_first)
+				UnlockRelationOid(relid, AccessShareLock);
+			return;
+		}
+		compat = is_compat_class(c);
+		ReleaseSysCache(tup);
+	}
+
+	ensure_duck_txn();
+	touched = list_append_unique_oid(touched, relid);
+
+	r = duckpg_conn_exec(&conn, psprintf("SELECT c.attnum, c.type, c.not_null FROM duckpg_meta.tables t "
+										 "LEFT JOIN duckpg_meta.columns c ON c.relid = t.relid "
+										 "WHERE t.relid = %u ORDER BY c.attnum", relid));
+	in_meta = r->rows != NIL;
+	foreach(lc, r->rows)
+	{
+		char	  **row = lfirst(lc);
+		MetaCol    *m;
+
+		if (row[0] == NULL)
+			continue;
+		m = palloc(sizeof(MetaCol));
+		m->attnum = atoi(row[0]);
+		m->type = row[1] ? row[1] : "";
+		m->notnull = row[2] != NULL && strcmp(row[2], "true") == 0;
+		meta = lappend(meta, m);
+	}
+
+	if (!compat)
+	{
+		if (in_meta)
+		{
+			run("DROP TABLE IF EXISTS \"r%u\"", relid);
+			run("DELETE FROM duckpg_meta.columns WHERE relid = %u", relid);
+			run("DELETE FROM duckpg_meta.tables WHERE relid = %u", relid);
+		}
+	}
+	else
+	{
+		Relation	rel = relation_open(relid, NoLock);
+		TupleDesc	desc = RelationGetDescr(rel);
+		Form_pg_class c = rel->rd_rel;
+		int			live = 0;
+		bool		marker;
+		int			i;
+
+		for (i = 0; i < desc->natts; i++)
+			if (!TupleDescAttr(desc, i)->attisdropped)
+				live++;
+		/* DuckDB has no tables without columns: such a table keeps a marker column. */
+		marker = live == 0;
+
+		if (!in_meta)
+		{
+			StringInfoData buf;
+			bool		first = true;
+
+			initStringInfo(&buf);
+			appendStringInfo(&buf, "CREATE TABLE \"r%u\" (", relid);
+			if (marker)
+			{
+				appendStringInfoString(&buf, "_duckpg_empty BOOLEAN");
+				first = false;
+			}
+			for (i = 0; i < desc->natts; i++)
+			{
+				Form_pg_attribute a = TupleDescAttr(desc, i);
+
+				if (a->attisdropped)
+					continue;
+				appendStringInfo(&buf, "%s\"a%d\" %s%s", first ? "" : ", ", a->attnum,
+								 duck_type(a->atttypid, a->atttypmod), a->attnotnull ? " NOT NULL" : "");
+				first = false;
+			}
+			appendStringInfoChar(&buf, ')');
+			(void) duckpg_conn_exec(&conn, buf.data);
+		}
+		else
+		{
+			bool		has_marker = false;
+
+			foreach(lc, meta)
+				if (((MetaCol *) lfirst(lc))->attnum == 0)
+					has_marker = true;
+
+			/* New columns first, so the table never runs out of columns. */
+			for (i = 0; i < desc->natts; i++)
+			{
+				Form_pg_attribute a = TupleDescAttr(desc, i);
+				bool		found = false;
+
+				if (a->attisdropped)
+					continue;
+				foreach(lc, meta)
+					if (((MetaCol *) lfirst(lc))->attnum == a->attnum)
+						found = true;
+				if (!found)
+				{
+					run("ALTER TABLE \"r%u\" ADD COLUMN \"a%d\" %s", relid, a->attnum,
+						duck_type(a->atttypid, a->atttypmod));
+					if (a->attnotnull)
+						run("ALTER TABLE \"r%u\" ALTER COLUMN \"a%d\" SET NOT NULL", relid, a->attnum);
+				}
+			}
+			if (marker && !has_marker)
+				run("ALTER TABLE \"r%u\" ADD COLUMN _duckpg_empty BOOLEAN", relid);
+
+			foreach(lc, meta)
+			{
+				MetaCol    *m = lfirst(lc);
+				Form_pg_attribute a = NULL;
+
+				if (m->attnum == 0)
+				{
+					if (!marker)
+						run("ALTER TABLE \"r%u\" DROP COLUMN _duckpg_empty", relid);
+					continue;
+				}
+				if (m->attnum <= desc->natts && !TupleDescAttr(desc, m->attnum - 1)->attisdropped)
+					a = TupleDescAttr(desc, m->attnum - 1);
+				if (a == NULL)
+				{
+					run("ALTER TABLE \"r%u\" DROP COLUMN \"a%d\"", relid, m->attnum);
+					continue;
+				}
+				{
+					const char *t = duck_type(a->atttypid, a->atttypmod);
+
+					if (strcmp(t, m->type) != 0)
+						run("ALTER TABLE \"r%u\" ALTER COLUMN \"a%d\" TYPE %s", relid, m->attnum, t);
+					if (a->attnotnull != m->notnull)
+						run("ALTER TABLE \"r%u\" ALTER COLUMN \"a%d\" %s NOT NULL", relid, m->attnum,
+							a->attnotnull ? "SET" : "DROP");
+				}
+			}
+		}
+		write_meta(relid, c, rel, marker);
+		relation_close(rel, NoLock);
+	}
+	if (lock_first)
+		UnlockRelationOid(relid, AccessShareLock);
+}
+
+/* Reconciles what was noted since the last call (everything touched after a rollback to savepoint). */
+static void
+reconcile_pending(void)
+{
+	List	   *todo;
+	ListCell   *lc;
+	MemoryContext old;
+
+	if (pending == NIL && !resync_needed)
+		return;
+	old = MemoryContextSwitchTo(TopTransactionContext);
+	todo = pending;
+	if (resync_needed)
+		todo = list_concat_unique_oid(list_copy(touched), pending);
+	pending = NIL;
+	resync_needed = false;
+	MemoryContextSwitchTo(old);
+
+	CommandCounterIncrement();
+	foreach(lc, todo)
+	{
+		old = MemoryContextSwitchTo(TopTransactionContext);
+		reconcile_relid(lfirst_oid(lc), false);
+		MemoryContextSwitchTo(old);
+	}
+}
+
+/* ---------------------------------------------------------------- hooks and callbacks */
+
+static void
+duckpg_object_access(ObjectAccessType access, Oid classId, Oid objectId, int subId, void *arg)
+{
+	if (prev_object_access_hook)
+		prev_object_access_hook(access, classId, objectId, subId, arg);
+	if (classId != RelationRelationId)
+		return;
+	if (access != OAT_POST_CREATE && access != OAT_DROP && access != OAT_POST_ALTER)
+		return;
+	if (!IsTransactionState() || !database_managed())
+		return;
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+
+		pending = list_append_unique_oid(pending, objectId);
+		MemoryContextSwitchTo(old);
+	}
+	if (!callbacks_registered)
+	{
+		RegisterXactCallback(duckpg_xact_callback, NULL);
+		RegisterSubXactCallback(duckpg_subxact_callback, NULL);
+		callbacks_registered = true;
+	}
+}
+
+static void
+reset_txn_state(void)
+{
+	pending = NIL;
+	touched = NIL;
+	partition_cmds = NIL;
+	resync_needed = false;
+	utility_depth = 0;
+	in_duck_txn = false;
+	duck_committed = false;
+}
+
+static void
+duckpg_xact_callback(XactEvent event, void *arg)
+{
+	switch (event)
+	{
+		case XACT_EVENT_PRE_COMMIT:
+		case XACT_EVENT_PARALLEL_PRE_COMMIT:
+			reconcile_pending();
+			if (in_duck_txn)
+			{
+				/* A COMMIT that fails has rolled back in DuckDB already. */
+				in_duck_txn = false;
+				(void) duckpg_conn_exec(&conn, "COMMIT");
+				duck_committed = true;
+			}
+			break;
+		case XACT_EVENT_PRE_PREPARE:
+			if (in_duck_txn || pending != NIL)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("duckpg: cannot PREPARE a transaction that changed tables of a managed database")));
+			break;
+		case XACT_EVENT_COMMIT:
+		case XACT_EVENT_PARALLEL_COMMIT:
+		case XACT_EVENT_PREPARE:
+			reset_txn_state();
+			break;
+		case XACT_EVENT_ABORT:
+		case XACT_EVENT_PARALLEL_ABORT:
+			if (in_duck_txn && !duckpg_conn_try(&conn, "ROLLBACK"))
+				duckpg_conn_close(&conn);
+			if (duck_committed && conn.fd >= 0)
+			{
+				/* DuckDB has what Postgres just threw away: the next transaction compares all. */
+				if (!duckpg_conn_try(&conn, "UPDATE duckpg_meta.state SET generation = -1"))
+					duckpg_conn_close(&conn);
+			}
+			reset_txn_state();
+			break;
+	}
+}
+
+static void
+duckpg_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+						SubTransactionId parentSubid, void *arg)
+{
+	if (event == SUBXACT_EVENT_ABORT_SUB && (touched != NIL || pending != NIL))
+		resync_needed = true;
+}
+
+void
+duckpg_schema_before_utility(Node *parsetree)
+{
+	utility_depth++;
+
+	/*
+	 * ATTACH and DETACH PARTITION change whether a table is a partition without an
+	 * object-access event for that table, so it is noted here.
+	 */
+	if (IsA(parsetree, AlterTableStmt) && IsTransactionState() && database_managed())
+	{
+		ListCell   *lc;
+
+		foreach(lc, ((AlterTableStmt *) parsetree)->cmds)
+		{
+			AlterTableCmd *cmd = lfirst(lc);
+
+			if ((cmd->subtype == AT_AttachPartition || cmd->subtype == AT_DetachPartition) &&
+				cmd->def != NULL && IsA(cmd->def, PartitionCmd))
+			{
+				MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+
+				partition_cmds = lappend(partition_cmds, copyObject(((PartitionCmd *) cmd->def)->name));
+				MemoryContextSwitchTo(old);
+			}
+		}
+	}
+}
+
+void
+duckpg_schema_utility_failed(void)
+{
+	if (utility_depth > 0)
+		utility_depth--;
+	partition_cmds = NIL;
+}
+
+void
+duckpg_schema_after_utility(void)
+{
+	if (utility_depth > 0)
+		utility_depth--;
+	if (partition_cmds != NIL && IsTransactionState())
+	{
+		List	   *cmds = partition_cmds;
+		ListCell   *lc;
+
+		partition_cmds = NIL;
+		foreach(lc, cmds)
+		{
+			Oid			relid = RangeVarGetRelid((RangeVar *) lfirst(lc), NoLock, true);
+
+			if (OidIsValid(relid))
+			{
+				MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+
+				pending = list_append_unique_oid(pending, relid);
+				MemoryContextSwitchTo(old);
+			}
+		}
+	}
+	if (utility_depth == 0 && IsTransactionState() && (pending != NIL || resync_needed) && database_managed())
+		reconcile_pending();
+}
+
+void
+duckpg_schema_init(void)
+{
+	prev_object_access_hook = object_access_hook;
+	object_access_hook = duckpg_object_access;
+}

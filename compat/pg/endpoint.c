@@ -1,0 +1,226 @@
+/*
+ * A client of the SQL endpoint that a duck_compat worker serves at
+ * <data_dir>/<database oid>/db.duckdb.sock. Frames are a kind byte, a big-endian length and
+ * a payload (src/common/sqlendpoint.zig): the worker greets with 'O', a statement is sent as
+ * 'Q', and the answer is 'H' (header), 'R' (rows), then 'C' (tag) or 'E' (error).
+ */
+#include "compat.h"
+
+#include "miscadmin.h"
+#include "port/pg_bswap.h"
+#include "storage/latch.h"
+#include "utils/wait_event.h"
+
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+static bool
+io_all(int fd, char *buf, size_t n, bool write_side)
+{
+	size_t		off = 0;
+
+	while (off < n)
+	{
+		ssize_t		r = write_side ? send(fd, buf + off, n - off, MSG_NOSIGNAL) : read(fd, buf + off, n - off);
+
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r <= 0)
+			return false;
+		off += (size_t) r;
+	}
+	return true;
+}
+
+static bool
+send_frame(int fd, char kind, const char *payload)
+{
+	size_t		len = strlen(payload);
+	char		hdr[5];
+	uint32		be = pg_hton32((uint32) len);
+
+	hdr[0] = kind;
+	memcpy(hdr + 1, &be, 4);
+	return io_all(fd, hdr, 5, true) && io_all(fd, (char *) payload, len, true);
+}
+
+static bool
+recv_frame(int fd, char *kind, char **payload, uint32 *len_out)
+{
+	char		hdr[5];
+	uint32		be;
+	uint32		len;
+
+	if (!io_all(fd, hdr, 5, false))
+		return false;
+	memcpy(&be, hdr + 1, 4);
+	len = pg_ntoh32(be);
+	if (len > 256 * 1024 * 1024)
+		return false;
+	*kind = hdr[0];
+	*payload = palloc(len + 1);
+	if (!io_all(fd, *payload, len, false))
+		return false;
+	(*payload)[len] = '\0';
+	*len_out = len;
+	return true;
+}
+
+static int
+try_connect(Oid dboid)
+{
+	char		dir[MAXPGPATH];
+	struct sockaddr_un addr;
+	int			fd;
+
+	duckpg_db_dir(dboid, dir, sizeof dir);
+	memset(&addr, 0, sizeof addr);
+	addr.sun_family = AF_UNIX;
+	if (snprintf(addr.sun_path, sizeof addr.sun_path, "%s/db.duckdb.sock", dir) >= (int) sizeof addr.sun_path)
+		ereport(ERROR, (errmsg("duckpg: the socket path under \"%s\" is too long", dir),
+						errhint("Set duckpg.data_dir to a shorter directory.")));
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		ereport(ERROR, (errcode_for_socket_access(), errmsg("duckpg: cannot create a socket: %m")));
+	if (connect(fd, (struct sockaddr *) &addr, sizeof addr) != 0)
+	{
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+bool
+duckpg_conn_open(DuckpgConn *conn, Oid dboid, int wait_ms)
+{
+	int			waited = 0;
+	int			fd;
+	char		kind;
+	char	   *payload;
+	uint32		len;
+
+	conn->fd = -1;
+	conn->dboid = dboid;
+	for (;;)
+	{
+		fd = try_connect(dboid);
+		if (fd >= 0 || waited >= wait_ms)
+			break;
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 50L, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		waited += 50;
+	}
+	if (fd < 0)
+		return false;
+	if (!recv_frame(fd, &kind, &payload, &len) || kind != 'O')
+	{
+		close(fd);
+		return false;
+	}
+	conn->fd = fd;
+	return true;
+}
+
+void
+duckpg_conn_close(DuckpgConn *conn)
+{
+	if (conn->fd < 0)
+		return;
+	(void) send_frame(conn->fd, 'X', "");
+	close(conn->fd);
+	conn->fd = -1;
+}
+
+static DuckpgResult *
+query(DuckpgConn *conn, const char *sql, bool raise)
+{
+	DuckpgResult *res = palloc0(sizeof(DuckpgResult));
+	char		kind;
+	char	   *payload;
+	uint32		len;
+
+	if (conn->fd < 0 || !send_frame(conn->fd, 'Q', sql))
+		goto broken;
+	for (;;)
+	{
+		if (!recv_frame(conn->fd, &kind, &payload, &len))
+			goto broken;
+		switch (kind)
+		{
+			case 'C':
+				res->tag = payload;
+				return res;
+			case 'E':
+				res->error = payload;
+				return res;
+			case 'R':
+				{
+					uint16		n;
+					uint32		off = 2;
+					char	  **vals;
+					int			i;
+
+					if (len < 2)
+						goto broken;
+					memcpy(&n, payload, 2);
+					n = pg_ntoh16(n);
+					res->ncols = n;
+					vals = palloc0(sizeof(char *) * (n > 0 ? n : 1));
+					for (i = 0; i < n; i++)
+					{
+						int32		vlen;
+
+						if (off + 4 > len)
+							goto broken;
+						memcpy(&vlen, payload + off, 4);
+						vlen = (int32) pg_ntoh32((uint32) vlen);
+						off += 4;
+						if (vlen < 0)
+							continue;
+						if (off + (uint32) vlen > len)
+							goto broken;
+						vals[i] = pnstrdup(payload + off, vlen);
+						off += vlen;
+					}
+					res->rows = lappend(res->rows, vals);
+					break;
+				}
+			default:
+				break;
+		}
+	}
+broken:
+	if (conn->fd >= 0)
+		close(conn->fd);
+	conn->fd = -1;
+	if (raise)
+		ereport(ERROR, (errmsg("duckpg: lost the connection to the DuckDB worker of database %u", conn->dboid)));
+	res->error = "lost the connection to the DuckDB worker";
+	return res;
+}
+
+DuckpgResult *
+duckpg_conn_query(DuckpgConn *conn, const char *sql)
+{
+	return query(conn, sql, true);
+}
+
+DuckpgResult *
+duckpg_conn_exec(DuckpgConn *conn, const char *sql)
+{
+	DuckpgResult *res = query(conn, sql, true);
+
+	if (res->error != NULL)
+		ereport(ERROR, (errmsg("duckpg: DuckDB refused \"%s\": %s", sql, res->error)));
+	return res;
+}
+
+bool
+duckpg_conn_try(DuckpgConn *conn, const char *sql)
+{
+	return query(conn, sql, false)->error == NULL;
+}

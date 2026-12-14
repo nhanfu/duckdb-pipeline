@@ -99,7 +99,7 @@ pub fn build(b: *std.Build) void {
         compat_mod.addRPath(.{ .cwd_relative = duckdb_dir });
         compat_mod.linkSystemLibrary("pq", .{});
         compat_mod.addIncludePath(.{ .cwd_relative = inc });
-        compat_mod.addCSourceFile(.{ .file = b.path("compat/pg/compat.c"), .flags = &.{ "-fPIC", "-fno-strict-aliasing", "-fwrapv" } });
+        compat_mod.addCSourceFiles(.{ .files = &.{ "compat/pg/compat.c", "compat/pg/endpoint.c", "compat/pg/schema.c" }, .flags = &.{ "-fPIC", "-fno-strict-aliasing", "-fwrapv" } });
         const compat_lib = b.addLibrary(.{ .name = "duck_compat", .linkage = .dynamic, .root_module = compat_mod });
         if (target.result.os.tag == .macos) compat_lib.linker_allow_shlib_undefined = true;
         const compat_step = b.step("compat", "Build duck_compat for Postgres (libduck_compat.so): rows of managed databases live in DuckDB");

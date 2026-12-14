@@ -28,6 +28,7 @@ pub export fn duckpg_worker_run(dir: [*:0]const u8, memory_limit: [*:0]const u8,
         return 1;
     }
     defer c.duckdb_close(&db);
+    if (!prepareMeta(db)) return 1;
     if (!sqlendpoint.start(.{ .path = sock, .db = db, .dir = d })) {
         log("cannot start the SQL endpoint at {s}", .{sock});
         return 1;
@@ -36,6 +37,33 @@ pub export fn duckpg_worker_run(dir: [*:0]const u8, memory_limit: [*:0]const u8,
     while (should_stop() == 0) os.sleepMs(100);
     checkpoint(db);
     return 0;
+}
+
+/// The tables where backends record which Postgres table and column each DuckDB table and
+/// column stands for (compat/pg/schema.c), and which worker start the file was last checked
+/// against the Postgres catalog for.
+const meta_sql = [_][:0]const u8{
+    "CREATE SCHEMA IF NOT EXISTS duckpg_meta",
+    "CREATE TABLE IF NOT EXISTS duckpg_meta.tables(relid BIGINT NOT NULL, nspname VARCHAR, relname VARCHAR)",
+    "CREATE TABLE IF NOT EXISTS duckpg_meta.columns(relid BIGINT NOT NULL, attnum INTEGER NOT NULL, attname VARCHAR, type VARCHAR NOT NULL, not_null BOOLEAN NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS duckpg_meta.state(generation BIGINT NOT NULL)",
+    "INSERT INTO duckpg_meta.state SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM duckpg_meta.state)",
+};
+
+fn prepareMeta(db: c.duckdb_database) bool {
+    var conn: c.duckdb_connection = null;
+    if (!partmanager.connectFile(db, &conn)) return false;
+    defer c.duckdb_disconnect(&conn);
+    for (meta_sql) |sql| {
+        var r: c.duckdb_result = undefined;
+        defer c.duckdb_destroy_result(&r);
+        if (c.duckdb_query(conn, sql.ptr, &r) != c.DuckDBSuccess) {
+            const e = c.duckdb_result_error(&r);
+            log("cannot prepare the metadata tables: {s}", .{if (e != null) std.mem.span(e) else "unknown error"});
+            return false;
+        }
+    }
+    return true;
 }
 
 /// Writes the WAL into the file before the worker exits, so a copy taken while no worker

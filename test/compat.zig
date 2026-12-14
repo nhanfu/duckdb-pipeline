@@ -1,3 +1,4 @@
 test {
     _ = @import("compat/database.zig");
+    _ = @import("compat/schema.zig");
 }

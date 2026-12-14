@@ -14,6 +14,7 @@
  * never wait for them.
  */
 #include "postgres.h"
+#include "compat.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "access/genam.h"
@@ -79,6 +80,7 @@ typedef struct DuckpgSlot
 {
 	Oid			dboid;
 	pid_t		pid;
+	uint64		generation;		/* when the worker started; changes at each start */
 } DuckpgSlot;
 
 typedef struct DuckpgShared
@@ -98,7 +100,7 @@ static volatile sig_atomic_t duckpg_stop = 0;
 
 /* ---------------------------------------------------------------- settings and paths */
 
-static const char *
+const char *
 duckpg_data_dir(void)
 {
 	static char buf[MAXPGPATH];
@@ -109,7 +111,7 @@ duckpg_data_dir(void)
 	return buf;
 }
 
-static void
+void
 duckpg_db_dir(Oid dboid, char *out, size_t n)
 {
 	snprintf(out, n, "%s/%u", duckpg_data_dir(), dboid);
@@ -120,7 +122,7 @@ duckpg_db_dir(Oid dboid, char *out, size_t n)
  * postgres, template0 and template1 when duckpg.databases is '*', or the databases it lists
  * (comma separated).
  */
-static bool
+bool
 duckpg_managed(const char *name)
 {
 	const char *p;
@@ -246,6 +248,25 @@ duckpg_worker_pid(Oid dboid)
 	return pid;
 }
 
+uint64
+duckpg_worker_generation(Oid dboid)
+{
+	uint64		gen = 0;
+	int			i;
+
+	if (duckpg_shared == NULL)
+		return 0;
+	LWLockAcquire(duckpg_shared->lock, LW_SHARED);
+	for (i = 0; i < duckpg_shared->nslots; i++)
+		if (duckpg_shared->slots[i].dboid == dboid && duckpg_pid_alive(duckpg_shared->slots[i].pid))
+		{
+			gen = duckpg_shared->slots[i].generation;
+			break;
+		}
+	LWLockRelease(duckpg_shared->lock);
+	return gen;
+}
+
 /* ---------------------------------------------------------------- worker */
 
 static Oid	duckpg_my_dboid = InvalidOid;
@@ -310,6 +331,7 @@ duckpg_claim_slot(Oid dboid)
 	}
 	duckpg_shared->slots[free_slot].dboid = dboid;
 	duckpg_shared->slots[free_slot].pid = MyProcPid;
+	duckpg_shared->slots[free_slot].generation = (uint64) GetCurrentTimestamp();
 	LWLockRelease(duckpg_shared->lock);
 	return true;
 }
@@ -604,113 +626,6 @@ duckpg_wake_launcher(void)
 		kill(pid, SIGUSR1);
 }
 
-/* ---------------------------------------------------------------- endpoint client */
-
-static bool
-duckpg_io(int fd, char *buf, size_t n, bool write_side)
-{
-	size_t		off = 0;
-
-	while (off < n)
-	{
-		ssize_t		r = write_side ? write(fd, buf + off, n - off) : read(fd, buf + off, n - off);
-
-		if (r < 0 && errno == EINTR)
-			continue;
-		if (r <= 0)
-			return false;
-		off += (size_t) r;
-	}
-	return true;
-}
-
-static bool
-duckpg_send(int fd, char kind, const char *payload)
-{
-	size_t		len = strlen(payload);
-	char		hdr[5];
-	uint32		be = pg_hton32((uint32) len);
-
-	hdr[0] = kind;
-	memcpy(hdr + 1, &be, 4);
-	return duckpg_io(fd, hdr, 5, true) && duckpg_io(fd, (char *) payload, len, true);
-}
-
-/* Reads one frame; the payload (NUL terminated) is palloc'd. */
-static bool
-duckpg_recv(int fd, char *kind, char **payload)
-{
-	char		hdr[5];
-	uint32		be;
-	uint32		len;
-
-	if (!duckpg_io(fd, hdr, 5, false))
-		return false;
-	memcpy(&be, hdr + 1, 4);
-	len = pg_ntoh32(be);
-	if (len > 64 * 1024 * 1024)
-		return false;
-	*kind = hdr[0];
-	*payload = palloc(len + 1);
-	if (!duckpg_io(fd, *payload, len, false))
-		return false;
-	(*payload)[len] = '\0';
-	return true;
-}
-
-/*
- * Runs `sql` on the endpoint of `dboid`. Returns 1 when it ran, 0 when no worker answers
- * at the socket, and raises an error when the statement fails.
- */
-static int
-duckpg_endpoint_exec(Oid dboid, const char *sql)
-{
-	char		dir[MAXPGPATH];
-	struct sockaddr_un addr;
-	struct timeval tv = {60, 0};
-	int			fd;
-	char		kind;
-	char	   *payload;
-
-	duckpg_db_dir(dboid, dir, sizeof dir);
-	memset(&addr, 0, sizeof addr);
-	addr.sun_family = AF_UNIX;
-	if (snprintf(addr.sun_path, sizeof addr.sun_path, "%s/db.duckdb.sock", dir) >= (int) sizeof addr.sun_path)
-		ereport(ERROR, (errmsg("duckpg: the socket path under \"%s\" is too long", dir)));
-	fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (fd < 0)
-		ereport(ERROR, (errcode_for_socket_access(), errmsg("duckpg: cannot create a socket: %m")));
-	if (connect(fd, (struct sockaddr *) &addr, sizeof addr) != 0)
-	{
-		close(fd);
-		return 0;
-	}
-	(void) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-	if (!duckpg_recv(fd, &kind, &payload) || kind != 'O' || !duckpg_send(fd, 'Q', sql))
-	{
-		close(fd);
-		ereport(ERROR, (errmsg("duckpg: the worker of database %u did not answer", dboid)));
-	}
-	for (;;)
-	{
-		if (!duckpg_recv(fd, &kind, &payload))
-		{
-			close(fd);
-			ereport(ERROR, (errmsg("duckpg: the worker of database %u closed the connection during \"%s\"", dboid, sql)));
-		}
-		if (kind == 'C')
-			break;
-		if (kind == 'E')
-		{
-			close(fd);
-			ereport(ERROR, (errmsg("duckpg: \"%s\" failed in DuckDB: %s", sql, payload)));
-		}
-	}
-	(void) duckpg_send(fd, 'X', "");
-	close(fd);
-	return 1;
-}
-
 /* ---------------------------------------------------------------- CREATE DATABASE ... TEMPLATE */
 
 static void
@@ -782,7 +697,22 @@ duckpg_copy_template(const char *template_name)
 	if (access(from, F_OK) != 0)
 		return NULL;
 	/* A running worker writes its WAL into the file first, so the copy needs only the file. */
-	(void) duckpg_endpoint_exec(src, "CHECKPOINT");
+	{
+		DuckpgConn	conn;
+
+		if (duckpg_conn_open(&conn, src, 0))
+		{
+			PG_TRY();
+			{
+				(void) duckpg_conn_exec(&conn, "CHECKPOINT");
+			}
+			PG_FINALLY();
+			{
+				duckpg_conn_close(&conn);
+			}
+			PG_END_TRY();
+		}
+	}
 	tmp = psprintf("%s/copy-%d-%d", duckpg_data_dir(), MyProcPid, ++seq);
 	if (mkdir(tmp, S_IRWXU) != 0)
 		ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: cannot create directory \"%s\": %m", tmp)));
@@ -822,6 +752,7 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 			copy_dir = duckpg_copy_template(template_name);
 	}
 
+	duckpg_schema_before_utility(parsetree);
 	PG_TRY();
 	{
 		if (prev_ProcessUtility)
@@ -831,11 +762,13 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	}
 	PG_CATCH();
 	{
+		duckpg_schema_utility_failed();
 		if (copy_dir != NULL)
 			(void) rmtree(copy_dir, true);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	duckpg_schema_after_utility();
 
 	if (copy_dir != NULL)
 	{
@@ -886,6 +819,7 @@ _PG_init(void)
 	shmem_startup_hook = duckpg_shmem_startup;
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = duckpg_ProcessUtility;
+	duckpg_schema_init();
 
 	memset(&w, 0, sizeof w);
 	snprintf(w.bgw_name, BGW_MAXLEN, "duckpg launcher");
