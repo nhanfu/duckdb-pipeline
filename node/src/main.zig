@@ -135,6 +135,7 @@ fn runNode(io: std.Io, cfg: config.Config) !void {
         .applied = &applied,
         .token = tok,
         .max_conn = cfg.read_max_connections,
+        .idle_ms = cfg.read_idle_timeout_s * 1000,
     };
     std.debug.print("duck-node {s}: running from log position {d}\n", .{ version, start });
     try endpoint.serve(io, cfg, &shared);

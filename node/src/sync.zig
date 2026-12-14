@@ -177,26 +177,3 @@ pub const Writer = struct {
     }
 };
 
-/// Replays until the upstream has no more records and nothing waits for a decision. Used by the
-/// one-shot sync command.
-pub fn catchUp(io: std.Io, a: std.mem.Allocator, cfg: config.Config, rp: *replay.Replay) Error!u64 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    _ = a;
-    const start = try prepareStart(io, cfg);
-    var w = try Writer.open(io, &arena, cfg, start);
-    defer w.close();
-    var applied = std.atomic.Value(u64).init(start);
-    while (true) {
-        const n = try w.step(rp, &applied);
-        if (n == 0 and w.pending.items.len == 0) break;
-    }
-    if (w.pending.items.len != 0) return error.Unresolved;
-    return applied.load(.acquire);
-}
-
-fn prepareStart(io: std.Io, cfg: config.Config) Error!u64 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    return prepare(io, arena.allocator(), cfg);
-}

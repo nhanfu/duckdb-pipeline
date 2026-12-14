@@ -189,6 +189,9 @@ Status: plan, revised after review. No code changed yet.
   ReadyForQuery always said idle (now idle, in a transaction, or failed), a reply sent twice after
   a simple query, parameters decoded by DuckDB's type instead of the type the client declared in
   Parse, and BEGIN answered with a row set instead of its command tag.
+- Idle clients: `duck.read_idle_timeout_s` (default 300) sets a socket read timeout per client; a
+  client that sends nothing for that long is disconnected. Test: `a client that stays idle is
+  disconnected after duck.read_idle_timeout_s`.
 - Binary parameters and results: parameters are bound by the type DuckDB infers for them (int2,
   int4, int8, float4/8, bool, date, timestamp, bytea, text); each result column is sent in the
   format the client asked for. Column OIDs in RowDescription and ParameterDescription come from

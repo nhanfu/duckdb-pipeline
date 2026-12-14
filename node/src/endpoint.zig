@@ -22,6 +22,7 @@ pub const Shared = struct {
     token: []const u8,
     max_conn: u32,
     wait_ms: u32 = 10_000,
+    idle_ms: u32 = 0,
     active: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
 
@@ -85,9 +86,17 @@ fn refuse(fd: c_int) void {
     (tls.Link{ .fd = fd }).writeAll(out.items) catch {};
 }
 
+/// A read that waits longer than `ms` fails, so the client is disconnected. Zero means no limit.
+fn setIdleTimeout(fd: c_int, ms: u32) void {
+    if (ms == 0) return;
+    const tv: std.c.timeval = .{ .sec = @intCast(ms / 1000), .usec = @intCast((ms % 1000) * 1000) };
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv, @sizeOf(std.c.timeval));
+}
+
 fn clientMain(io: std.Io, stream: std.Io.net.Stream, shared: *Shared, tls_srv: ?tls.Server) void {
     defer _ = shared.active.fetchSub(1, .acq_rel);
     defer stream.close(io);
+    setIdleTimeout(stream.socket.handle, shared.idle_ms);
     handle(io, stream.socket.handle, shared, tls_srv) catch |e| {
         std.debug.print("duck-node: client ended: {s}\n", .{@errorName(e)});
     };
@@ -1432,5 +1441,34 @@ test "a transaction statement is completed with its command tag" {
     try std.testing.expectEqualSlices(u8, "COMMIT\x00", tag);
 
     try link.writeAll(try frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "a client that stays idle is disconnected after duck.read_idle_timeout_s" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    var node: TestNode = undefined;
+    try node.setup("endpoint-idle-test.duckdb", aa);
+    defer node.teardown();
+    node.shared.idle_ms = 200;
+
+    var server = try tcpServer(io);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &node.shared, @as(?tls.Server, null), @as(?usize, 1) });
+
+    var stream = try tcpClient(io, port);
+    defer stream.close(io);
+    const link = tls.Link{ .fd = stream.socket.handle };
+    _ = try login(link, aa, "user\x00reader\x00\x00", test_token);
+
+    try io.sleep(.fromMilliseconds(700), .real);
+    link.writeAll(try frame(aa, 'Q', "SELECT 1\x00")) catch {};
+    if (readMsg(link, aa)) |_| {
+        return error.IdleClientStillConnected;
+    } else |_| {}
     thread.join();
 }
