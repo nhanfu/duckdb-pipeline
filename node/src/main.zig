@@ -9,6 +9,7 @@ const snapshot = @import("snapshot.zig");
 const token = @import("token.zig");
 const wire = @import("wire.zig");
 const endpoint = @import("endpoint.zig");
+const tls = @import("tls.zig");
 
 pub const version = "0.1.0";
 
@@ -81,4 +82,5 @@ test {
     _ = token;
     _ = wire;
     _ = endpoint;
+    _ = tls;
 }

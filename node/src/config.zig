@@ -11,11 +11,12 @@ pub const Config = struct {
     read_idle_timeout_s: u32 = 300,
     read_tls_cert: []const u8 = "",
     read_tls_key: []const u8 = "",
+    read_client_ca: []const u8 = "",
     upstream: []const u8 = "",
     data_file: []const u8 = "",
 };
 
-pub const ParseError = error{ BadLine, UnknownKey, BadValue, MissingValue, TlsHalfSet };
+pub const ParseError = error{ BadLine, UnknownKey, BadValue, MissingValue, TlsHalfSet, ClientCaWithoutTls };
 
 /// Parses `key = 'value'` lines. `#` starts a comment; blank lines are skipped. A value may be
 /// quoted with single quotes or left bare. Values are slices of `text`.
@@ -35,6 +36,7 @@ pub fn parse(text: []const u8) ParseError!Config {
         try setKey(&cfg, key, val);
     }
     if ((cfg.read_tls_cert.len == 0) != (cfg.read_tls_key.len == 0)) return error.TlsHalfSet;
+    if (cfg.read_client_ca.len > 0 and cfg.read_tls_cert.len == 0) return error.ClientCaWithoutTls;
     if (cfg.read_max_connections == 0) return error.BadValue;
     return cfg;
 }
@@ -56,6 +58,8 @@ fn setKey(cfg: *Config, key: []const u8, val: []const u8) ParseError!void {
         cfg.read_tls_cert = val;
     } else if (std.mem.eql(u8, key, "duck.read_tls_key")) {
         cfg.read_tls_key = val;
+    } else if (std.mem.eql(u8, key, "duck.read_client_ca")) {
+        cfg.read_client_ca = val;
     } else if (std.mem.eql(u8, key, "duck.upstream")) {
         cfg.upstream = val;
     } else if (std.mem.eql(u8, key, "duck.data_file")) {

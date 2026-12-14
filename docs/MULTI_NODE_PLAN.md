@@ -145,9 +145,20 @@ Status: plan, revised after review. No code changed yet.
   file attached READ_ONLY. Checked with psql against a node synced from a real primary: the right
   token returns 2000 rows, a wrong one is refused, an INSERT is refused by the read-only attach.
   Also a Zig integration test (`endpoint.zig`): a loopback server, the right token returns 3 rows,
-  a wrong one is refused with 28P01; with the token check disabled the test fails. Not done:
-  TLS (OpenSSL), extended query protocol, concurrent clients, and client authentication beyond the
-  token.
+  a wrong one is refused with 28P01; with the token check disabled the test fails.
+
+- TLS (`src/tls.zig`, OpenSSL): `duck.read_tls_cert`/`duck.read_tls_key` turn on TLS; a client asks
+  with an SSLRequest and gets 'S'. When TLS is configured, a plain connection is refused (08P01).
+  Checked with psql `sslmode=verify-full` against a node synced from a real primary: 2000 rows;
+  a wrong token over TLS is refused; a plain connection is refused. Tests: a TLS round trip, and a
+  plain attempt refused. With the server's TLS off, the TLS test fails.
+
+- Client certificates (mTLS): `duck.read_client_ca` makes a client certificate mandatory, signed by
+  that CA. Test: a client without a certificate cannot log in; one with a certificate from the CA
+  can. With the requirement disabled the test fails. The test certificates in `src/fixtures/tls/`
+  are for tests only (the test key is committed on purpose); the CA key was not kept.
+
+- Not done: extended query protocol, concurrent clients (one client at a time now).
 
 - Read-key role (`node/sql/read_role.sql`): USAGE on schema duck, SELECT on duck.encryption_key,
   EXECUTE on the snapshot and log read functions. Checked on the test primary: with the grants the
@@ -155,8 +166,10 @@ Status: plan, revised after review. No code changed yet.
   file. A failed bootstrap no longer leaves a dirty state behind. The role's password is set
   outside the repo.
 
-- Not verified: continued sync after new primary writes. The test primary's psql table `kv` is not
-  the DuckDB table the log carries, so a psql insert does not reach the node.
+- Continued sync after new primary writes: checked. Rows were written through the primary's duck
+  SQL endpoint (100 rows); the node resumed from its saved position (1278 to 2366), applied only
+  the new records, and matches the primary: 2100 rows, same checksum. A psql insert into the
+  PostgreSQL table `kv` does not reach the node; only writes through the duck endpoint do.
 
 ## Decisions needed (old list, kept for reference)
 

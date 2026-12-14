@@ -24,6 +24,14 @@ pub fn build(b: *std.Build) void {
     pqtc.addIncludePath(.{ .cwd_relative = pq_include });
     const pq_c = pqtc.createModule();
 
+    const sslc_tc = b.addTranslateC(.{
+        .root_source_file = b.path("src/tls_c.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const ssl_c = sslc_tc.createModule();
+
     const exe = b.addExecutable(.{
         .name = "duck-node",
         .root_module = b.createModule(.{
@@ -35,6 +43,9 @@ pub fn build(b: *std.Build) void {
     });
     exe.root_module.addImport("duckc", duck_c);
     exe.root_module.addImport("pqc", pq_c);
+    exe.root_module.addImport("sslc", ssl_c);
+    exe.root_module.linkSystemLibrary("ssl", .{});
+    exe.root_module.linkSystemLibrary("crypto", .{});
     exe.root_module.linkSystemLibrary("pq", .{});
     exe.root_module.addLibraryPath(.{ .cwd_relative = duckdb_dir });
     exe.root_module.linkSystemLibrary("duckdb", .{});
@@ -54,6 +65,9 @@ pub fn build(b: *std.Build) void {
     });
     tests.root_module.addImport("duckc", duck_c);
     tests.root_module.addImport("pqc", pq_c);
+    tests.root_module.addImport("sslc", ssl_c);
+    tests.root_module.linkSystemLibrary("ssl", .{});
+    tests.root_module.linkSystemLibrary("crypto", .{});
     tests.root_module.linkSystemLibrary("pq", .{});
     tests.root_module.addLibraryPath(.{ .cwd_relative = duckdb_dir });
     tests.root_module.linkSystemLibrary("duckdb", .{});
