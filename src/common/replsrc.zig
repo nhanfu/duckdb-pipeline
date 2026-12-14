@@ -124,6 +124,28 @@ pub fn waitReplicas(pos: u64, want: u32, timeout_ms: u32) void {
 /// under `max_bytes`; a replica further behind copies a new snapshot when it comes back.
 const retain_ms: u64 = 10 * 60 * 1000;
 
+/// The readers that read from this server, as a JSON array (the entries of the primary's status).
+pub fn childrenJson(a: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "[");
+    _ = c.pthread_mutex_lock(&g_rmu);
+    defer _ = c.pthread_mutex_unlock(&g_rmu);
+    const now = msNow();
+    var first = true;
+    for (g_replicas) |*rp| {
+        if (!rp.used) continue;
+        try out.print(a, "{s}{{\"name\":\"", .{if (first) "" else ","});
+        for (rp.nameSlice()) |ch| {
+            if (ch == '"' or ch == '\\' or ch < 0x20) continue;
+            try out.append(a, ch);
+        }
+        try out.print(a, "\",\"flushed\":{d},\"applied\":{d},\"seen_ms_ago\":{d},\"live\":{}}}", .{ rp.flushed, rp.applied, now -| rp.seen_ms, now -| rp.seen_ms <= live_ms });
+        first = false;
+    }
+    try out.appendSlice(a, "]");
+    return out.items;
+}
+
 /// The oldest position a recent replica still needs, or null.
 pub fn retainFrom(end: u64, max_bytes: u64) ?u64 {
     if (!g_rinit) return null;

@@ -104,12 +104,14 @@ pub fn statusJson(a: std.mem.Allocator) ![]u8 {
     const s = g_st;
     _ = c.pthread_mutex_unlock(&g_stmu);
     const now = msNow();
-    return std.fmt.allocPrint(a, "{{\"role\":\"replica\",\"connected\":{},\"epoch\":{d},\"received\":{d},\"applied\":{d},\"primary_flushed\":{d},\"apply_lag_bytes\":{d},\"ms_since_apply\":{d},\"snapshot_ms\":{d},\"snapshot_bytes\":{d},\"upstream_index\":{d},\"upstreams\":{d}}}", .{
+    const children = replsrc.childrenJson(a) catch "[]";
+    return std.fmt.allocPrint(a, "{{\"role\":\"replica\",\"connected\":{},\"epoch\":{d},\"received\":{d},\"applied\":{d},\"primary_flushed\":{d},\"apply_lag_bytes\":{d},\"ms_since_apply\":{d},\"snapshot_ms\":{d},\"snapshot_bytes\":{d},\"upstream_index\":{d},\"upstreams\":{d},\"children\":{s}}}", .{
         s.connected,                  s.epoch,
         s.received,                   s.applied,
         s.primary_flushed,            s.primary_flushed -| s.applied,
         if (s.last_apply_ms == 0) 0 else now - s.last_apply_ms, s.snapshot_ms,
         s.snapshot_bytes,            g_up_idx.load(.acquire),             g_upstreams.len,
+        children,
     });
 }
 
