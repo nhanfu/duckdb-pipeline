@@ -156,14 +156,36 @@ const Reader = struct {
 };
 
 /// Handles one replication request. Returns false when the connection should close.
+/// What the replication requests read from: the log, its epoch history and the database path.
+/// The primary supplies its wlog globals; a relay will supply its own.
+pub const Source = struct {
+    log: *dlog.Log,
+    history: *dlog.History,
+    db_path: []const u8,
+};
+
+pub fn source() ?Source {
+    const log = wlog.g_log orelse return null;
+    return .{ .log = log, .history = &wlog.g_history, .db_path = wlog.g_db_path };
+}
+
+/// True when a replica that applied this source's log in `epoch` up to `from` can go on reading
+/// from `from` (same rule as wlog.historyAllows, on this source's history).
+fn historyAllows(h: *const dlog.History, epoch: u64, from: u64) bool {
+    if (epoch > h.current()) return false;
+    const fork = h.forkAfter(epoch) orelse return true;
+    return from <= fork;
+}
+
 pub fn handle(fd: c_int, conn: c.duckdb_connection, kind: u8, payload: []const u8, a: std.mem.Allocator, send: Send) bool {
-    const log = wlog.g_log orelse return send(fd, 'E', "duck.log is off on this server, or it is a replica; replicas copy from the primary");
+    const src = source() orelse return send(fd, 'E', "duck.log is off on this server, or it is a replica; replicas copy from the primary");
+    const log = src.log;
     return switch (kind) {
-        'L' => logRead(fd, log, payload, a, send),
-        'S' => snapshotBegin(fd, log, conn, a, send),
-        'T' => snapshotRead(fd, payload, a, send),
-        'U' => snapshotEnd(fd, payload, send),
-        'Z' => status(fd, log, a, send),
+        'L' => logRead(fd, src, payload, a, send),
+        'S' => snapshotBegin(fd, src, conn, a, send),
+        'T' => snapshotRead(fd, src, payload, a, send),
+        'U' => snapshotEnd(fd, src, payload, send),
+        'Z' => status(fd, src, a, send),
         'G' => {
             var b: [8]u8 = undefined;
             std.mem.writeInt(u64, &b, wlog.lastCommit(), .little);
@@ -183,7 +205,8 @@ pub fn handle(fd: c_int, conn: c.duckdb_connection, kind: u8, payload: []const u
 
 /// L: from u64, max u32, wait_ms u32, flushed u64, applied u64, epoch u64, name (u16 + bytes).
 /// Answer B: status u8, primary flushed position u64, then whole records from `from`.
-fn logRead(fd: c_int, log: *dlog.Log, payload: []const u8, a: std.mem.Allocator, send: Send) bool {
+fn logRead(fd: c_int, src: Source, payload: []const u8, a: std.mem.Allocator, send: Send) bool {
+    const log = src.log;
     var r: Reader = .{ .b = payload };
     const from = r.int(u64) orelse return send(fd, 'E', "bad log read request");
     const max = r.int(u32) orelse return send(fd, 'E', "bad log read request");
@@ -195,7 +218,7 @@ fn logRead(fd: c_int, log: *dlog.Log, payload: []const u8, a: std.mem.Allocator,
     noteAck(name, flushed, applied);
     var out: std.ArrayList(u8) = .empty;
     out.appendNTimes(a, 0, 9) catch return false;
-    if (!wlog.historyAllows(epoch, from)) return needSnapshot(fd, &out, log, send);
+    if (!historyAllows(src.history, epoch, from)) return needSnapshot(fd, &out, log, send);
     var have = log.flushedPos();
     if (from > have) {
         // The replica has more than this primary: they took different paths.
@@ -218,13 +241,13 @@ fn needSnapshot(fd: c_int, out: *std.ArrayList(u8), log: *dlog.Log, send: Send) 
     return send(fd, 'B', out.items);
 }
 
-fn snapRoot(a: std.mem.Allocator) ![]u8 {
-    return std.fmt.allocPrint(a, "{s}.snap", .{wlog.g_db_path});
+fn snapRoot(a: std.mem.Allocator, db_path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}.snap", .{db_path});
 }
 
 /// Removes snapshot copies left by an earlier run.
 pub fn cleanSnapshots() void {
-    const root = snapRoot(gpa) catch return;
+    const root = snapRoot(gpa, wlog.g_db_path) catch return;
     defer gpa.free(root);
     removeTree(root);
 }
@@ -280,7 +303,8 @@ var g_snap_seq: u64 = 0;
 /// S: copies the DuckDB files while no logged transaction is open and the replicator is
 /// between groups, and answers with a manifest:
 /// "id <id>\nlsn <position>\nepoch <epoch>\nhistory <e:pos,...>\n" then "<idx>\t<size>\t<relpath>\n".
-fn snapshotBegin(fd: c_int, log: *dlog.Log, conn: c.duckdb_connection, a: std.mem.Allocator, send: Send) bool {
+fn snapshotBegin(fd: c_int, src: Source, conn: c.duckdb_connection, a: std.mem.Allocator, send: Send) bool {
+    const log = src.log;
     const owner: u64 = std.math.maxInt(u64) - 1;
     const t0 = msNow();
     while (!wlog.lockWrites(owner, 1000)) {
@@ -293,12 +317,12 @@ fn snapshotBegin(fd: c_int, log: *dlog.Log, conn: c.duckdb_connection, a: std.me
     const lsn = log.flushedPos();
     g_snap_seq += 1;
     const id = std.fmt.allocPrint(a, "{d}-{d}", .{ msNow(), g_snap_seq }) catch return false;
-    const root = snapRoot(a) catch return false;
+    const root = snapRoot(a, src.db_path) catch return false;
     const dir = std.fmt.allocPrint(a, "{s}/{s}", .{ root, id }) catch return false;
     if (!dlog.makeDirs(dir)) return send(fd, 'E', "snapshot: cannot create the snapshot directory");
 
     var files: std.ArrayList([]const u8) = .empty;
-    const main = wlog.g_db_path;
+    const main = src.db_path;
     files.append(a, main) catch return false;
     files.append(a, std.fmt.allocPrint(a, "{s}.wal", .{main}) catch return false) catch return false;
     const db_dir = std.fs.path.dirname(main) orelse ".";
@@ -312,18 +336,18 @@ fn snapshotBegin(fd: c_int, log: *dlog.Log, conn: c.duckdb_connection, a: std.me
         }
     }
     var man: std.ArrayList(u8) = .empty;
-    const hist = wlog.historyText(a) catch return false;
-    man.print(a, "id {s}\nlsn {d}\nepoch {d}\nhistory {s}\n", .{ id, lsn, wlog.currentEpoch(), hist }) catch return false;
-    for (files.items, 0..) |src, idx| {
+    const hist = src.history.text(a) catch return false;
+    man.print(a, "id {s}\nlsn {d}\nepoch {d}\nhistory {s}\n", .{ id, lsn, src.history.current(), hist }) catch return false;
+    for (files.items, 0..) |path, idx| {
         const dst = std.fmt.allocPrint(a, "{s}/{d}", .{ dir, idx }) catch return false;
-        const size = copyFile(src, dst) catch |e| switch (e) {
+        const size = copyFile(path, dst) catch |e| switch (e) {
             error.NotFound => continue,
             else => return send(fd, 'E', "snapshot: cannot copy a DuckDB file"),
         };
-        const rel = if (std.mem.startsWith(u8, src, db_dir) and src.len > db_dir.len + 1) src[db_dir.len + 1 ..] else std.fs.path.basename(src);
+        const rel = if (std.mem.startsWith(u8, path, db_dir) and path.len > db_dir.len + 1) path[db_dir.len + 1 ..] else std.fs.path.basename(path);
         const main_rel = std.fs.path.basename(main);
         // The main file is named by the replica's own duck.database_file.
-        const shown = if (std.mem.eql(u8, rel, main_rel)) "@main" else if (std.mem.eql(u8, src, files.items[1])) "@main.wal" else rel;
+        const shown = if (std.mem.eql(u8, rel, main_rel)) "@main" else if (std.mem.eql(u8, path, files.items[1])) "@main.wal" else rel;
         man.print(a, "{d}\t{d}\t{s}\n", .{ idx, size, shown }) catch return false;
     }
     std.debug.print("duck: snapshot {s} taken at log position {d} in {d} ms\n", .{ id, lsn, msNow() - t0 });
@@ -337,14 +361,14 @@ fn validId(id: []const u8) bool {
 }
 
 /// T: id (u16 + bytes), idx u32, offset u64, length u32. Answer B: the bytes.
-fn snapshotRead(fd: c_int, payload: []const u8, a: std.mem.Allocator, send: Send) bool {
+fn snapshotRead(fd: c_int, src: Source, payload: []const u8, a: std.mem.Allocator, send: Send) bool {
     var r: Reader = .{ .b = payload };
     const id = r.str() orelse return send(fd, 'E', "bad snapshot read request");
     const idx = r.int(u32) orelse return send(fd, 'E', "bad snapshot read request");
     const off = r.int(u64) orelse return send(fd, 'E', "bad snapshot read request");
     const len = @min(r.int(u32) orelse return send(fd, 'E', "bad snapshot read request"), 32 * 1024 * 1024);
     if (!validId(id)) return send(fd, 'E', "bad snapshot id");
-    const root = snapRoot(a) catch return false;
+    const root = snapRoot(a, src.db_path) catch return false;
     const p = std.fmt.allocPrintSentinel(a, "{s}/{s}/{d}", .{ root, id, idx }, 0) catch return false;
     const f = c.open(p.ptr, c.O_RDONLY);
     if (f < 0) return send(fd, 'E', "no such snapshot file");
@@ -360,22 +384,23 @@ fn snapshotRead(fd: c_int, payload: []const u8, a: std.mem.Allocator, send: Send
     return send(fd, 'B', buf[0..got]);
 }
 
-fn snapshotEnd(fd: c_int, payload: []const u8, send: Send) bool {
+fn snapshotEnd(fd: c_int, src: Source, payload: []const u8, send: Send) bool {
     var r: Reader = .{ .b = payload };
     const id = r.str() orelse return send(fd, 'E', "bad snapshot end request");
     if (!validId(id)) return send(fd, 'E', "bad snapshot id");
     var pb: [1100]u8 = undefined;
-    const p = std.fmt.bufPrint(&pb, "{s}.snap/{s}", .{ wlog.g_db_path, id }) catch return false;
+    const p = std.fmt.bufPrint(&pb, "{s}.snap/{s}", .{ src.db_path, id }) catch return false;
     removeTree(p);
     return send(fd, 'C', "SNAPSHOT END");
 }
 
 /// Z: JSON with the primary's position and each replica's progress.
-fn status(fd: c_int, log: *dlog.Log, a: std.mem.Allocator, send: Send) bool {
+fn status(fd: c_int, src: Source, a: std.mem.Allocator, send: Send) bool {
+    const log = src.log;
     var out: std.ArrayList(u8) = .empty;
     const end = log.flushedPos();
     _ = c.pthread_mutex_lock(&g_rmu);
-    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"last_commit\":{d},\"log_start\":{d},\"log_bytes\":{d},\"sync_replicas\":{d},\"sync_waits\":{d},\"sync_timeouts\":{d},\"replicas\":[", .{ wlog.currentEpoch(), end, wlog.lastCommit(), log.firstPos(), log.sizeBytes(), @import("replog.zig").settings.sync_replicas, g_sync_waits, g_sync_timeouts }) catch {
+    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"last_commit\":{d},\"log_start\":{d},\"log_bytes\":{d},\"sync_replicas\":{d},\"sync_waits\":{d},\"sync_timeouts\":{d},\"replicas\":[", .{ src.history.current(), end, wlog.lastCommit(), log.firstPos(), log.sizeBytes(), @import("replog.zig").settings.sync_replicas, g_sync_waits, g_sync_timeouts }) catch {
         _ = c.pthread_mutex_unlock(&g_rmu);
         return false;
     };
