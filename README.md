@@ -131,6 +131,8 @@ zig build perf -Dpg_include=/usr/include/postgresql/18/server
 
 Tests are in `test/e2e/` and `test/perf/`. For details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#testing).
 
+`test/odoo/` records the SQL that Odoo 20 sends to PostgreSQL 16, replays it against another server to compare the answers, and benchmarks Odoo on PostgreSQL 16. See [test/odoo/README.md](test/odoo/README.md).
+
 ## License
 
 The software is dual-licensed; see [LICENSE](LICENSE). Non-commercial research and education use is free. Commercial use needs a paid license.

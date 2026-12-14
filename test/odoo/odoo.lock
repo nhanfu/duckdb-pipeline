@@ -1,0 +1,6 @@
+# Odoo version the harness targets. setup.sh checks out this commit, and
+# capture.py and bench.py record it in their output.
+ODOO_REPO=https://github.com/odoo/odoo.git
+ODOO_BRANCH=20.0
+ODOO_COMMIT=3cd2912ec1fd23193316157c1fa0001226b5cda0
+PG_MAJOR=16
