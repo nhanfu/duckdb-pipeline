@@ -743,9 +743,19 @@ fn endLoggedSession(sess: *Session) void {
     _ = logRecord(sess, .close, 0, 0, "");
 }
 
+/// True when `sql` holds at most one statement: no `;` outside strings, quoted names and
+/// comments is followed by anything but another `;`. (A `;` inside a string literal, as in
+/// WHERE name = 'a;b', does not end the statement.)
 fn singleStatement(sql: []const u8) bool {
-    const t = std.mem.trim(u8, sql, " \t\r\n;");
-    return std.mem.indexOfScalar(u8, t, ';') == null;
+    var lx: sqllex.Lexer = .{ .sql = sql };
+    var ended = false;
+    while (lx.next()) |t| {
+        const semi = !t.word and !t.quoted and std.mem.eql(u8, t.text, ";");
+        if (semi) {
+            ended = true;
+        } else if (ended) return false;
+    }
+    return true;
 }
 
 pub fn firstWord(sql: []const u8) []const u8 {

@@ -1,0 +1,176 @@
+//! Reads of compat tables run in DuckDB (gaps 6.1, 6.2, 6.3, 6.11 of the plan): the query is
+//! translated from the Postgres query tree, runs as a "DuckQuery" custom scan, and returns
+//! the same rows, in the same text, as Postgres 16 does.
+//!
+//! The tests use a database made the way Odoo makes one: LC_COLLATE 'C', and a UTF-8 LC_CTYPE.
+//!
+//! Until writes go to DuckDB, each test writes the same rows to the Postgres table and to its
+//! DuckDB table, then compares every query with duckpg.query off (Postgres reads its own rows)
+//! and on (DuckDB answers).
+const std = @import("std");
+const cl = @import("../framework/cluster.zig");
+const h = @import("common.zig");
+
+const db = "odoo_like";
+
+fn tableOid(c: *cl.Cluster, name: []const u8) ![]const u8 {
+    return c.psql(db, try std.fmt.allocPrint(c.gpa, "SELECT '{s}'::regclass::oid", .{name}));
+}
+
+/// Inserts `rows` (a VALUES list that both Postgres and DuckDB read the same way, in column
+/// order) into table `name` on both sides.
+fn insertBoth(c: *cl.Cluster, name: []const u8, rows: []const u8) !void {
+    _ = try c.psql(db, try std.fmt.allocPrint(c.gpa, "INSERT INTO {s} VALUES {s}", .{ name, rows }));
+    try h.duckOk(c, db, try std.fmt.allocPrint(c.gpa, "INSERT INTO r{s} VALUES {s}", .{ try tableOid(c, name), rows }));
+}
+
+fn withQuery(c: *cl.Cluster, on: bool, sql: []const u8) ![]const u8 {
+    return c.psql(db, try std.fmt.allocPrint(c.gpa, "SET duckpg.query = {s}; {s}", .{ if (on) "on" else "off", sql }));
+}
+
+fn plan(c: *cl.Cluster, sql: []const u8) ![]const u8 {
+    return withQuery(c, true, try std.fmt.allocPrint(c.gpa, "EXPLAIN (COSTS OFF) {s}", .{sql}));
+}
+
+/// `sql` runs in DuckDB and gives what Postgres gives.
+fn same(c: *cl.Cluster, sql: []const u8) !void {
+    const p = try plan(c, sql);
+    try cl.expect(std.mem.indexOf(u8, p, "DuckQuery") != null, "not run in DuckDB: {s}\n{s}", .{ sql, p });
+    const want = try withQuery(c, false, sql);
+    const got = try withQuery(c, true, sql);
+    try cl.expect(std.mem.eql(u8, want, got), "{s}\n--- Postgres\n{s}\n--- DuckDB\n{s}", .{ sql, want, got });
+}
+
+/// `sql` stays with Postgres (something in it has no DuckDB translation) and still works.
+fn fallsBack(c: *cl.Cluster, sql: []const u8) !void {
+    const p = try plan(c, sql);
+    try cl.expect(std.mem.indexOf(u8, p, "DuckQuery") == null, "should stay in Postgres: {s}\n{s}", .{ sql, p });
+    const want = try withQuery(c, false, sql);
+    const got = try withQuery(c, true, sql);
+    try cl.expect(std.mem.eql(u8, want, got), "{s}\n--- off\n{s}\n--- on\n{s}", .{ sql, want, got });
+}
+
+fn setup(c: *cl.Cluster) !void {
+    _ = try c.psql("postgres", "CREATE DATABASE odoo_like TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C.utf8'");
+    _ = try c.psql(db,
+        \\CREATE TABLE partner(id int PRIMARY KEY, name varchar NOT NULL, qty int, price numeric(12,2),
+        \\  amount numeric, ratio float8, active bool, created timestamp, day date, note text, company_id int,
+        \\  code char(3), big bigint, small smallint, real4 real)
+    );
+    _ = try c.psql(db, "CREATE TABLE company(id int PRIMARY KEY, name text)");
+    try insertBoth(c, "partner",
+        \\(1, 'alpha', 3, 10.50, 1.5, 0.1, true, '2024-01-05 10:00:00', '2024-01-05', NULL, 1, 'ab ', 9000000000, 7, 1.5),
+        \\(2, 'Beta', -7, 0.00, 100, 2.5, false, '2024-02-29 23:59:59.5', '2024-02-29', 'x', 1, 'cd ', -1, -2, 0.25),
+        \\(3, 'O''Brien', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'y', 2, NULL, NULL, NULL, NULL),
+        \\(4, 'Việt Nam', 12, 99999.99, -3.25, -1e10, true, '1999-12-31 00:00:00', '1999-12-31', 'x', NULL, 'zz ', 0, 0, -3),
+        \\(5, 'alpine', 1, 1.00, 0.001, 3.75, true, '2024-01-05 11:30:00', '2024-01-06', '', 2, 'a  ', 42, 1, 2)
+    );
+    try insertBoth(c, "company", "(1, 'Acme'), (2, 'Duck Co'), (3, 'Empty')");
+}
+
+test "SELECTs on compat tables run in DuckDB and give the rows Postgres gives" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try cl.Cluster.init(a, std.testing.io, "compat_query");
+    var failed = true;
+    defer c.deinit(failed);
+    try c.linkCompat();
+    try c.init_db(try h.compatConf(a, "*"));
+    try c.start();
+    try setup(&c);
+
+    // Column types come back in Postgres's text.
+    try same(&c, "SELECT * FROM partner ORDER BY id");
+    try same(&c, "SELECT id, name FROM partner WHERE id = 3");
+    // Filters, NULLs, LIKE and ILIKE.
+    try same(&c, "SELECT id FROM partner WHERE active AND qty > 1 ORDER BY id");
+    try same(&c, "SELECT id FROM partner WHERE active IS NOT TRUE ORDER BY id");
+    try same(&c, "SELECT id FROM partner WHERE note IS NULL OR note = '' ORDER BY id");
+    try same(&c, "SELECT id FROM partner WHERE name LIKE 'al%' ORDER BY id");
+    try same(&c, "SELECT id FROM partner WHERE name ILIKE 'AL%' OR name NOT ILIKE '%e%' ORDER BY id");
+    try same(&c, "SELECT id FROM partner WHERE id IN (1, 3, 5) AND id <> ALL (ARRAY[3]) ORDER BY id");
+    try same(&c, "SELECT id FROM partner WHERE id = ANY (ARRAY[2, 4]) ORDER BY id");
+    try same(&c, "SELECT id FROM partner WHERE created BETWEEN '2024-01-01' AND '2024-03-01' ORDER BY id");
+    // Integer division and modulo truncate toward zero, as in Postgres (gap 6.2).
+    try same(&c, "SELECT id, qty / 2, qty % 3, -qty / 2, big / 7, small / 2 FROM partner ORDER BY id");
+    try same(&c, "SELECT id, qty * 2 + 1, qty - big, ratio * 2, real4 / 2, price + 1, price - amount FROM partner ORDER BY id");
+    // Sorting: NULLs come last going up and first going down, as in Postgres.
+    try same(&c, "SELECT id, note FROM partner ORDER BY note, id");
+    try same(&c, "SELECT id, note FROM partner ORDER BY note DESC, id");
+    try same(&c, "SELECT id, qty FROM partner ORDER BY qty DESC NULLS LAST, id");
+    try same(&c, "SELECT name FROM partner ORDER BY name");
+    // Aggregates and grouping.
+    try same(&c, "SELECT count(*), count(qty), sum(qty), min(name), max(created), sum(big), sum(price) FROM partner");
+    try same(&c, "SELECT company_id, count(*), sum(qty) FROM partner GROUP BY company_id HAVING count(*) > 1 ORDER BY company_id");
+    try same(&c, "SELECT company_id, bool_and(active), bool_or(active), string_agg(name, ',' ORDER BY id) FROM partner GROUP BY company_id ORDER BY company_id NULLS FIRST");
+    try same(&c, "SELECT count(DISTINCT company_id), array_agg(id ORDER BY id) FROM partner");
+    // Joins, subqueries, CTEs and set operations.
+    try same(&c, "SELECT p.id, c.name FROM partner p JOIN company c ON c.id = p.company_id ORDER BY p.id");
+    try same(&c, "SELECT c.name, p.id FROM company c LEFT JOIN partner p ON p.company_id = c.id ORDER BY c.id, p.id");
+    try same(&c, "SELECT p.id FROM partner p, company c WHERE c.id = p.company_id AND c.name = 'Acme' ORDER BY 1");
+    try same(&c, "SELECT id FROM partner WHERE company_id IN (SELECT id FROM company WHERE name <> 'Acme') ORDER BY id");
+    try same(&c, "SELECT c.id FROM company c WHERE NOT EXISTS (SELECT 1 FROM partner p WHERE p.company_id = c.id) ORDER BY 1");
+    try same(&c, "SELECT id, (SELECT name FROM company c WHERE c.id = p.company_id) FROM partner p ORDER BY id");
+    try same(&c, "WITH t AS (SELECT company_id, count(*) AS n FROM partner GROUP BY company_id) SELECT c.name, t.n FROM t JOIN company c ON c.id = t.company_id ORDER BY 1");
+    try same(&c, "SELECT id FROM partner WHERE qty > 2 UNION SELECT id FROM company ORDER BY 1");
+    try same(&c, "SELECT name FROM partner UNION ALL SELECT name FROM company ORDER BY 1 LIMIT 4 OFFSET 2");
+    try same(&c, "SELECT id FROM company EXCEPT SELECT company_id FROM partner ORDER BY 1");
+    try same(&c, "SELECT DISTINCT company_id FROM partner ORDER BY 1 NULLS FIRST");
+    try same(&c, "SELECT DISTINCT ON (company_id) company_id, id FROM partner ORDER BY company_id, id DESC");
+    try same(&c, "SELECT * FROM (SELECT id, row_number() OVER (PARTITION BY company_id ORDER BY id DESC) AS rn FROM partner) s ORDER BY id");
+    try same(&c, "SELECT id, sum(qty) OVER (ORDER BY id) FROM partner ORDER BY id");
+    // Expressions and functions.
+    try same(&c, "SELECT id, CASE WHEN qty > 2 THEN 'many' WHEN qty IS NULL THEN 'none' ELSE 'few' END, coalesce(note, '-'), nullif(note, 'x'), greatest(qty, 1), least(qty, 1) FROM partner ORDER BY id");
+    try same(&c, "SELECT id, lower(name), upper(name), length(name), substring(name from 2 for 3), name || '!' || id, concat(name, note), trim(code), position('a' in name) FROM partner ORDER BY id");
+    try same(&c, "SELECT id, qty::text, id::numeric, price::float8, ratio::bigint, code::text, created::date, day::timestamp FROM partner ORDER BY 1");
+    try same(&c, "SELECT id, date_trunc('month', created), created + interval '1 day', day + 1, extract(year from day), day - date '2024-01-01' FROM partner ORDER BY id");
+    try same(&c, "SELECT id, abs(qty), round(ratio::numeric, 1), round(price, 0), floor(ratio), ceil(ratio), coalesce(price, 0) * 2 FROM partner ORDER BY id");
+    try same(&c, "SELECT id, active, NOT active, qty IS NULL FROM partner ORDER BY id");
+    // A row that exists only in DuckDB shows that DuckDB answered.
+    try h.duckOk(&c, db, try std.fmt.allocPrint(a, "INSERT INTO r{s}(a1, a2) VALUES (99, 'only in duckdb')", .{try tableOid(&c, "partner")}));
+    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, true, "SELECT count(*) FROM partner"), "\n6"), "DuckDB did not answer count(*)", .{});
+    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, false, "SELECT count(*) FROM partner"), "\n5"), "duckpg.query = off read DuckDB", .{});
+    try h.duckOk(&c, db, try std.fmt.allocPrint(a, "DELETE FROM r{s} WHERE a1 = 99", .{try tableOid(&c, "partner")}));
+
+    // Prepared statements with parameters.
+    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, true, "PREPARE q(int) AS SELECT name FROM partner WHERE id = $1; EXECUTE q(2)"), "\nBeta"), "a prepared statement does not run", .{});
+
+    // What has no translation stays with Postgres, and so do tables that are not compat tables.
+    try fallsBack(&c, "SELECT id, md5(name) FROM partner ORDER BY id");
+    try fallsBack(&c, "SELECT relname FROM pg_class WHERE relname = 'partner'");
+    try fallsBack(&c, "SELECT p.id FROM partner p JOIN pg_class k ON k.relname = p.name ORDER BY 1");
+    try fallsBack(&c, "SELECT id FROM partner ORDER BY id FOR UPDATE");
+
+    // In a database whose LC_CTYPE is C, Postgres changes the case of ASCII letters only and
+    // DuckDB changes all of them, so upper() and lower() stay with Postgres there.
+    _ = try c.psql("postgres", "CREATE DATABASE ctype_c TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'");
+    _ = try c.psql("ctype_c", "CREATE TABLE t(s text)");
+    _ = try c.psql("ctype_c", "INSERT INTO t VALUES ('Việt')");
+    const out = try c.psql("ctype_c", "SET duckpg.query = on; EXPLAIN (COSTS OFF) SELECT upper(s) FROM t");
+    try cl.expect(std.mem.indexOf(u8, out, "DuckQuery") == null, "upper() ran in DuckDB in a database with LC_CTYPE C:\n{s}", .{out});
+
+    failed = false;
+}
+
+test "a SQL injection in a literal stays a literal in DuckDB" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try cl.Cluster.init(a, std.testing.io, "compat_quote");
+    var failed = true;
+    defer c.deinit(failed);
+    try c.linkCompat();
+    try c.init_db(try h.compatConf(a, "*"));
+    try c.start();
+    try setup(&c);
+
+    try same(&c, "SELECT id FROM partner WHERE name = 'x''; DROP TABLE partner; --' ORDER BY id");
+    try same(&c, "SELECT id FROM partner WHERE name = E'a\\\\b\\'c' ORDER BY id");
+    try same(&c, "SELECT 'it''s', E'tab\\there', 'back\\slash' FROM partner WHERE id = 1");
+    try same(&c, "SELECT \"Mixed Case\".id FROM partner AS \"Mixed Case\" WHERE \"Mixed Case\".id = 1");
+    // The table is still there in DuckDB.
+    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, true, "SELECT count(*) FROM partner"), "\n5"), "the DuckDB table lost rows", .{});
+
+    failed = false;
+}

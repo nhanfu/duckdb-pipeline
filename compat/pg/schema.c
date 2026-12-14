@@ -97,6 +97,23 @@ is_compat_class(Form_pg_class c)
 	return true;
 }
 
+/* True when `relid` is a table whose rows duck_compat keeps in DuckDB. */
+bool
+duckpg_is_compat_relation(Oid relid)
+{
+	HeapTuple	tup;
+	bool		res;
+
+	if (!database_managed())
+		return false;
+	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (!HeapTupleIsValid(tup))
+		return false;
+	res = is_compat_class((Form_pg_class) GETSTRUCT(tup)) && !((Form_pg_class) GETSTRUCT(tup))->relhassubclass;
+	ReleaseSysCache(tup);
+	return res;
+}
+
 /* ---------------------------------------------------------------- type mapping */
 
 static const char *
@@ -175,6 +192,12 @@ duck_type(Oid typid, int32 typmod)
 		return psprintf("%s[]", duck_scalar_type(elem, emod));
 	}
 	return duck_scalar_type(typid, typmod);
+}
+
+const char *
+duckpg_duck_type(Oid typid, int32 typmod)
+{
+	return duck_type(typid, typmod);
 }
 
 /* ---------------------------------------------------------------- DuckDB transaction */
@@ -294,6 +317,18 @@ ensure_duck_txn(void)
 		return;
 	reconcile_all();
 	(void) duckpg_conn_exec(&conn, psprintf("UPDATE duckpg_meta.state SET generation = " INT64_FORMAT, (int64) gen));
+}
+
+/*
+ * The connection to the worker of this database, inside the DuckDB transaction of the
+ * current Postgres transaction (opened here when needed). Reads use it, so they see what
+ * this transaction changed and keep one snapshot until commit.
+ */
+DuckpgConn *
+duckpg_session(void)
+{
+	ensure_duck_txn();
+	return &conn;
 }
 
 /* ---------------------------------------------------------------- one table */

@@ -811,6 +811,7 @@ _PG_init(void)
 	DefineCustomStringVariable("duckpg.memory_limit",
 							   "DuckDB memory limit of each managed database, as DuckDB takes it (for example 1GB)",
 							   NULL, &duckpg_memory_limit, "1GB", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	duckpg_query_init();
 	MarkGUCPrefixReserved("duckpg");
 
 	prev_shmem_request_hook = shmem_request_hook;

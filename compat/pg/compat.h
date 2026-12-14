@@ -5,6 +5,7 @@
 #define DUCKPG_COMPAT_H
 
 #include "postgres.h"
+#include "nodes/parsenodes.h"
 #include "nodes/pg_list.h"
 
 /* compat.c */
@@ -40,9 +41,38 @@ extern bool duckpg_conn_try(DuckpgConn *conn, const char *sql);
 extern void duckpg_conn_close(DuckpgConn *conn);
 
 /* schema.c */
+extern DuckpgConn *duckpg_session(void);
+/* The DuckDB type of a compat table column of this Postgres type. */
+extern const char *duckpg_duck_type(Oid typid, int32 typmod);
 extern void duckpg_schema_init(void);
 extern void duckpg_schema_before_utility(Node *parsetree);
 extern void duckpg_schema_after_utility(void);
 extern void duckpg_schema_utility_failed(void);
+
+/* query.c and deparse.c: reads of compat tables run in DuckDB */
+extern bool duckpg_query_enabled;
+extern bool duckpg_is_compat_relation(Oid relid);
+extern void duckpg_query_init(void);
+
+/* One output column of a translated query. */
+typedef struct DuckpgColumn
+{
+	Oid			type;
+	int			scale;			/* numeric: digits after the point, or -1 when scale_col holds it */
+	int			scale_col;		/* numeric: the result column that holds the scale, or -1 */
+} DuckpgColumn;
+
+/*
+ * Translates a SELECT into DuckDB SQL over the compat tables, or returns NULL (with the
+ * reason in `why`) when anything in it has no faithful translation. `columns` receives one
+ * DuckpgColumn per output column. Values that Postgres computes when the query runs
+ * (parameters, now(), ...) appear in the SQL as \x01<k>\x01 for the value and \x02<k>\x02
+ * for its numeric scale, where k indexes `exprs`.
+ */
+extern char *duckpg_deparse(Query *query, List **columns, List **exprs, char **why);
+/* The DuckDB literal of a Postgres value, or NULL when the type has none. */
+extern char *duckpg_literal(Oid type, int32 typmod, Datum value, bool isnull);
+/* The number of digits after the point of a numeric value (0 for other types). */
+extern int	duckpg_value_scale(Oid type, Datum value, bool isnull);
 
 #endif
