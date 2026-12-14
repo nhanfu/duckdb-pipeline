@@ -396,6 +396,16 @@ pub const Cluster = struct {
     /// Result of a psql run that may fail on purpose.
     pub const Outcome = struct { ok: bool, out: []const u8, err: []const u8 };
 
+    /// Runs a program and returns its outcome instead of failing.
+    pub fn runOutcome(self: *Cluster, argv: []const []const u8) !Outcome {
+        const r = try run(self, argv);
+        return .{ .ok = exitedOk(r.term), .out = std.mem.trim(u8, r.stdout, " \r\n\t"), .err = r.stderr };
+    }
+
+    pub fn bin(self: *Cluster, name: []const u8) []const u8 {
+        return self.pg_bin_path(name);
+    }
+
     /// Runs `sql` with psql -c and returns the outcome instead of failing.
     pub fn psqlOutcome(self: *Cluster, db: []const u8, sql: []const u8) !Outcome {
         const port = try std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port});

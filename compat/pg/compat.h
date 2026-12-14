@@ -6,6 +6,7 @@
 
 #include "postgres.h"
 #include "nodes/parsenodes.h"
+#include "nodes/params.h"
 #include "nodes/pg_list.h"
 #include "access/tupdesc.h"
 #include "catalog/pg_attribute.h"
@@ -123,6 +124,10 @@ extern void duckpg_modify_init(void);
 extern void duckpg_modify_plan(struct PlannedStmt *stmt);
 /* COPY FROM into a compat table; false when `stmt` is anything else. */
 extern bool duckpg_copy_from(struct ParseState *pstate, struct CopyStmt *stmt, uint64 *processed);
+extern char *duckpg_eq_sql(Form_pg_attribute att, const char *col, Datum v);
+extern struct CopyStmt *duckpg_copy_to_stmt(struct CopyStmt *stmt);
+extern uint64 duckpg_ctas_fill(Oid relid, struct Query *query, const char *queryString,
+							   ParamListInfo params, QueryEnvironment *queryEnv);
 /* The compat tables that a TRUNCATE empties. */
 extern List *duckpg_truncate_targets(struct TruncateStmt *stmt);
 extern void duckpg_truncate(List *relids);

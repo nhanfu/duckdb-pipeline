@@ -744,7 +744,7 @@ search(Relation heap, IndexCheck *ic, EState *estate, Datum *key, bool *keynull,
 			appendStringInfo(&sql, " AND \"a%d\" IS NULL", attno);
 		else if (push_type(att->atttypid) &&
 				 (!OidIsValid(ic->colls[k]) || get_collation_isdeterministic(ic->colls[k])))
-			appendStringInfo(&sql, " AND \"a%d\" = %s", attno, duckpg_value_sql(att, key[k], false));
+			appendStringInfo(&sql, " AND %s", duckpg_eq_sql(att, psprintf("\"a%d\"", attno), key[k]));
 	}
 
 	for (pass = 0; pass < 2; pass++)
@@ -1580,7 +1580,7 @@ referenced_since(RiInfo *ri, Relation fk, Relation pk, Datum *vals)
 		fmgr_info(get_opcode(ri->pf_eq_oprs[i]), &eq[i]);
 		if (att->atttypid == att_type(pk, ri->pk_attnums[i]) && push_type(att->atttypid) &&
 			(!OidIsValid(coll) || get_collation_isdeterministic(coll)))
-			appendStringInfo(&sql, " AND \"a%d\" = %s", ri->fk_attnums[i], duckpg_value_sql(att, vals[i], false));
+			appendStringInfo(&sql, " AND %s", duckpg_eq_sql(att, psprintf("\"a%d\"", ri->fk_attnums[i]), vals[i]));
 		else
 			appendStringInfo(&sql, " AND \"a%d\" IS NOT NULL", ri->fk_attnums[i]);
 	}

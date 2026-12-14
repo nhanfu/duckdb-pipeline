@@ -176,7 +176,8 @@ duck_scalar_type(Oid typid, int32 typmod)
 					return psprintf("DECIMAL(%d,%d)", p, s);
 				return "VARCHAR";
 			}
-			return "DECIMAL(38,18)";
+			/* Postgres keeps each value's own scale (1.50 is not 1.5): the text keeps it too. */
+			return "VARCHAR";
 		case TEXTOID:
 		case VARCHAROID:
 		case BPCHAROID:

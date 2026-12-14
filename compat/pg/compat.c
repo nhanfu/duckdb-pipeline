@@ -23,7 +23,10 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/xact.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_database.h"
+#include "utils/lsyscache.h"
 #include "commands/dbcommands.h"
 #include "commands/defrem.h"
 #include "nodes/parsenodes.h"
@@ -743,6 +746,8 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	char	   *copy_dir = NULL;
 	CreatedbStmt *createdb = NULL;
 	List	   *truncate_targets = NIL;
+	CreateTableAsStmt *ctas_stmt = NULL;
+	Oid			ctas_nsp = InvalidOid;
 
 	if (IsA(parsetree, CreatedbStmt))
 	{
@@ -772,8 +777,52 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 			return;
 		}
 	}
+	/* COPY a compat table TO reads its rows from DuckDB, through a query. */
+	if (IsA(parsetree, CopyStmt) && duckpg_managed(get_database_name(MyDatabaseId)))
+	{
+		CopyStmt   *to = duckpg_copy_to_stmt((CopyStmt *) parsetree);
+
+		if (to != NULL)
+		{
+			PlannedStmt *p = copyObject(pstmt);
+
+			p->utilityStmt = (Node *) to;
+			pstmt = p;
+			parsetree = (Node *) to;
+			readOnlyTree = false;
+		}
+	}
 	if (IsA(parsetree, TruncateStmt) && duckpg_managed(get_database_name(MyDatabaseId)))
 		truncate_targets = duckpg_truncate_targets((TruncateStmt *) parsetree);
+
+	/*
+	 * CREATE TABLE ... AS and SELECT ... INTO would write the rows to the new table's heap: the
+	 * table is created WITH NO DATA, and the rows go to DuckDB after (duckpg_ctas_fill).
+	 */
+	if (IsA(parsetree, CreateTableAsStmt) && duckpg_managed(get_database_name(MyDatabaseId)))
+	{
+		CreateTableAsStmt *ctas = (CreateTableAsStmt *) parsetree;
+		IntoClause *into = ctas->into;
+
+		if (ctas->objtype == OBJECT_TABLE && !into->skipData &&
+			into->rel->relpersistence != RELPERSISTENCE_TEMP &&
+			IsA(ctas->query, Query) && castNode(Query, ctas->query)->commandType == CMD_SELECT)
+		{
+			Oid			nsp = RangeVarGetCreationNamespace(into->rel);
+
+			if (!(ctas->if_not_exists && OidIsValid(get_relname_relid(into->rel->relname, nsp))))
+			{
+				PlannedStmt *p = copyObject(pstmt);
+
+				ctas_stmt = castNode(CreateTableAsStmt, p->utilityStmt);
+				ctas_stmt->into->skipData = true;
+				ctas_nsp = nsp;
+				pstmt = p;
+				parsetree = (Node *) ctas_stmt;
+				readOnlyTree = false;
+			}
+		}
+	}
 
 	duckpg_schema_before_utility(parsetree);
 	duckpg_constraint_before_utility(parsetree);
@@ -797,6 +846,20 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	duckpg_constraint_after_utility(parsetree);
 	if (truncate_targets != NIL)
 		duckpg_truncate(truncate_targets);
+	if (ctas_stmt != NULL)
+	{
+		Oid			relid = get_relname_relid(ctas_stmt->into->rel->relname, ctas_nsp);
+
+		if (OidIsValid(relid) && duckpg_is_compat_relation(relid))
+		{
+			uint64		n;
+
+			CommandCounterIncrement();
+			n = duckpg_ctas_fill(relid, castNode(Query, ctas_stmt->query), queryString, params, queryEnv);
+			if (qc)
+				SetQueryCompletion(qc, CMDTAG_SELECT, n);
+		}
+	}
 
 	if (copy_dir != NULL)
 	{

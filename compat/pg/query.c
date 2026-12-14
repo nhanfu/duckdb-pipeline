@@ -597,6 +597,9 @@ pushable_equality(Node *qual, Index relid, AttrNumber *attno, Expr **value)
 		return false;
 	if (push_family(var->vartype) == 0 || push_family(var->vartype) != push_family(exprType(r)))
 		return false;
+	/* A numeric kept as text (no typmod) would compare as text. */
+	if (var->vartype == NUMERICOID && strcmp(duckpg_duck_type(var->vartype, var->vartypmod), "VARCHAR") == 0)
+		return false;
 	if (OidIsValid(op->inputcollid) && !get_collation_isdeterministic(op->inputcollid))
 		return false;
 	opclass = GetDefaultOpClass(var->vartype, BTREE_AM_OID);

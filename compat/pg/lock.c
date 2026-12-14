@@ -396,9 +396,9 @@ duckpg_check_row_current(Relation rel, DuckpgReader *reader, char **row, Datum *
 
 			if (attno <= 0)
 				continue;
-			appendStringInfo(&sql, "%s\"a%d\" %s", first ? "" : " AND ", attno,
-							 isnull[attno - 1] ? "IS NULL" :
-							 psprintf("= %s", duckpg_value_sql(TupleDescAttr(desc, attno - 1), values[attno - 1], false)));
+			appendStringInfo(&sql, "%s%s", first ? "" : " AND ",
+							 isnull[attno - 1] ? psprintf("\"a%d\" IS NULL", attno) :
+							 duckpg_eq_sql(TupleDescAttr(desc, attno - 1), psprintf("\"a%d\"", attno), values[attno - 1]));
 			first = false;
 		}
 	}

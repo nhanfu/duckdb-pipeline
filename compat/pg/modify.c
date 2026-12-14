@@ -63,8 +63,17 @@
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/numeric.h"
 #include "utils/rel.h"
 #include "utils/reltrigger.h"
+#include "catalog/pg_authid.h"
+#include "optimizer/optimizer.h"
+#include "parser/parse_coerce.h"
+#include "parser/parse_collate.h"
+#include "parser/parse_expr.h"
+#include "tcop/tcopprot.h"
+#include "utils/rls.h"
+#include "utils/snapmgr.h"
 
 /* Rows per INSERT or DELETE sent to DuckDB, and the largest statement text before sending. */
 #define BATCH_ROWS 1000
@@ -114,6 +123,8 @@ duckpg_value_sql(Form_pg_attribute att, Datum v, bool isnull)
 
 	if (isnull)
 		return "NULL";
+	if (base == NUMERICOID && strcmp(dt, "VARCHAR") == 0)
+		return quote_text(DatumGetCString(DirectFunctionCall1(numeric_out, v)));
 	if (OidIsValid(elem))
 	{
 		ArrayType  *arr = DatumGetArrayTypeP(v);
@@ -140,6 +151,22 @@ duckpg_value_sql(Form_pg_attribute att, Datum v, bool isnull)
 		return buf.data;
 	}
 	return psprintf("CAST(%s AS %s)", scalar_sql(base, typmod, v), dt);
+}
+
+/*
+ * The DuckDB condition that column `col` (of `att`) equals the non-null `v` as Postgres's
+ * equality says. A numeric kept as text compares without trailing zeros: 1.5 = 1.50.
+ */
+char *
+duckpg_eq_sql(Form_pg_attribute att, const char *col, Datum v)
+{
+	int32		typmod = att->atttypmod;
+	Oid			base = getBaseTypeAndTypmod(att->atttypid, &typmod);
+
+	if (base == NUMERICOID && strcmp(duckpg_duck_type(att->atttypid, att->atttypmod), "VARCHAR") == 0)
+		return psprintf("regexp_replace(regexp_replace(%s, '(\\.[0-9]*[1-9])0+$|\\.0+$', '\\1'), '^-0$', '0') = %s",
+						col, quote_text(numeric_normalize(DatumGetNumeric(v))));
+	return psprintf("%s = %s", col, duckpg_value_sql(att, v, false));
 }
 
 static void
@@ -878,6 +905,8 @@ duckpg_copy_from(ParseState *pstate, CopyStmt *stmt, uint64 *processed)
 	ErrorContextCallback errcallback;
 	DuckpgChecks *checks;
 	Bitmapset  *generated = NULL;
+	Node	   *where = NULL;
+	ExprState  *qual = NULL;
 	uint64		n = 0;
 	Oid			relid;
 	int			i;
@@ -887,18 +916,36 @@ duckpg_copy_from(ParseState *pstate, CopyStmt *stmt, uint64 *processed)
 	relid = RangeVarGetRelid(stmt->relation, NoLock, true);
 	if (!OidIsValid(relid) || !duckpg_is_compat_relation(relid))
 		return false;
+	/* The same checks as Postgres's DoCopy, for a file or a program on the server. */
 	if (stmt->filename != NULL || stmt->is_program)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("duckpg: COPY FROM a file or a program into compat table \"%s\" is not supported; use COPY FROM STDIN",
-						stmt->relation->relname)));
-	if (stmt->whereClause != NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("duckpg: COPY FROM ... WHERE into compat table \"%s\" is not supported",
-						stmt->relation->relname)));
+	{
+		if (stmt->is_program)
+		{
+			if (!has_privs_of_role(GetUserId(), ROLE_PG_EXECUTE_SERVER_PROGRAM))
+				ereport(ERROR,
+						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						 errmsg("permission denied to COPY to or from an external program"),
+						 errdetail("Only roles with privileges of the \"%s\" role may COPY to or from an external program.",
+								   "pg_execute_server_program"),
+						 errhint("Anyone can COPY to stdout or from stdin. "
+								 "psql's \\copy command also works for anyone.")));
+		}
+		else if (!has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES))
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("permission denied to COPY from a file"),
+					 errdetail("Only roles with privileges of the \"%s\" role may COPY from a file.",
+							   "pg_read_server_files"),
+					 errhint("Anyone can COPY to stdout or from stdin. "
+							 "psql's \\copy command also works for anyone.")));
+	}
 
 	rel = table_openrv(stmt->relation, RowExclusiveLock);
+	if (check_enable_rls(RelationGetRelid(rel), InvalidOid, false) == RLS_ENABLED)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("COPY FROM not supported with row-level security"),
+				 errhint("Use INSERT statements instead.")));
 	desc = RelationGetDescr(rel);
 	check_triggers(rel, CMD_INSERT);
 	duckpg_note_write(RelationGetRelid(rel));
@@ -911,6 +958,34 @@ duckpg_copy_from(ParseState *pstate, CopyStmt *stmt, uint64 *processed)
 												lfirst_int(lc) - FirstLowInvalidHeapAttributeNumber);
 	ExecCheckPermissions(pstate->p_rtable, list_make1(perminfo), true);
 
+	/* WHERE is transformed as DoCopy does. */
+	if (stmt->whereClause != NULL)
+	{
+		Bitmapset  *expr_attrs = NULL;
+
+		addNSItemToQuery(pstate, nsitem, false, true, true);
+		where = transformExpr(pstate, stmt->whereClause, EXPR_KIND_COPY_WHERE);
+		where = coerce_to_boolean(pstate, where, "WHERE");
+		assign_expr_collations(pstate, where);
+		pull_varattnos(where, 1, &expr_attrs);
+		for (i = -1; (i = bms_next_member(expr_attrs, i)) >= 0;)
+		{
+			AttrNumber	attno = i + FirstLowInvalidHeapAttributeNumber;
+
+			if (attno == 0)
+				break;			/* a whole-row reference names no system column */
+			if (attno < 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_COLUMN_REFERENCE),
+						 errmsg("system columns are not supported in COPY FROM WHERE conditions"),
+						 errdetail("Column \"%s\" is a system column.",
+								   get_attname(RelationGetRelid(rel), attno, false))));
+		}
+		where = eval_const_expressions(NULL, where);
+		where = (Node *) canonicalize_qual((Expr *) where, false);
+		where = (Node *) make_ands_implicit((Expr *) where);
+	}
+
 	estate = CreateExecutorState();
 	ExecInitRangeTable(estate, pstate->p_rtable, pstate->p_rteperminfos);
 	rri = makeNode(ResultRelInfo);
@@ -922,7 +997,9 @@ duckpg_copy_from(ParseState *pstate, CopyStmt *stmt, uint64 *processed)
 			if (TupleDescAttr(desc, i)->attgenerated == ATTRIBUTE_GENERATED_STORED)
 				generated = bms_add_member(generated, i + 1);
 
-	cstate = BeginCopyFrom(pstate, rel, NULL, NULL, false, NULL, stmt->attlist, stmt->options);
+	if (where != NULL)
+		qual = ExecInitQual(castNode(List, where), NULL);
+	cstate = BeginCopyFrom(pstate, rel, where, stmt->filename, stmt->is_program, NULL, stmt->attlist, stmt->options);
 	batch_init_insert(&batch, rel);
 	checks = duckpg_checks_begin(rel, estate, batch_flush_cb, &batch);
 	batch.checks = checks;
@@ -939,6 +1016,12 @@ duckpg_copy_from(ParseState *pstate, CopyStmt *stmt, uint64 *processed)
 		if (!NextCopyFrom(cstate, econtext, slot->tts_values, slot->tts_isnull))
 			break;
 		ExecStoreVirtualTuple(slot);
+		if (qual != NULL)
+		{
+			econtext->ecxt_scantuple = slot;
+			if (!ExecQual(qual, econtext))
+				continue;
+		}
 		if (generated)
 			ExecComputeStoredGenerated(rri, estate, slot, CMD_INSERT);
 		if (desc->constr)
@@ -962,6 +1045,134 @@ duckpg_copy_from(ParseState *pstate, CopyStmt *stmt, uint64 *processed)
 	table_close(rel, NoLock);
 	*processed = n;
 	return true;
+}
+
+/* ---------------------------------------------------------------- COPY TO */
+
+/*
+ * COPY of a compat table TO a client, a file or a program would read the table's empty heap:
+ * it becomes COPY (SELECT the same columns FROM ONLY the table) TO, which reads the rows from
+ * DuckDB. Returns NULL for any other COPY. CopyGetAttnums gives the errors Postgres gives
+ * for a column list.
+ */
+CopyStmt *
+duckpg_copy_to_stmt(CopyStmt *stmt)
+{
+	Relation	rel;
+	TupleDesc	desc;
+	List	   *attnums;
+	ListCell   *lc;
+	SelectStmt *select;
+	RangeVar   *from;
+	CopyStmt   *copy;
+	Oid			relid;
+
+	if (stmt->is_from || stmt->relation == NULL)
+		return NULL;
+	relid = RangeVarGetRelid(stmt->relation, NoLock, true);
+	if (!OidIsValid(relid) || !duckpg_is_compat_relation(relid))
+		return NULL;
+	rel = table_open(relid, AccessShareLock);
+	desc = RelationGetDescr(rel);
+	attnums = CopyGetAttnums(desc, rel, stmt->attlist);
+	select = makeNode(SelectStmt);
+	foreach(lc, attnums)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, lfirst_int(lc) - 1);
+		ColumnRef  *cr = makeNode(ColumnRef);
+		ResTarget  *rt = makeNode(ResTarget);
+
+		cr->fields = list_make1(makeString(pstrdup(NameStr(att->attname))));
+		cr->location = -1;
+		rt->val = (Node *) cr;
+		rt->location = -1;
+		select->targetList = lappend(select->targetList, rt);
+	}
+	from = makeRangeVar(get_namespace_name(RelationGetNamespace(rel)), pstrdup(RelationGetRelationName(rel)), -1);
+	from->inh = false;
+	select->fromClause = list_make1(from);
+	table_close(rel, NoLock);
+
+	copy = copyObject(stmt);
+	copy->relation = NULL;
+	copy->attlist = NIL;
+	copy->query = (Node *) select;
+	return copy;
+}
+
+/* ---------------------------------------------------------------- CREATE TABLE AS */
+
+typedef struct CtasDest
+{
+	DestReceiver pub;
+	Batch		batch;
+	TupleDesc	desc;
+} CtasDest;
+
+static bool
+ctas_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	CtasDest   *d = (CtasDest *) self;
+
+	slot_getallattrs(slot);
+	batch_add_row(&d->batch, d->desc, slot->tts_values, slot->tts_isnull);
+	return true;
+}
+
+static void
+ctas_startup(DestReceiver *self, int operation, TupleDesc typeinfo)
+{
+}
+
+static void
+ctas_noop(DestReceiver *self)
+{
+}
+
+/*
+ * Fills the compat table that CREATE TABLE ... AS (or SELECT ... INTO) has just created
+ * WITH NO DATA: the query runs as Postgres would run it for the statement, and its rows go
+ * to DuckDB. Returns the number of rows.
+ */
+uint64
+duckpg_ctas_fill(Oid relid, Query *query, const char *queryString, ParamListInfo params,
+				 QueryEnvironment *queryEnv)
+{
+	Relation	rel = table_open(relid, RowExclusiveLock);
+	List	   *rewritten;
+	PlannedStmt *plan;
+	QueryDesc  *qd;
+	CtasDest	dest;
+	uint64		n;
+
+	rewritten = QueryRewrite(copyObject(query));
+	if (list_length(rewritten) != 1)
+		elog(ERROR, "unexpected rewrite result for CREATE TABLE AS SELECT");
+	plan = pg_plan_query(linitial_node(Query, rewritten), queryString, CURSOR_OPT_PARALLEL_OK, params);
+
+	memset(&dest, 0, sizeof dest);
+	dest.pub.receiveSlot = ctas_receive;
+	dest.pub.rStartup = ctas_startup;
+	dest.pub.rShutdown = ctas_noop;
+	dest.pub.rDestroy = ctas_noop;
+	dest.pub.mydest = DestNone;
+	dest.desc = RelationGetDescr(rel);
+	batch_init_insert(&dest.batch, rel);
+	duckpg_note_write(relid);
+
+	PushCopiedSnapshot(GetActiveSnapshot());
+	UpdateActiveSnapshotCommandId();
+	qd = CreateQueryDesc(plan, queryString, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, queryEnv, 0);
+	ExecutorStart(qd, 0);
+	ExecutorRun(qd, ForwardScanDirection, 0, true);
+	n = qd->estate->es_processed;
+	ExecutorFinish(qd);
+	ExecutorEnd(qd);
+	FreeQueryDesc(qd);
+	PopActiveSnapshot();
+	batch_flush(&dest.batch);
+	table_close(rel, NoLock);
+	return n;
 }
 
 /* ---------------------------------------------------------------- TRUNCATE */

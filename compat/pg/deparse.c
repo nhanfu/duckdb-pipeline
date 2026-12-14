@@ -1388,7 +1388,10 @@ var_expr(Ctx *ctx, Var *v)
 
 					if (s == -2)
 						fail(ctx, "numeric with more than 38 digits");
-					return dexpr(sql, s >= 0 ? psprintf("%d", s) : scale_of_value(sql));
+					if (s >= 0)
+						return dexpr(sql, psprintf("%d", s));
+					/* No typmod: DuckDB keeps the text, whose scale is the value's own. */
+					return dexpr(psprintf("CAST(%s AS DECIMAL(38,18))", sql), scale_of_text(sql));
 				}
 				return dexpr(sql, NULL);
 			}
@@ -2120,9 +2123,9 @@ duckpg_scan_column(Oid type, int32 typmod, const char *col)
 	Oid			base = getBaseTypeAndTypmod(type, &typmod);
 	char	   *sql;
 
-	/* numeric without a typmod is DECIMAL(38,18): drop the zeros DuckDB pads it with. */
+	/* numeric without a typmod is kept as its text. */
 	if (base == NUMERICOID && typmod_scale(typmod) < 0)
-		return psprintf("regexp_replace(regexp_replace(CAST(%s AS VARCHAR), '0+$', ''), '\\.$', '')", col);
+		return psprintf("CAST(%s AS VARCHAR)", col);
 	sql = output_conversion(base, col);
 	/* The worker reads values as text, which DuckDB gives only for some types (not interval or uuid). */
 	return sql == col ? psprintf("CAST(%s AS VARCHAR)", col) : sql;
