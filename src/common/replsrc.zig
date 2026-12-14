@@ -19,6 +19,9 @@ pub const Send = *const fn (fd: c_int, kind: u8, payload: []const u8) bool;
 pub const status_ok: u8 = 0;
 /// The position asked for is no longer in the log (or belongs to another history).
 pub const status_need_snapshot: u8 = 1;
+/// A relay that has not received the reader's position yet (its history agrees with the reader):
+/// the reader waits for it. Different from need_snapshot, which means the histories diverged.
+pub const status_not_received: u8 = 2;
 
 // ---------------------------------------------------------------- replica progress
 
@@ -358,10 +361,17 @@ fn logRead(fd: c_int, src: Source, payload: []const u8, a: std.mem.Allocator, se
         };
         break :blk historyAllows(src.history, epoch, from);
     };
-    if (!allowed) return needSnapshot(fd, &out, log, send);
+    if (!allowed) {
+        // A relay that does not know the reader's epoch yet may still get it: wait. Otherwise the
+        // reader's records past the fork are not in this history: a new snapshot.
+        if (src.relay and epoch > src.history.current()) return notReceived(fd, &out, log, send);
+        return needSnapshot(fd, &out, log, send);
+    }
     var have = log.flushedPos();
     if (from > have) {
-        // The replica has more than this primary: they took different paths.
+        // A relay whose history includes the reader's epoch has not received this far yet. A
+        // primary with more than the reader's position has taken another path: a new snapshot.
+        if (src.relay) return notReceived(fd, &out, log, send);
         return needSnapshot(fd, &out, log, send);
     }
     if (from == have and wait_ms > 0) have = log.waitFlushed(from, @min(wait_ms, 30_000));
@@ -371,6 +381,13 @@ fn logRead(fd: c_int, src: Source, payload: []const u8, a: std.mem.Allocator, se
     };
     out.items[0] = status_ok;
     std.mem.writeInt(u64, out.items[1..9], have, .little);
+    return send(fd, 'B', out.items);
+}
+
+fn notReceived(fd: c_int, out: *std.ArrayList(u8), log: *dlog.Log, send: Send) bool {
+    out.items.len = 9;
+    out.items[0] = status_not_received;
+    std.mem.writeInt(u64, out.items[1..9], log.flushedPos(), .little);
     return send(fd, 'B', out.items);
 }
 

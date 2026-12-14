@@ -879,7 +879,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         const status = buf.items[0];
         const primary_flushed = std.mem.readInt(u64, buf.items[1..9], .little);
         setStatus("primary_flushed", primary_flushed);
-        if (status == replsrc.status_need_snapshot and g_log_from_relay and log.end > primary_flushed) {
+        if (status == replsrc.status_not_received) {
             // A relay that has not received this far yet: wait for it, do not copy a new snapshot.
             if (!relay_wait_logged) {
                 std.debug.print("duck: the relay has not received position {d} yet (it has up to {d}); waiting\n", .{ log.end, primary_flushed });
