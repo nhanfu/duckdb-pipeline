@@ -36,6 +36,18 @@ fn sym(t: sqllex.Tok, s: []const u8) bool {
 /// Sorts one SQL statement into read, write or transaction control. Anything that is not
 /// clearly a read counts as a write, so it is logged and replayed.
 pub fn classify(sql: []const u8) Class {
+    return classifyAs(sql, true);
+}
+
+/// True when the statement changes no data and no catalog: a read, or a read that only takes
+/// sequence values (SELECT nextval('s')). DuckDB writes a sequence's counter to its WAL only
+/// when a transaction that changed something used it, so a transaction made of such
+/// statements leaves the counter in memory only.
+pub fn pureRead(sql: []const u8) bool {
+    return classifyAs(sql, false) == .read;
+}
+
+fn classifyAs(sql: []const u8, seq_writes: bool) Class {
     var lx: sqllex.Lexer = .{ .sql = sql };
     var first: ?sqllex.Tok = null;
     var second: ?sqllex.Tok = null;
@@ -62,8 +74,9 @@ pub fn classify(sql: []const u8) Class {
         return .read;
     }
     const reads = [_][]const u8{ "SELECT", "FROM", "VALUES", "TABLE", "SHOW", "DESCRIBE", "SUMMARIZE" };
-    for (reads) |r| if (sqllex.kw(f, r)) return if (seq_fn) .write else .read;
-    if (sqllex.kw(f, "WITH")) return if (writes or seq_fn) .write else .read;
+    const seq = seq_fn and seq_writes;
+    for (reads) |r| if (sqllex.kw(f, r)) return if (seq) .write else .read;
+    if (sqllex.kw(f, "WITH")) return if (writes or seq) .write else .read;
     return .write;
 }
 
@@ -149,6 +162,15 @@ test "classify" {
     try T.expectEqual(Class.write, classify("CREATE TABLE t(a int)"));
     try T.expectEqual(Class.write, classify("PRAGMA foo"));
     try T.expectEqual(Class.read, classify("SELECT 'insert into x'"));
+}
+
+test "pureRead" {
+    const T = std.testing;
+    try T.expect(pureRead("SELECT nextval('s')"));
+    try T.expect(pureRead("WITH x AS (SELECT nextval('s') AS v) SELECT v FROM x"));
+    try T.expect(!pureRead("INSERT INTO t VALUES (nextval('s'))"));
+    try T.expect(!pureRead("COMMENT ON SEQUENCE s IS NULL"));
+    try T.expect(!pureRead("BEGIN"));
 }
 
 test "nondeterministic" {

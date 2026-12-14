@@ -41,6 +41,23 @@ pub const Kind = enum(u8) {
 
 pub const flag_intent: u8 = 1;
 pub const flag_error: u8 = 2;
+/// The request moved a sequence (a frame), or the transaction it ends had moved one (an
+/// abort). DuckDB keeps such a counter in memory until a commit that changed data writes it to
+/// its WAL, so a crash before the next commit loses it on the primary but not on a replica.
+pub const flag_seq: u8 = 4;
+
+/// Whether records since the last commit moved a sequence: true from a record with flag_seq
+/// until a commit, an in-doubt, a restart or an epoch record.
+fn seqAfter(open: bool, h: Header) bool {
+    return switch (h.kind) {
+        .commit, .in_doubt, .restart, .epoch => false,
+        else => open or (h.flags & flag_seq != 0),
+    };
+}
+
+fn endsSeqRun(k: Kind) bool {
+    return k == .commit or k == .in_doubt or k == .restart or k == .epoch;
+}
 
 pub const Header = struct {
     kind: Kind,
@@ -210,6 +227,11 @@ pub const Tail = struct {
     last_gen: u32 = 0,
     /// Bytes cut from a torn tail.
     truncated: u64 = 0,
+    /// A sequence moved after the last commit (see flag_seq).
+    seq_open: bool = false,
+    /// The scanned segment held a record that ends a run of moved sequences, so seq_open does
+    /// not depend on earlier segments.
+    seq_known: bool = false,
 };
 
 /// One log directory: append, fsync, read whole records. Safe to share between threads.
@@ -252,8 +274,38 @@ pub const Log = struct {
             try self.newSegment(start_if_empty);
             self.end = start_if_empty;
         }
+        // A transaction that moved a sequence can start in an earlier segment.
+        var i = self.segs.items.len;
+        while (!self.tail.seq_open and !self.tail.seq_known and i > 1) {
+            i -= 1;
+            const r = try self.seqScan(self.segs.items[i - 1]);
+            self.tail.seq_open = r.open;
+            self.tail.seq_known = r.known;
+        }
         self.flushed = self.end;
         return self;
+    }
+
+    /// Reads one whole segment for seq_open/seq_known (as at its end).
+    fn seqScan(self: *Log, start: u64) !struct { open: bool, known: bool } {
+        var nb: [1100]u8 = undefined;
+        const fd = c.open(segName(&nb, self.dir, start).ptr, c.O_RDONLY);
+        if (fd < 0) return error.LogOpen;
+        defer _ = c.close(fd);
+        const size = fileSize(fd);
+        const buf = try gpa.alloc(u8, @intCast(size));
+        defer gpa.free(buf);
+        if (size > 0 and !preadAll(fd, buf, 0)) return error.LogRead;
+        var off: usize = 0;
+        var moved = false;
+        var known = false;
+        while (off < buf.len) {
+            const rec = decodeRecord(buf[off..], start + off, self.key, &self.scratch, gpa) orelse break;
+            moved = seqAfter(moved, rec.h);
+            if (endsSeqRun(rec.h.kind)) known = true;
+            off += @intCast(rec.h.size());
+        }
+        return .{ .open = moved, .known = known };
     }
 
     /// Scans one segment, cuts a torn tail, opens it for appending. False when it holds no record.
@@ -276,6 +328,8 @@ pub const Log = struct {
             tail.last_kind = rec.h.kind;
             tail.last_flags = rec.h.flags;
             tail.last_gen = rec.h.gen;
+            tail.seq_open = seqAfter(tail.seq_open, rec.h);
+            if (endsSeqRun(rec.h.kind)) tail.seq_known = true;
             off += @intCast(rec.h.size());
         }
         if (off == 0) {

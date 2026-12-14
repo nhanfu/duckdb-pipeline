@@ -91,6 +91,12 @@ pub fn openPrimary(db_path: []const u8, key_hex: []const u8) bool {
         std.mem.writeInt(u64, pl[8..16], log.end, .little);
         _ = log.append(.epoch, 0, 0, 0, &pl) catch return refuse("cannot write to the duck log");
         std.debug.print("duck: promoted: epoch {d} starts at log position {d}\n", .{ new_epoch, g_history.items.items[g_history.items.items.len - 1][1] });
+    } else if (log.tail.seq_open) {
+        // A sequence moved after the last commit, and the crash lost that move on this server
+        // (DuckDB had it in memory only) but not on replicas that replayed it: they must copy a
+        // new snapshot, or later nextval() calls would give them other values.
+        std.debug.print("duck: a sequence moved after the last commit before the crash; replicas will copy a new snapshot\n", .{});
+        _ = log.append(.in_doubt, 0, 0, 0, "") catch return refuse("cannot write to the duck log");
     } else if (log.tail.last_kind) |k| if (k == .frame) {
         // A crash left a transaction open. If its commit was under way the primary cannot know
         // whether DuckDB kept it, so replicas must copy a new snapshot.

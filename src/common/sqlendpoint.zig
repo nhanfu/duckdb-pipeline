@@ -36,6 +36,11 @@ const Session = struct {
     wtxn: bool = false,
     auto: bool = false,
     cap_fd: c_int = -1,
+    /// Sequence counters when the logged transaction began and after its last request (see
+    /// seqState), and whether one of its requests changed data or the catalog.
+    seq_begin: ?[]u8 = null,
+    seq_last: ?[]u8 = null,
+    wrote: bool = false,
 
     fn dropCopy(self: *Session) void {
         if (self.copy) |cp| handlers.copyAbort(cp);
@@ -341,6 +346,7 @@ fn clientMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
             var r: c.duckdb_result = undefined;
             _ = c.duckdb_query(sess.conn, "ROLLBACK", &r);
             c.duckdb_destroy_result(&r);
+            sess.in_txn = false;
         }
         endLoggedSession(&sess);
         c.duckdb_disconnect(&sess.conn);
@@ -527,7 +533,262 @@ fn logRecordAt(sess: *Session, kind: dlog.Kind, flags: u8, req: u8, payload: []c
 
 fn logFrame(sess: *Session, req: u8, cap: Captured, payload: []const u8, a: std.mem.Allocator) bool {
     const p = wlog.framePayload(a, cap.tag, payload) catch return false;
-    return logRecord(sess, .frame, if (cap.err) dlog.flag_error else 0, req, p);
+    var flags: u8 = if (cap.err) dlog.flag_error else 0;
+    if (sess.wtxn) {
+        if (seqMovedByLast(sess)) flags |= dlog.flag_seq;
+        if (!cap.err and changesData(req, payload)) sess.wrote = true;
+    }
+    return logRecord(sess, .frame, flags, req, p);
+}
+
+// ------------------------------------------------------------------ sequences
+//
+// DuckDB keeps a sequence's counter in memory and writes it to its WAL only when a transaction
+// that changed data or the catalog commits after using the sequence. A nextval() in a
+// transaction that rolls back, or in one that only reads (SELECT nextval('s')), moves the
+// counter in memory only: a crash loses that move. A replica that replays the log moves its
+// counter the same way, but loses the move on its own crashes, not on the primary's, and later
+// nextval() calls then give other values on the two servers with no error.
+//
+// So the endpoint keeps every moved counter on disk at the end of each logged transaction:
+// a transaction that only read gets a COMMENT ON SEQUENCE (with the comment it has) before its
+// COMMIT, which makes it a writing transaction; a transaction that rolled back is followed by
+// one that takes one more value from each moved sequence and comments it the same way. Both are
+// logged, so replicas do the same. Frames that moved a sequence carry dlog.flag_seq, so a
+// primary that crashes before that commit tells its replicas to copy a new snapshot.
+
+/// The counters of the database's own sequences, one "schema\tname\tvalue" line each, or null
+/// when DuckDB cannot say (for example in a transaction that a failed statement aborted).
+fn seqState(conn: c.duckdb_connection) ?[]u8 {
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    const q = "SELECT schema_name, sequence_name, last_value FROM duckdb_sequences() WHERE NOT temporary AND database_name = current_database() ORDER BY 1, 2";
+    if (c.duckdb_query(conn, q, &r) != c.DuckDBSuccess) return null;
+    var out: std.ArrayList(u8) = .empty;
+    const rows: usize = @intCast(c.duckdb_row_count(&r));
+    var i: usize = 0;
+    while (i < rows) : (i += 1) {
+        for (0..3) |col| {
+            const v = c.duckdb_value_varchar(&r, col, i);
+            if (v != null) {
+                defer c.duckdb_free(v);
+                out.appendSlice(gpa, std.mem.span(v)) catch {
+                    out.deinit(gpa);
+                    return null;
+                };
+            }
+            out.append(gpa, if (col == 2) '\n' else '\t') catch {
+                out.deinit(gpa);
+                return null;
+            };
+        }
+    }
+    return out.toOwnedSlice(gpa) catch null;
+}
+
+fn freeSeq(v: *?[]u8) void {
+    if (v.*) |b| gpa.free(b);
+    v.* = null;
+}
+
+fn seqEql(x: ?[]const u8, y: ?[]const u8) bool {
+    const p = x orelse return false;
+    const q = y orelse return false;
+    return std.mem.eql(u8, p, q);
+}
+
+/// Called when a logged transaction begins.
+fn seqBegin(sess: *Session) void {
+    freeSeq(&sess.seq_begin);
+    freeSeq(&sess.seq_last);
+    sess.seq_begin = seqState(sess.conn);
+    if (sess.seq_begin) |b| sess.seq_last = gpa.dupe(u8, b) catch null;
+    sess.wrote = false;
+}
+
+fn seqEnd(sess: *Session) void {
+    freeSeq(&sess.seq_begin);
+    freeSeq(&sess.seq_last);
+    sess.wrote = false;
+}
+
+/// Whether the request that just ran moved a sequence. When DuckDB cannot say (an aborted
+/// transaction), a database with sequences counts as moved.
+fn seqMovedByLast(sess: *Session) bool {
+    const now = seqState(sess.conn) orelse return sess.seq_begin == null or sess.seq_begin.?.len > 0;
+    defer {
+        freeSeq(&sess.seq_last);
+        sess.seq_last = now;
+    }
+    if (sess.seq_last == null) return now.len > 0;
+    return !std.mem.eql(u8, sess.seq_last.?, now);
+}
+
+/// Whether a logged request changes data or the catalog, so that DuckDB writes the counters
+/// of the sequences its transaction used when it commits.
+fn changesData(req: u8, payload: []const u8) bool {
+    if (req != 'Q') return true;
+    const sql = handlers.splitDesc(payload).rest;
+    return switch (replog.classify(sql)) {
+        .begin, .commit, .rollback => false,
+        else => !replog.pureRead(sql),
+    };
+}
+
+const SeqName = struct { schema: []const u8, name: []const u8 };
+
+/// The sequences whose counter differs in `now` from `before`.
+fn movedSequences(before: ?[]const u8, now: []const u8, a: std.mem.Allocator) []SeqName {
+    var out: std.ArrayList(SeqName) = .empty;
+    var it = std.mem.splitScalar(u8, now, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        var unchanged = false;
+        if (before) |b| {
+            var bt = std.mem.splitScalar(u8, b, '\n');
+            while (bt.next()) |bl| if (std.mem.eql(u8, bl, line)) {
+                unchanged = true;
+                break;
+            };
+        }
+        if (unchanged) continue;
+        var f = std.mem.splitScalar(u8, line, '\t');
+        const schema = f.next() orelse continue;
+        const name = f.next() orelse continue;
+        out.append(a, .{ .schema = schema, .name = name }) catch break;
+    }
+    return out.items;
+}
+
+fn quoteIdent(out: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8) !void {
+    try out.append(a, '"');
+    for (s) |ch| {
+        if (ch == '"') try out.append(a, '"');
+        try out.append(a, ch);
+    }
+    try out.append(a, '"');
+}
+
+fn quoteLiteral(out: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8) !void {
+    try out.append(a, '\'');
+    for (s) |ch| {
+        if (ch == '\'') try out.append(a, '\'');
+        try out.append(a, ch);
+    }
+    try out.append(a, '\'');
+}
+
+/// COMMENT ON SEQUENCE with the comment the sequence already has: changes nothing, but makes
+/// the transaction one that writes the counters of the sequences it used.
+fn keepCommentSql(conn: c.duckdb_connection, sq: SeqName, a: std.mem.Allocator) ?[]const u8 {
+    var q: std.ArrayList(u8) = .empty;
+    q.appendSlice(a, "SELECT comment FROM duckdb_sequences() WHERE NOT temporary AND database_name = current_database() AND schema_name = ") catch return null;
+    quoteLiteral(&q, a, sq.schema) catch return null;
+    q.appendSlice(a, " AND sequence_name = ") catch return null;
+    quoteLiteral(&q, a, sq.name) catch return null;
+    q.append(a, 0) catch return null;
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_query(conn, @ptrCast(q.items.ptr), &r) != c.DuckDBSuccess) return null;
+    if (c.duckdb_row_count(&r) != 1) return null;
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, "COMMENT ON SEQUENCE ") catch return null;
+    quoteIdent(&out, a, sq.schema) catch return null;
+    out.append(a, '.') catch return null;
+    quoteIdent(&out, a, sq.name) catch return null;
+    out.appendSlice(a, " IS ") catch return null;
+    const v = c.duckdb_value_varchar(&r, 0, 0);
+    if (v == null) {
+        out.appendSlice(a, "NULL") catch return null;
+    } else {
+        defer c.duckdb_free(v);
+        quoteLiteral(&out, a, std.mem.span(v)) catch return null;
+    }
+    return out.items;
+}
+
+fn nextvalSql(sq: SeqName, a: std.mem.Allocator) ?[]const u8 {
+    var name: std.ArrayList(u8) = .empty;
+    quoteIdent(&name, a, sq.schema) catch return null;
+    name.append(a, '.') catch return null;
+    quoteIdent(&name, a, sq.name) catch return null;
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, "SELECT nextval(") catch return null;
+    quoteLiteral(&out, a, name.items) catch return null;
+    out.append(a, ')') catch return null;
+    return out.items;
+}
+
+/// Runs and logs one statement the endpoint adds to the open logged transaction.
+fn runAdded(sess: *Session, sql: []const u8, a: std.mem.Allocator) ?bool {
+    const cap = runCaptured(sess, 'Q', sql, a) orelse return null;
+    if (!logFrame(sess, 'Q', cap, sql, a)) return null;
+    if (cap.err) std.debug.print("duck: cannot keep a sequence counter on disk ({s})\n", .{sql});
+    return !cap.err;
+}
+
+/// Before the COMMIT of a transaction that only read: comment every sequence it moved, so the
+/// commit writes their counters. False when the log cannot be written.
+fn keepSequencesBeforeCommit(sess: *Session, a: std.mem.Allocator) bool {
+    if (sess.wrote) return true;
+    const now = seqState(sess.conn) orelse return true;
+    defer gpa.free(now);
+    if (seqEql(sess.seq_begin, now)) return true;
+    for (movedSequences(sess.seq_begin, now, a)) |sq| {
+        const sql = keepCommentSql(sess.conn, sq, a) orelse continue;
+        const ok = runAdded(sess, sql, a) orelse return false;
+        if (!ok) break;
+    }
+    return true;
+}
+
+/// After a logged transaction rolled back (in DuckDB and in the log), while the session still
+/// holds the write lock: when the transaction moved sequences, a logged transaction that
+/// takes one more value from each and comments it, so the counters are on disk. Releases the
+/// write lock. False when the log cannot be written.
+fn keepSequencesAfterRollback(sess: *Session, moved: []const SeqName, a: std.mem.Allocator) bool {
+    if (moved.len == 0) {
+        releaseTxn(sess);
+        return true;
+    }
+    // The lock is still held; open the next logged transaction under it.
+    sess.wtxn = false;
+    const b = beginLogged(sess, "BEGIN", true, a) orelse return false;
+    if (b.err) {
+        releaseTxn(sess);
+        return true;
+    }
+    var ok = true;
+    for (moved) |sq| {
+        const sql = nextvalSql(sq, a) orelse continue;
+        ok = runAdded(sess, sql, a) orelse return false;
+        if (!ok) break;
+    }
+    if (ok) for (moved) |sq| {
+        const sql = keepCommentSql(sess.conn, sq, a) orelse continue;
+        ok = runAdded(sess, sql, a) orelse return false;
+        if (!ok) break;
+    };
+    if (!ok) {
+        // Give up: the counters stay in memory; the abort keeps flag_seq so a crash before the
+        // next commit makes replicas copy a new snapshot.
+        _ = runCaptured(sess, 'Q', "ROLLBACK", a) orelse return false;
+        if (!logRecord(sess, .abort, dlog.flag_seq, 0, "")) return false;
+        seqEnd(sess);
+        releaseTxn(sess);
+        return true;
+    }
+    const cc = commitLogged(sess, "COMMIT", a) orelse return false;
+    if (cc.err) std.debug.print("duck: cannot keep a sequence counter on disk: the commit failed\n", .{});
+    return true;
+}
+
+/// The sequences a logged transaction moved, read after its ROLLBACK (counters do not roll back).
+fn movedSinceBegin(sess: *Session, a: std.mem.Allocator) []const SeqName {
+    const now = seqState(sess.conn) orelse return &.{};
+    const moved = movedSequences(sess.seq_begin, a.dupe(u8, now) catch "", a);
+    gpa.free(now);
+    return moved;
 }
 
 fn lockFor(fd: c_int, sess: *Session) bool {
@@ -539,11 +800,13 @@ fn lockFor(fd: c_int, sess: *Session) bool {
 fn releaseTxn(sess: *Session) void {
     sess.wtxn = false;
     sess.auto = false;
+    seqEnd(sess);
     wlog.unlockWrites(sess.id);
 }
 
 /// Opens a logged transaction (the client's BEGIN, or one the endpoint opens around a write).
 fn beginLogged(sess: *Session, payload: []const u8, auto: bool, a: std.mem.Allocator) ?Captured {
+    seqBegin(sess);
     const cap = runCaptured(sess, 'Q', payload, a) orelse return null;
     if (cap.err) return cap;
     if (!logFrame(sess, 'Q', cap, payload, a)) return null;
@@ -556,6 +819,7 @@ fn beginLogged(sess: *Session, payload: []const u8, auto: bool, a: std.mem.Alloc
 /// runs, then marked committed, or in doubt when DuckDB refused it.
 fn commitLogged(sess: *Session, payload: []const u8, a: std.mem.Allocator) ?Captured {
     const log = wlog.g_log.?;
+    if (!keepSequencesBeforeCommit(sess, a)) return null;
     const p = wlog.framePayload(a, "", payload) catch return null;
     if (!logRecord(sess, .frame, dlog.flag_intent, 'Q', p)) return null;
     log.sync() catch return null;
@@ -580,8 +844,9 @@ fn commitLogged(sess: *Session, payload: []const u8, a: std.mem.Allocator) ?Capt
 
 fn rollbackLogged(sess: *Session, a: std.mem.Allocator) ?Captured {
     const cap = runCaptured(sess, 'Q', "ROLLBACK", a) orelse return null;
-    if (!logRecord(sess, .abort, 0, 0, "")) return null;
-    releaseTxn(sess);
+    const moved = movedSinceBegin(sess, a);
+    if (!logRecord(sess, .abort, if (moved.len > 0) dlog.flag_seq else 0, 0, "")) return null;
+    if (!keepSequencesAfterRollback(sess, moved, a)) return null;
     return cap;
 }
 
@@ -731,16 +996,25 @@ fn loggedRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: st
 /// ran ROLLBACK in DuckDB) and its session is closed in the log.
 fn endLoggedSession(sess: *Session) void {
     if (comptime os.windows) return;
-    if (sess.cap_fd >= 0) {
+    defer if (sess.cap_fd >= 0) {
         _ = c.close(sess.cap_fd);
         sess.cap_fd = -1;
-    }
+    };
+    defer seqEnd(sess);
     if (sess.id == 0 or wlog.g_log == null) return;
     if (sess.wtxn) {
-        _ = logRecord(sess, .abort, 0, 0, "");
-        releaseTxn(sess);
+        // Sequences the transaction moved are kept on disk by one more logged transaction.
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const moved = movedSinceBegin(sess, a);
+        if (logRecord(sess, .abort, if (moved.len > 0) dlog.flag_seq else 0, 0, "")) {
+            if (!keepSequencesAfterRollback(sess, moved, a)) releaseTxn(sess);
+        } else releaseTxn(sess);
     }
     _ = logRecord(sess, .close, 0, 0, "");
+    // A session that ends never keeps the write lock, whatever failed above.
+    wlog.unlockWrites(sess.id);
 }
 
 /// True when `sql` holds at most one statement: no `;` outside strings, quoted names and
