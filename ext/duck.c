@@ -812,8 +812,9 @@ static int duck_write_lock_timeout = 60000;
 static int duck_sync_replicas = 1;
 static int duck_sync_timeout = 10000;
 static char *duck_primary_conninfo = NULL;
+static char *duck_log_source_conninfo = NULL;
 
-extern void duck_repl_configure(int log, uint64 keep_mb, int lock_timeout_ms, int sync_replicas, int sync_timeout_ms, int standby, const char *primary_conninfo);
+extern void duck_repl_configure(int log, uint64 keep_mb, int lock_timeout_ms, int sync_replicas, int sync_timeout_ms, int standby, const char *primary_conninfo, const char *log_source_conninfo);
 
 /* On a hot standby the key table is read only: read the key, never create it. */
 static char *duck_load_key_readonly(const char *conninfo, bool *unreachable, bool quiet)
@@ -959,7 +960,7 @@ void duck_worker_main(Datum arg)
 	if (duck_log && !RecoveryInProgress())
 		duck_create_repl_functions(conninfo);
 	duck_repl_set_recovery_check(duck_in_recovery);
-	duck_repl_configure(duck_log ? 1 : 0, (uint64) duck_log_keep_size, duck_write_lock_timeout, duck_sync_replicas, duck_sync_timeout, RecoveryInProgress() ? 1 : 0, duck_primary_conninfo);
+	duck_repl_configure(duck_log ? 1 : 0, (uint64) duck_log_keep_size, duck_write_lock_timeout, duck_sync_replicas, duck_sync_timeout, RecoveryInProgress() ? 1 : 0, duck_primary_conninfo, duck_log_source_conninfo);
 	rc = duck_replicator_run(conninfo, slot, publication, tables, duck_partition_spec(d != NULL ? d->name : ""), duck_binding_spec(d != NULL ? d->name : ""), db_file, duck_group_rows, (d != NULL ? d->only : (duck_wtdo_on() && duck_conninfo_in_scope(conninfo))) ? 1 : 0, enc_key, tries > 0 ? 1 : 0, budget);
 	elog(LOG, "duck: replicator stopped, code %d", rc);
 	proc_exit(rc == 0 ? 0 : 1);
@@ -1015,6 +1016,7 @@ void _PG_init(void)
 	DefineCustomIntVariable("duck.write_lock_timeout", "How long a logged write transaction waits for the one before it to finish", NULL, &duck_write_lock_timeout, 60000, 0, INT_MAX, PGC_POSTMASTER, GUC_UNIT_MS, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.sync_replicas", "Replicas that must have a commit in their own log before the commit is answered (0: answer at once)", NULL, &duck_sync_replicas, 1, 0, 64, PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duck.sync_timeout", "How long a commit waits for duck.sync_replicas before it answers with a warning", NULL, &duck_sync_timeout, 10000, 0, INT_MAX, PGC_POSTMASTER, GUC_UNIT_MS, NULL, NULL, NULL);
+	DefineCustomStringVariable("duck.log_source_conninfo", "On a hot standby: libpq connection string to the node that serves the duck log (a relay); empty reads the log from the primary", NULL, &duck_log_source_conninfo, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
 	DefineCustomStringVariable("duck.primary_conninfo", "On a hot standby: libpq connection string to the primary, used to copy its duck log", NULL, &duck_primary_conninfo, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
 
 	duck_route_init();

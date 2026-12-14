@@ -189,6 +189,7 @@ fn noteEpoch(db_path: []const u8, epoch: u64, fork: u64) !void {
     if (h.current() >= epoch) return;
     try h.items.append(gpa, .{ epoch, fork });
     if (!h.save(hp)) return error.HistoryWrite;
+    replsrc.noteRelayEpoch(epoch, fork);
 }
 
 pub fn decodeEpoch(payload: []const u8) ?[2]u64 {
@@ -206,13 +207,21 @@ pub fn forgetState(db_path: []const u8) void {
 // ---------------------------------------------------------------- talking to the primary
 
 var g_primary_info: [:0]const u8 = "";
+var g_log_info: [:0]const u8 = "";
+var g_log_from_relay = false;
 
 /// duck.primary_conninfo, with the database of this worker's own connection when it names none
 /// (one setting serves every database on the server).
 pub fn setPrimaryInfo(local_conninfo: []const u8) void {
-    const base = replog.settings.primary_conninfo;
+    g_primary_info = withLocalDb(replog.settings.primary_conninfo, local_conninfo);
+    g_log_from_relay = replog.settings.log_source_conninfo.len > 0;
+    g_log_info = if (g_log_from_relay) withLocalDb(replog.settings.log_source_conninfo, local_conninfo) else g_primary_info;
+}
+
+/// base plus this worker's database name when base names none, and the application name.
+fn withLocalDb(base: []const u8, local_conninfo: []const u8) [:0]const u8 {
     var dbname: []const u8 = "";
-    const lz = gpa.dupeSentinel(u8, local_conninfo, 0) catch return;
+    const lz = gpa.dupeSentinel(u8, local_conninfo, 0) catch return "";
     defer gpa.free(lz);
     if (c.PQconninfoParse(lz.ptr, null)) |opts| {
         defer c.PQconninfoFree(opts);
@@ -222,10 +231,21 @@ pub fn setPrimaryInfo(local_conninfo: []const u8) void {
         }
     }
     const has_db = std.mem.indexOf(u8, base, "dbname") != null;
-    g_primary_info = if (has_db or dbname.len == 0)
+    return if (has_db or dbname.len == 0)
         std.fmt.allocPrintSentinel(gpa, "{s} application_name=duck_replica", .{base}, 0) catch ""
     else
         std.fmt.allocPrintSentinel(gpa, "{s} dbname='{s}' application_name=duck_replica", .{ base, dbname }, 0) catch "";
+}
+
+fn connectLog() ?*c.PGconn {
+    const info = g_log_info;
+    const conn = c.PQconnectdb(info.ptr) orelse return null;
+    if (c.PQstatus(conn) != c.CONNECTION_OK) {
+        std.debug.print("duck: replica cannot connect to its log source: {s}", .{std.mem.span(c.PQerrorMessage(conn))});
+        c.PQfinish(conn);
+        return null;
+    }
+    return conn;
 }
 
 fn connectPrimary() ?*c.PGconn {
@@ -652,6 +672,13 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         forgetState(db_path);
         return .resnapshot;
     }
+    {
+        const hp = try std.fmt.allocPrint(gpa, "{s}.repl/history", .{db_path});
+        defer gpa.free(hp);
+        replsrc.loadRelayHistory(dlog.History.load(hp));
+    }
+    replsrc.setRelayLog(log);
+    defer replsrc.setRelayLog(null);
     var ap: Applier = .{
         .log = log,
         .key = key,
@@ -740,7 +767,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
             return .promoted;
         }
         if (conn == null) {
-            conn = connectPrimary();
+            conn = connectLog();
             setStatus("connected", conn != null);
             if (conn == null) {
                 if (sleepOrStop(1000, should_stop)) return .stopped;
@@ -764,6 +791,11 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         const status = buf.items[0];
         const primary_flushed = std.mem.readInt(u64, buf.items[1..9], .little);
         setStatus("primary_flushed", primary_flushed);
+        if (status == replsrc.status_need_snapshot and g_log_from_relay and log.end > primary_flushed) {
+            // A relay that has not received this far yet: wait for it, do not copy a new snapshot.
+            if (sleepOrStop(200, should_stop)) return .stopped;
+            continue;
+        }
         if (status == replsrc.status_need_snapshot) {
             std.debug.print("duck: the primary no longer has the log from position {d} (it has up to {d}); copying a new snapshot\n", .{ log.end, primary_flushed });
             forgetState(db_path);

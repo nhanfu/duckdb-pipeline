@@ -18,6 +18,8 @@ pub const Settings = struct {
     standby: bool = false,
     /// libpq connection string to the primary (standby only).
     primary_conninfo: []const u8 = "",
+    /// libpq connection string of the node the standby reads the log from (a relay). Empty: the primary.
+    log_source_conninfo: []const u8 = "",
     /// Segment size of the log files.
     seg_size: u64 = 64 * 1024 * 1024,
 };

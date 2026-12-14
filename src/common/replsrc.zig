@@ -46,6 +46,7 @@ pub fn init() void {
     if (g_rinit) return;
     _ = c.pthread_mutex_init(&g_rmu, null);
     _ = c.pthread_cond_init(&g_rcv, null);
+    _ = c.pthread_mutex_init(&g_relay_mu, null);
     g_rinit = true;
 }
 
@@ -162,11 +163,41 @@ pub const Source = struct {
     log: *dlog.Log,
     history: *dlog.History,
     db_path: []const u8,
+    /// Guards `history` when it can change while requests run (a relay); null on the primary.
+    mu: ?*c.pthread_mutex_t = null,
+    relay: bool = false,
 };
 
+/// A replica that serves its own log to other replicas (relay). Set by the replicator while it
+/// replays; the history is the replica's copy of the primary's epoch history.
+pub var g_relay_log: ?*dlog.Log = null;
+pub var g_relay_history: dlog.History = .{};
+var g_relay_mu: c.pthread_mutex_t = undefined;
+
+pub fn setRelayLog(log: ?*dlog.Log) void {
+    _ = c.pthread_mutex_lock(&g_relay_mu);
+    defer _ = c.pthread_mutex_unlock(&g_relay_mu);
+    g_relay_log = log;
+}
+
+pub fn loadRelayHistory(h: dlog.History) void {
+    _ = c.pthread_mutex_lock(&g_relay_mu);
+    defer _ = c.pthread_mutex_unlock(&g_relay_mu);
+    g_relay_history = h;
+}
+
+pub fn noteRelayEpoch(epoch: u64, fork: u64) void {
+    _ = c.pthread_mutex_lock(&g_relay_mu);
+    defer _ = c.pthread_mutex_unlock(&g_relay_mu);
+    g_relay_history.items.append(gpa, .{ epoch, fork }) catch {};
+}
+
 pub fn source() ?Source {
-    const log = wlog.g_log orelse return null;
-    return .{ .log = log, .history = &wlog.g_history, .db_path = wlog.g_db_path };
+    if (wlog.g_log) |log| return .{ .log = log, .history = &wlog.g_history, .db_path = wlog.g_db_path };
+    _ = c.pthread_mutex_lock(&g_relay_mu);
+    const log = g_relay_log;
+    _ = c.pthread_mutex_unlock(&g_relay_mu);
+    return .{ .log = log orelse return null, .history = &g_relay_history, .db_path = "", .mu = &g_relay_mu, .relay = true };
 }
 
 /// True when a replica that applied this source's log in `epoch` up to `from` can go on reading
@@ -180,6 +211,7 @@ fn historyAllows(h: *const dlog.History, epoch: u64, from: u64) bool {
 pub fn handle(fd: c_int, conn: c.duckdb_connection, kind: u8, payload: []const u8, a: std.mem.Allocator, send: Send) bool {
     const src = source() orelse return send(fd, 'E', "duck.log is off on this server, or it is a replica; replicas copy from the primary");
     const log = src.log;
+    if (src.relay and kind != 'L') return send(fd, 'E', "this replica serves only the log; copy snapshots from the primary");
     return switch (kind) {
         'L' => logRead(fd, src, payload, a, send),
         'S' => snapshotBegin(fd, src, conn, a, send),
@@ -218,7 +250,14 @@ fn logRead(fd: c_int, src: Source, payload: []const u8, a: std.mem.Allocator, se
     noteAck(name, flushed, applied);
     var out: std.ArrayList(u8) = .empty;
     out.appendNTimes(a, 0, 9) catch return false;
-    if (!historyAllows(src.history, epoch, from)) return needSnapshot(fd, &out, log, send);
+    const allowed = blk: {
+        if (src.mu) |mu| _ = c.pthread_mutex_lock(mu);
+        defer if (src.mu) |mu| {
+            _ = c.pthread_mutex_unlock(mu);
+        };
+        break :blk historyAllows(src.history, epoch, from);
+    };
+    if (!allowed) return needSnapshot(fd, &out, log, send);
     var have = log.flushedPos();
     if (from > have) {
         // The replica has more than this primary: they took different paths.

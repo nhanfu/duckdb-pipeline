@@ -21,6 +21,7 @@ pub export fn duck_repl_configure(
     sync_timeout_ms: c_int,
     standby: c_int,
     primary_conninfo: ?[*:0]const u8,
+    log_source_conninfo: ?[*:0]const u8,
 ) void {
     replog.settings = .{
         .log = log != 0,
@@ -30,6 +31,7 @@ pub export fn duck_repl_configure(
         .sync_timeout_ms = @intCast(@max(sync_timeout_ms, 0)),
         .standby = standby != 0,
         .primary_conninfo = if (primary_conninfo) |p| std.heap.c_allocator.dupe(u8, span(p)) catch "" else "",
+        .log_source_conninfo = if (log_source_conninfo) |p| std.heap.c_allocator.dupe(u8, span(p)) catch "" else "",
     };
 }
 

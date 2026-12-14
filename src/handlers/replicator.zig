@@ -811,8 +811,8 @@ pub fn run(cfg: Config) !void {
         dblock.unlock();
     }
     partmanager.g_ctx = &repl.ctx;
+    if (!os.windows and replog.settings.log) replsrc.init();
     if (!os.windows and replog.settings.log and !standby) {
-        replsrc.init();
         wlog.g_db_path = cfg.db_path;
         replsrc.cleanSnapshots();
         if (!wlog.openPrimary(cfg.db_path, cfg.enc_key)) return fail("cannot open the duck log (duck.log = on)");
