@@ -1,0 +1,899 @@
+/*
+ * duck_compat: Postgres keeps the catalog, the protocol and the locks; the rows of every
+ * table of a managed database live in a DuckDB file of that database.
+ *
+ * This file holds what runs inside Postgres for the database lifecycle:
+ *   - the GUCs duckpg.databases, duckpg.data_dir and duckpg.memory_limit;
+ *   - a launcher that starts one worker for each managed database, stops the worker of a
+ *     database that was dropped and removes its files;
+ *   - the worker, which opens <data_dir>/<database oid>/db.duckdb and serves it on the SQL
+ *     endpoint <data_dir>/<database oid>/db.duckdb.sock (compat/zig/worker.zig);
+ *   - CREATE DATABASE ... TEMPLATE <managed database>, which copies the template's DuckDB file.
+ *
+ * Workers do not connect to their database, so DROP DATABASE and CREATE DATABASE ... TEMPLATE
+ * never wait for them.
+ */
+#include "postgres.h"
+#include "fmgr.h"
+#include "miscadmin.h"
+#include "access/genam.h"
+#include "access/heapam.h"
+#include "access/htup_details.h"
+#include "access/table.h"
+#include "access/tableam.h"
+#include "access/xact.h"
+#include "catalog/pg_database.h"
+#include "commands/dbcommands.h"
+#include "commands/defrem.h"
+#include "nodes/parsenodes.h"
+#include "pgstat.h"
+#include "port/pg_bswap.h"
+#include "postmaster/bgworker.h"
+#include "postmaster/interrupt.h"
+#include "storage/fd.h"
+#include "storage/ipc.h"
+#include "storage/latch.h"
+#include "storage/lwlock.h"
+#include "storage/pmsignal.h"
+#include "storage/proc.h"
+#include "storage/shmem.h"
+#include "tcop/utility.h"
+#include "utils/builtins.h"
+#include "utils/guc.h"
+#include "utils/memutils.h"
+#include "utils/snapmgr.h"
+#include "utils/timestamp.h"
+#include "utils/wait_event.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+PG_MODULE_MAGIC;
+
+PGDLLEXPORT void duckpg_launcher_main(Datum arg);
+PGDLLEXPORT void duckpg_worker_main(Datum arg);
+
+/* compat/zig/worker.zig */
+extern int duckpg_worker_run(const char *dir, const char *memory_limit, int (*should_stop)(void));
+
+static char *duckpg_databases = NULL;
+static char *duckpg_data_dir_setting = NULL;
+static char *duckpg_memory_limit = NULL;
+
+/* Seconds a database's worker waits after a failed start before the launcher tries again. */
+#define DUCKPG_RETRY_SECONDS 5
+/* An orphan directory (no database has its oid) is removed only when it is this old, so a
+ * CREATE DATABASE that has not committed yet keeps its copy. */
+#define DUCKPG_ORPHAN_SECONDS 600
+
+typedef struct DuckpgSlot
+{
+	Oid			dboid;
+	pid_t		pid;
+} DuckpgSlot;
+
+typedef struct DuckpgShared
+{
+	LWLock	   *lock;
+	pid_t		launcher_pid;
+	int			nslots;
+	DuckpgSlot	slots[FLEXIBLE_ARRAY_MEMBER];
+} DuckpgShared;
+
+static DuckpgShared *duckpg_shared = NULL;
+static shmem_request_hook_type prev_shmem_request_hook = NULL;
+static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
+static ProcessUtility_hook_type prev_ProcessUtility = NULL;
+
+static volatile sig_atomic_t duckpg_stop = 0;
+
+/* ---------------------------------------------------------------- settings and paths */
+
+static const char *
+duckpg_data_dir(void)
+{
+	static char buf[MAXPGPATH];
+
+	if (duckpg_data_dir_setting != NULL && duckpg_data_dir_setting[0] != '\0')
+		return duckpg_data_dir_setting;
+	snprintf(buf, sizeof buf, "%s/duckpg", DataDir);
+	return buf;
+}
+
+static void
+duckpg_db_dir(Oid dboid, char *out, size_t n)
+{
+	snprintf(out, n, "%s/%u", duckpg_data_dir(), dboid);
+}
+
+/*
+ * True when duck_compat keeps the rows of database `name` in DuckDB: every database but
+ * postgres, template0 and template1 when duckpg.databases is '*', or the databases it lists
+ * (comma separated).
+ */
+static bool
+duckpg_managed(const char *name)
+{
+	const char *p;
+	size_t		len = strlen(name);
+
+	if (strcmp(name, "postgres") == 0 || strcmp(name, "template0") == 0 || strcmp(name, "template1") == 0)
+		return false;
+	if (duckpg_databases == NULL)
+		return false;
+	p = duckpg_databases;
+	for (;;)
+	{
+		const char *end;
+		const char *a;
+		const char *b;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		end = strchr(p, ',');
+		if (end == NULL)
+			end = p + strlen(p);
+		a = p;
+		b = end;
+		while (b > a && (b[-1] == ' ' || b[-1] == '\t'))
+			b--;
+		if (b - a == 1 && *a == '*')
+			return true;
+		if ((size_t) (b - a) == len && strncmp(a, name, len) == 0)
+			return true;
+		if (*end == '\0')
+			return false;
+		p = end + 1;
+	}
+}
+
+static bool
+duckpg_check_databases(char **newval, void **extra, GucSource source)
+{
+	const char *p;
+
+	for (p = *newval; *p; p++)
+		if (*p == '"' || *p == '\'')
+		{
+			GUC_check_errdetail("List database names separated by commas, without quotes.");
+			return false;
+		}
+	return true;
+}
+
+static bool
+duckpg_mkdir(const char *path)
+{
+	if (mkdir(path, S_IRWXU) == 0 || errno == EEXIST)
+		return true;
+	ereport(LOG, (errcode_for_file_access(), errmsg("duckpg: cannot create directory \"%s\": %m", path)));
+	return false;
+}
+
+/* Removes a database directory and the files in it (DuckDB keeps a .tmp directory inside). */
+static void
+duckpg_remove_dir(const char *path)
+{
+	if (!rmtree(path, true))
+		ereport(LOG, (errmsg("duckpg: cannot remove \"%s\" completely", path)));
+}
+
+/* ---------------------------------------------------------------- shared memory */
+
+static Size
+duckpg_shmem_size(void)
+{
+	return add_size(offsetof(DuckpgShared, slots), mul_size(max_worker_processes, sizeof(DuckpgSlot)));
+}
+
+static void
+duckpg_shmem_request(void)
+{
+	if (prev_shmem_request_hook)
+		prev_shmem_request_hook();
+	RequestAddinShmemSpace(duckpg_shmem_size());
+	RequestNamedLWLockTranche("duckpg", 1);
+}
+
+static void
+duckpg_shmem_startup(void)
+{
+	bool		found;
+
+	if (prev_shmem_startup_hook)
+		prev_shmem_startup_hook();
+	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+	duckpg_shared = ShmemInitStruct("duckpg", duckpg_shmem_size(), &found);
+	if (!found)
+	{
+		memset(duckpg_shared, 0, duckpg_shmem_size());
+		duckpg_shared->lock = &(GetNamedLWLockTranche("duckpg"))->lock;
+		duckpg_shared->nslots = max_worker_processes;
+	}
+	LWLockRelease(AddinShmemInitLock);
+}
+
+static bool
+duckpg_pid_alive(pid_t pid)
+{
+	return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM);
+}
+
+/* The pid of the worker that serves `dboid`, or 0. */
+static pid_t
+duckpg_worker_pid(Oid dboid)
+{
+	pid_t		pid = 0;
+	int			i;
+
+	LWLockAcquire(duckpg_shared->lock, LW_SHARED);
+	for (i = 0; i < duckpg_shared->nslots; i++)
+		if (duckpg_shared->slots[i].dboid == dboid && duckpg_pid_alive(duckpg_shared->slots[i].pid))
+		{
+			pid = duckpg_shared->slots[i].pid;
+			break;
+		}
+	LWLockRelease(duckpg_shared->lock);
+	return pid;
+}
+
+/* ---------------------------------------------------------------- worker */
+
+static Oid	duckpg_my_dboid = InvalidOid;
+
+static void
+duckpg_on_term(SIGNAL_ARGS)
+{
+	int			save_errno = errno;
+
+	duckpg_stop = 1;
+	SetLatch(MyLatch);
+	errno = save_errno;
+}
+
+static int
+duckpg_should_stop(void)
+{
+	return duckpg_stop || !PostmasterIsAlive();
+}
+
+static void
+duckpg_release_slot(int code, Datum arg)
+{
+	int			i;
+
+	if (duckpg_shared == NULL)
+		return;
+	LWLockAcquire(duckpg_shared->lock, LW_EXCLUSIVE);
+	for (i = 0; i < duckpg_shared->nslots; i++)
+		if (duckpg_shared->slots[i].pid == MyProcPid)
+		{
+			duckpg_shared->slots[i].pid = 0;
+			duckpg_shared->slots[i].dboid = InvalidOid;
+		}
+	LWLockRelease(duckpg_shared->lock);
+}
+
+/* Takes a slot for `dboid`; false when another live worker already serves it. */
+static bool
+duckpg_claim_slot(Oid dboid)
+{
+	int			i;
+	int			free_slot = -1;
+
+	LWLockAcquire(duckpg_shared->lock, LW_EXCLUSIVE);
+	for (i = 0; i < duckpg_shared->nslots; i++)
+	{
+		DuckpgSlot *s = &duckpg_shared->slots[i];
+
+		if (s->dboid == dboid && s->pid != MyProcPid && duckpg_pid_alive(s->pid))
+		{
+			LWLockRelease(duckpg_shared->lock);
+			return false;
+		}
+		if (free_slot < 0 && (s->pid == 0 || !duckpg_pid_alive(s->pid)))
+			free_slot = i;
+	}
+	if (free_slot < 0)
+	{
+		LWLockRelease(duckpg_shared->lock);
+		return false;
+	}
+	duckpg_shared->slots[free_slot].dboid = dboid;
+	duckpg_shared->slots[free_slot].pid = MyProcPid;
+	LWLockRelease(duckpg_shared->lock);
+	return true;
+}
+
+void
+duckpg_worker_main(Datum arg)
+{
+	Oid			dboid = DatumGetObjectId(arg);
+	char		dir[MAXPGPATH];
+	int			rc;
+
+	duckpg_my_dboid = dboid;
+	pqsignal(SIGTERM, duckpg_on_term);
+	pqsignal(SIGHUP, SIG_IGN);
+	BackgroundWorkerUnblockSignals();
+
+	if (!duckpg_claim_slot(dboid))
+	{
+		ereport(LOG, (errmsg("duckpg: database %u already has a worker", dboid)));
+		proc_exit(0);
+	}
+	before_shmem_exit(duckpg_release_slot, (Datum) 0);
+
+	duckpg_db_dir(dboid, dir, sizeof dir);
+	if (!duckpg_mkdir(duckpg_data_dir()) || !duckpg_mkdir(dir))
+		proc_exit(1);
+	ereport(LOG, (errmsg("duckpg: serving database \"%s\" from %s/db.duckdb", MyBgworkerEntry->bgw_extra, dir)));
+	rc = duckpg_worker_run(dir, duckpg_memory_limit, duckpg_should_stop);
+	proc_exit(rc == 0 ? 0 : 1);
+}
+
+/* ---------------------------------------------------------------- launcher */
+
+typedef struct DuckpgDb
+{
+	Oid			oid;
+	char		name[NAMEDATALEN];
+} DuckpgDb;
+
+typedef struct DuckpgKnown
+{
+	Oid			oid;
+	TimestampTz last_start;
+	bool		live;			/* seen in pg_database at the last scan */
+} DuckpgKnown;
+
+static DuckpgKnown *known = NULL;
+static int	nknown = 0;
+static int	known_cap = 0;
+
+static DuckpgKnown *
+duckpg_known(Oid oid, bool add)
+{
+	int			i;
+
+	for (i = 0; i < nknown; i++)
+		if (known[i].oid == oid)
+			return &known[i];
+	if (!add)
+		return NULL;
+	if (nknown == known_cap)
+	{
+		known_cap = known_cap == 0 ? 16 : known_cap * 2;
+		known = known == NULL ? MemoryContextAlloc(TopMemoryContext, known_cap * sizeof(DuckpgKnown)) : repalloc(known, known_cap * sizeof(DuckpgKnown));
+	}
+	memset(&known[nknown], 0, sizeof(DuckpgKnown));
+	known[nknown].oid = oid;
+	return &known[nknown++];
+}
+
+/* The databases that allow connections and are not being dropped, copied into `ctx`. */
+static List *
+duckpg_list_databases(MemoryContext ctx)
+{
+	List	   *out = NIL;
+	Relation	rel;
+	TableScanDesc scan;
+	HeapTuple	tup;
+
+	StartTransactionCommand();
+	(void) GetTransactionSnapshot();
+	rel = table_open(DatabaseRelationId, AccessShareLock);
+	scan = table_beginscan_catalog(rel, 0, NULL);
+	while (HeapTupleIsValid(tup = heap_getnext(scan, ForwardScanDirection)))
+	{
+		Form_pg_database f = (Form_pg_database) GETSTRUCT(tup);
+		MemoryContext old;
+		DuckpgDb   *d;
+
+		if (database_is_invalid_form(f))
+			continue;
+		old = MemoryContextSwitchTo(ctx);
+		d = palloc(sizeof(DuckpgDb));
+		d->oid = f->oid;
+		strlcpy(d->name, NameStr(f->datname), NAMEDATALEN);
+		out = lappend(out, d);
+		MemoryContextSwitchTo(old);
+	}
+	table_endscan(scan);
+	table_close(rel, AccessShareLock);
+	CommitTransactionCommand();
+	return out;
+}
+
+static void
+duckpg_start_worker(const DuckpgDb *d)
+{
+	BackgroundWorker w;
+	BackgroundWorkerHandle *h;
+
+	memset(&w, 0, sizeof w);
+	snprintf(w.bgw_name, BGW_MAXLEN, "duckpg worker %s", d->name);
+	snprintf(w.bgw_type, BGW_MAXLEN, "duckpg worker");
+	w.bgw_flags = BGWORKER_SHMEM_ACCESS;
+	w.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	w.bgw_restart_time = BGW_NEVER_RESTART;
+	snprintf(w.bgw_library_name, BGW_MAXLEN, "duck_compat");
+	snprintf(w.bgw_function_name, BGW_MAXLEN, "duckpg_worker_main");
+	w.bgw_main_arg = ObjectIdGetDatum(d->oid);
+	strlcpy(w.bgw_extra, d->name, BGW_EXTRALEN);
+	w.bgw_notify_pid = 0;
+	if (!RegisterDynamicBackgroundWorker(&w, &h))
+		ereport(WARNING, (errmsg("duckpg: cannot start a worker for database \"%s\"", d->name),
+						  errhint("Raise max_worker_processes: each database that duck_compat manages needs one worker.")));
+}
+
+/* Asks the worker of `dboid` to stop and waits up to 30 s for it to exit. */
+static void
+duckpg_stop_worker(Oid dboid)
+{
+	pid_t		pid = duckpg_worker_pid(dboid);
+	int			i;
+
+	if (pid == 0)
+		return;
+	kill(pid, SIGTERM);
+	for (i = 0; i < 300 && duckpg_worker_pid(dboid) != 0; i++)
+	{
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 100L, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+	}
+}
+
+static bool
+duckpg_listed(List *dbs, Oid oid)
+{
+	ListCell   *lc;
+
+	foreach(lc, dbs)
+		if (((DuckpgDb *) lfirst(lc))->oid == oid)
+			return true;
+	return false;
+}
+
+/* Directories under the data directory named by an oid that no database has. */
+static void
+duckpg_remove_orphans(List *dbs)
+{
+	DIR		   *d = AllocateDir(duckpg_data_dir());
+	struct dirent *de;
+	time_t		now = time(NULL);
+
+	if (d == NULL)
+		return;
+	while ((de = ReadDir(d, duckpg_data_dir())) != NULL)
+	{
+		char		path[MAXPGPATH];
+		struct stat st;
+		char	   *end;
+		unsigned long v;
+		bool		copy = strncmp(de->d_name, "copy-", 5) == 0;
+
+		if (de->d_name[0] == '.')
+			continue;
+		v = strtoul(de->d_name, &end, 10);
+		if (!copy && (*end != '\0' || end == de->d_name))
+			continue;
+		if (!copy && duckpg_listed(dbs, (Oid) v))
+			continue;
+		snprintf(path, sizeof path, "%s/%s", duckpg_data_dir(), de->d_name);
+		if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode) || now - st.st_mtime < DUCKPG_ORPHAN_SECONDS)
+			continue;
+		if (!copy && duckpg_worker_pid((Oid) v) != 0)
+			continue;
+		ereport(LOG, (errmsg("duckpg: removing \"%s\", which belongs to no database", path)));
+		duckpg_remove_dir(path);
+	}
+	FreeDir(d);
+}
+
+static void
+duckpg_launcher_scan(MemoryContext ctx, bool first)
+{
+	List	   *dbs = duckpg_list_databases(ctx);
+	ListCell   *lc;
+	int			i;
+	TimestampTz now = GetCurrentTimestamp();
+
+	for (i = 0; i < nknown; i++)
+		known[i].live = false;
+	foreach(lc, dbs)
+	{
+		DuckpgDb   *d = lfirst(lc);
+		DuckpgKnown *k = duckpg_known(d->oid, true);
+
+		k->live = true;
+		if (!duckpg_managed(d->name))
+		{
+			if (duckpg_worker_pid(d->oid) != 0)
+			{
+				ereport(LOG, (errmsg("duckpg: database \"%s\" is no longer in duckpg.databases; stopping its worker", d->name)));
+				duckpg_stop_worker(d->oid);
+			}
+			continue;
+		}
+		if (duckpg_worker_pid(d->oid) != 0)
+			continue;
+		if (k->last_start != 0 && !TimestampDifferenceExceeds(k->last_start, now, DUCKPG_RETRY_SECONDS * 1000))
+			continue;
+		k->last_start = now;
+		duckpg_start_worker(d);
+	}
+	/* A database seen before and gone now was dropped: stop its worker and remove its files. */
+	for (i = 0; i < nknown;)
+	{
+		char		dir[MAXPGPATH];
+
+		if (known[i].live)
+		{
+			i++;
+			continue;
+		}
+		duckpg_stop_worker(known[i].oid);
+		duckpg_db_dir(known[i].oid, dir, sizeof dir);
+		if (access(dir, F_OK) == 0)
+		{
+			ereport(LOG, (errmsg("duckpg: database %u was dropped; removing \"%s\"", known[i].oid, dir)));
+			duckpg_remove_dir(dir);
+		}
+		known[i] = known[--nknown];
+	}
+	if (first)
+		duckpg_remove_orphans(dbs);
+	MemoryContextReset(ctx);
+}
+
+void
+duckpg_launcher_main(Datum arg)
+{
+	MemoryContext ctx;
+	bool		first = true;
+
+	pqsignal(SIGHUP, SignalHandlerForConfigReload);
+	pqsignal(SIGTERM, die);
+	BackgroundWorkerUnblockSignals();
+	BackgroundWorkerInitializeConnection(NULL, NULL, 0);
+	pgstat_report_appname("duckpg launcher");
+
+	LWLockAcquire(duckpg_shared->lock, LW_EXCLUSIVE);
+	duckpg_shared->launcher_pid = MyProcPid;
+	LWLockRelease(duckpg_shared->lock);
+
+	(void) duckpg_mkdir(duckpg_data_dir());
+	ctx = AllocSetContextCreate(TopMemoryContext, "duckpg launcher", ALLOCSET_DEFAULT_SIZES);
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (ConfigReloadPending)
+		{
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
+		}
+		duckpg_launcher_scan(ctx, first);
+		first = false;
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 1000L, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+	}
+}
+
+/* Wakes the launcher so it notices a new or dropped database without waiting a second. */
+static void
+duckpg_wake_launcher(void)
+{
+	pid_t		pid;
+
+	if (duckpg_shared == NULL)
+		return;
+	LWLockAcquire(duckpg_shared->lock, LW_SHARED);
+	pid = duckpg_shared->launcher_pid;
+	LWLockRelease(duckpg_shared->lock);
+	if (duckpg_pid_alive(pid))
+		kill(pid, SIGUSR1);
+}
+
+/* ---------------------------------------------------------------- endpoint client */
+
+static bool
+duckpg_io(int fd, char *buf, size_t n, bool write_side)
+{
+	size_t		off = 0;
+
+	while (off < n)
+	{
+		ssize_t		r = write_side ? write(fd, buf + off, n - off) : read(fd, buf + off, n - off);
+
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r <= 0)
+			return false;
+		off += (size_t) r;
+	}
+	return true;
+}
+
+static bool
+duckpg_send(int fd, char kind, const char *payload)
+{
+	size_t		len = strlen(payload);
+	char		hdr[5];
+	uint32		be = pg_hton32((uint32) len);
+
+	hdr[0] = kind;
+	memcpy(hdr + 1, &be, 4);
+	return duckpg_io(fd, hdr, 5, true) && duckpg_io(fd, (char *) payload, len, true);
+}
+
+/* Reads one frame; the payload (NUL terminated) is palloc'd. */
+static bool
+duckpg_recv(int fd, char *kind, char **payload)
+{
+	char		hdr[5];
+	uint32		be;
+	uint32		len;
+
+	if (!duckpg_io(fd, hdr, 5, false))
+		return false;
+	memcpy(&be, hdr + 1, 4);
+	len = pg_ntoh32(be);
+	if (len > 64 * 1024 * 1024)
+		return false;
+	*kind = hdr[0];
+	*payload = palloc(len + 1);
+	if (!duckpg_io(fd, *payload, len, false))
+		return false;
+	(*payload)[len] = '\0';
+	return true;
+}
+
+/*
+ * Runs `sql` on the endpoint of `dboid`. Returns 1 when it ran, 0 when no worker answers
+ * at the socket, and raises an error when the statement fails.
+ */
+static int
+duckpg_endpoint_exec(Oid dboid, const char *sql)
+{
+	char		dir[MAXPGPATH];
+	struct sockaddr_un addr;
+	struct timeval tv = {60, 0};
+	int			fd;
+	char		kind;
+	char	   *payload;
+
+	duckpg_db_dir(dboid, dir, sizeof dir);
+	memset(&addr, 0, sizeof addr);
+	addr.sun_family = AF_UNIX;
+	if (snprintf(addr.sun_path, sizeof addr.sun_path, "%s/db.duckdb.sock", dir) >= (int) sizeof addr.sun_path)
+		ereport(ERROR, (errmsg("duckpg: the socket path under \"%s\" is too long", dir)));
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		ereport(ERROR, (errcode_for_socket_access(), errmsg("duckpg: cannot create a socket: %m")));
+	if (connect(fd, (struct sockaddr *) &addr, sizeof addr) != 0)
+	{
+		close(fd);
+		return 0;
+	}
+	(void) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	if (!duckpg_recv(fd, &kind, &payload) || kind != 'O' || !duckpg_send(fd, 'Q', sql))
+	{
+		close(fd);
+		ereport(ERROR, (errmsg("duckpg: the worker of database %u did not answer", dboid)));
+	}
+	for (;;)
+	{
+		if (!duckpg_recv(fd, &kind, &payload))
+		{
+			close(fd);
+			ereport(ERROR, (errmsg("duckpg: the worker of database %u closed the connection during \"%s\"", dboid, sql)));
+		}
+		if (kind == 'C')
+			break;
+		if (kind == 'E')
+		{
+			close(fd);
+			ereport(ERROR, (errmsg("duckpg: \"%s\" failed in DuckDB: %s", sql, payload)));
+		}
+	}
+	(void) duckpg_send(fd, 'X', "");
+	close(fd);
+	return 1;
+}
+
+/* ---------------------------------------------------------------- CREATE DATABASE ... TEMPLATE */
+
+static void
+duckpg_copy_file(const char *from, const char *to)
+{
+	char		buf[65536];
+	int			in;
+	int			out;
+	ssize_t		n;
+
+	in = OpenTransientFile(from, O_RDONLY | PG_BINARY);
+	if (in < 0)
+	{
+		if (errno == ENOENT)
+			return;
+		ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: cannot open \"%s\": %m", from)));
+	}
+	out = OpenTransientFile(to, O_WRONLY | O_CREAT | O_EXCL | PG_BINARY);
+	if (out < 0)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: cannot create \"%s\": %m", to)));
+	while ((n = read(in, buf, sizeof buf)) > 0)
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (write(out, buf, n) != n)
+			ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: cannot write \"%s\": %m", to)));
+	}
+	if (n < 0)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: cannot read \"%s\": %m", from)));
+	if (pg_fsync(out) != 0)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: cannot fsync \"%s\": %m", to)));
+	CloseTransientFile(out);
+	CloseTransientFile(in);
+}
+
+static const char *
+duckpg_template_name(CreatedbStmt *stmt)
+{
+	ListCell   *lc;
+
+	foreach(lc, stmt->options)
+	{
+		DefElem    *opt = lfirst(lc);
+
+		if (strcmp(opt->defname, "template") == 0 && opt->arg != NULL)
+			return defGetString(opt);
+	}
+	return NULL;
+}
+
+/*
+ * Copies the DuckDB file of the template into <data_dir>/copy-<pid>-<n> and returns that
+ * directory, or NULL when the template keeps no DuckDB file. Postgres refuses CREATE DATABASE
+ * while anyone is connected to the template, so nothing writes to it during the copy.
+ */
+static char *
+duckpg_copy_template(const char *template_name)
+{
+	static int	seq = 0;
+	Oid			src = get_database_oid(template_name, true);
+	char		src_dir[MAXPGPATH];
+	char		from[MAXPGPATH];
+	char		to[MAXPGPATH];
+	char	   *tmp;
+
+	if (!OidIsValid(src) || !duckpg_managed(template_name))
+		return NULL;
+	duckpg_db_dir(src, src_dir, sizeof src_dir);
+	snprintf(from, sizeof from, "%s/db.duckdb", src_dir);
+	if (access(from, F_OK) != 0)
+		return NULL;
+	/* A running worker writes its WAL into the file first, so the copy needs only the file. */
+	(void) duckpg_endpoint_exec(src, "CHECKPOINT");
+	tmp = psprintf("%s/copy-%d-%d", duckpg_data_dir(), MyProcPid, ++seq);
+	if (mkdir(tmp, S_IRWXU) != 0)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: cannot create directory \"%s\": %m", tmp)));
+	PG_TRY();
+	{
+		snprintf(to, sizeof to, "%s/db.duckdb", tmp);
+		duckpg_copy_file(from, to);
+		snprintf(from, sizeof from, "%s/db.duckdb.wal", src_dir);
+		snprintf(to, sizeof to, "%s/db.duckdb.wal", tmp);
+		duckpg_copy_file(from, to);
+	}
+	PG_CATCH();
+	{
+		(void) rmtree(tmp, true);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return tmp;
+}
+
+static void
+duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree,
+					  ProcessUtilityContext context, ParamListInfo params,
+					  QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
+{
+	Node	   *parsetree = pstmt->utilityStmt;
+	char	   *copy_dir = NULL;
+	CreatedbStmt *createdb = NULL;
+
+	if (IsA(parsetree, CreatedbStmt))
+	{
+		const char *template_name;
+
+		createdb = (CreatedbStmt *) parsetree;
+		template_name = duckpg_template_name(createdb);
+		if (template_name != NULL && duckpg_managed(createdb->dbname))
+			copy_dir = duckpg_copy_template(template_name);
+	}
+
+	PG_TRY();
+	{
+		if (prev_ProcessUtility)
+			prev_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+		else
+			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	}
+	PG_CATCH();
+	{
+		if (copy_dir != NULL)
+			(void) rmtree(copy_dir, true);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	if (copy_dir != NULL)
+	{
+		char		dir[MAXPGPATH];
+		Oid			dboid = get_database_oid(createdb->dbname, false);
+
+		/*
+		 * The new database is not committed yet, so the launcher cannot have started its
+		 * worker: the directory is still free.
+		 */
+		duckpg_db_dir(dboid, dir, sizeof dir);
+		(void) rmtree(dir, true);
+		if (rename(copy_dir, dir) != 0)
+		{
+			(void) rmtree(copy_dir, true);
+			ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: cannot rename \"%s\" to \"%s\": %m", copy_dir, dir)));
+		}
+		fsync_fname(duckpg_data_dir(), true);
+	}
+	if (IsA(parsetree, CreatedbStmt) || IsA(parsetree, DropdbStmt))
+		duckpg_wake_launcher();
+}
+
+/* ---------------------------------------------------------------- module init */
+
+void
+_PG_init(void)
+{
+	BackgroundWorker w;
+
+	if (!process_shared_preload_libraries_in_progress)
+		ereport(ERROR, (errmsg("duck_compat must be loaded with shared_preload_libraries")));
+
+	DefineCustomStringVariable("duckpg.databases",
+							   "Databases whose rows duck_compat keeps in DuckDB: * for every database but postgres, template0 and template1, or a comma separated list of names",
+							   NULL, &duckpg_databases, "*", PGC_SIGHUP, 0, duckpg_check_databases, NULL, NULL);
+	DefineCustomStringVariable("duckpg.data_dir",
+							   "Directory holding one subdirectory with the DuckDB file of each managed database (default: duckpg under the data directory)",
+							   NULL, &duckpg_data_dir_setting, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duckpg.memory_limit",
+							   "DuckDB memory limit of each managed database, as DuckDB takes it (for example 1GB)",
+							   NULL, &duckpg_memory_limit, "1GB", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	MarkGUCPrefixReserved("duckpg");
+
+	prev_shmem_request_hook = shmem_request_hook;
+	shmem_request_hook = duckpg_shmem_request;
+	prev_shmem_startup_hook = shmem_startup_hook;
+	shmem_startup_hook = duckpg_shmem_startup;
+	prev_ProcessUtility = ProcessUtility_hook;
+	ProcessUtility_hook = duckpg_ProcessUtility;
+
+	memset(&w, 0, sizeof w);
+	snprintf(w.bgw_name, BGW_MAXLEN, "duckpg launcher");
+	snprintf(w.bgw_type, BGW_MAXLEN, "duckpg launcher");
+	w.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+	w.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	w.bgw_restart_time = 5;
+	snprintf(w.bgw_library_name, BGW_MAXLEN, "duck_compat");
+	snprintf(w.bgw_function_name, BGW_MAXLEN, "duckpg_launcher_main");
+	RegisterBackgroundWorker(&w);
+}

@@ -74,6 +74,39 @@ pub fn build(b: *std.Build) void {
         ext_install = ext_step;
     }
 
+    var compat_install: ?*std.Build.Step = null;
+    if (pg_include) |inc| {
+        // duck_compat: the Postgres replacement of compat/ (docs in compat/pg/compat.c). It builds
+        // on the modules of src/ through src/lib.zig and does not use ext/.
+        const duck_mod = b.createModule(.{
+            .root_source_file = b.path("src/lib.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        duck_mod.addImport("c", c_mod);
+        duck_mod.addOptions("build_options", opts);
+        const compat_mod = b.createModule(.{
+            .root_source_file = b.path("compat/zig/worker.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        compat_mod.addImport("c", c_mod);
+        compat_mod.addImport("duck", duck_mod);
+        compat_mod.addLibraryPath(.{ .cwd_relative = duckdb_dir });
+        compat_mod.linkSystemLibrary("duckdb", .{});
+        compat_mod.addRPath(.{ .cwd_relative = duckdb_dir });
+        compat_mod.linkSystemLibrary("pq", .{});
+        compat_mod.addIncludePath(.{ .cwd_relative = inc });
+        compat_mod.addCSourceFile(.{ .file = b.path("compat/pg/compat.c"), .flags = &.{ "-fPIC", "-fno-strict-aliasing", "-fwrapv" } });
+        const compat_lib = b.addLibrary(.{ .name = "duck_compat", .linkage = .dynamic, .root_module = compat_mod });
+        if (target.result.os.tag == .macos) compat_lib.linker_allow_shlib_undefined = true;
+        const compat_step = b.step("compat", "Build duck_compat for Postgres (libduck_compat.so): rows of managed databases live in DuckDB");
+        compat_step.dependOn(&b.addInstallArtifact(compat_lib, .{}).step);
+        compat_install = compat_step;
+    }
+
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
     const win_tc = b.addTranslateC(.{
         .root_source_file = b.path("src/common/c.h"),
@@ -108,6 +141,20 @@ pub fn build(b: *std.Build) void {
     if (ext_install) |step| run_e2e.step.dependOn(step);
     const e2e_step = b.step("e2e", "Run the e2e tests (needs -Dpg_include=... so libduck.so is built)");
     e2e_step.dependOn(&run_e2e.step);
+
+    const compat_test_mod = b.createModule(.{
+        .root_source_file = b.path("test/compat.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const compat_test = b.addTest(.{ .root_module = compat_test_mod, .filters = if (test_filter) |f| &.{f} else &.{} });
+    const run_compat_test = b.addRunArtifact(compat_test);
+    run_compat_test.setCwd(b.path("."));
+    if (ext_install) |step| run_compat_test.step.dependOn(step);
+    if (compat_install) |step| run_compat_test.step.dependOn(step);
+    const compat_test_step = b.step("compat-test", "Run the duck_compat e2e tests in test/compat (needs -Dpg_include=...)");
+    compat_test_step.dependOn(&run_compat_test.step);
 
     const perf_mod = b.createModule(.{
         .root_source_file = b.path("test/perf.zig"),
