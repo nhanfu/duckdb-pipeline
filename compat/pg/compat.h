@@ -164,10 +164,13 @@ extern bool duckpg_lock_row(Relation rel, int mode, uint64 key, bool nowait, boo
 /*
  * Checks that the row this transaction read (`row`, as `reader` reads it, with `values` and
  * `rowid`) is still the last committed version: raises "could not serialize access" when
- * another transaction changed or deleted it since. Rows this transaction wrote pass.
+ * another transaction changed or deleted it since. Rows this transaction wrote pass. With
+ * `key_share` (FOR KEY SHARE, and foreign key checks), only a change of a key column (one in
+ * a unique index) counts, as in Postgres.
  */
 extern void duckpg_check_row_current(Relation rel, DuckpgReader *reader, char **row, Datum *values,
-									 bool *isnull, int64 rowid, uint64 key, bool locking);
+									 bool *isnull, int64 rowid, uint64 key, bool locking,
+									 bool key_share);
 /* Locks and checks a row that an UPDATE (or ON CONFLICT DO UPDATE) or DELETE changes. */
 extern void duckpg_lock_changed_row(Relation rel, int mode, DuckpgReader *reader, char **row,
 									Datum *values, bool *isnull, int64 rowid);

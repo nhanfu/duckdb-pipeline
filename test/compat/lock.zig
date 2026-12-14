@@ -35,7 +35,7 @@ pub const script_head =
 ;
 
 const script_body =
-    \\Q -c "DROP TABLE IF EXISTS t; CREATE TABLE t(id int PRIMARY KEY, v int, k int UNIQUE)"
+    \\Q -c "DROP TABLE IF EXISTS ch; DROP TABLE IF EXISTS t; CREATE TABLE t(id int PRIMARY KEY, v int, k int UNIQUE)"
     \\Q -c "DROP TABLE IF EXISTS nopk; CREATE TABLE nopk(a int, b text)"
     \\Q -c "INSERT INTO t VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3), (4, 40, 4)"
     \\Q -c "INSERT INTO nopk VALUES (1, 'x'), (2, 'y')"
@@ -112,6 +112,30 @@ const script_body =
     \\finish B
     \\send B "UPDATE t SET v = 21 WHERE id = 2 RETURNING v; COMMIT;"
     \\send B "SELECT id, v, k FROM t ORDER BY id;"
+    \\show A; show B
+    \\
+    \\echo "== REPEATABLE READ: KEY SHARE (and the foreign key checks that take it) fails only when a key changed"
+    \\Q -c "CREATE TABLE ch(id int, t_id int REFERENCES t)"
+    \\send B "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t;"
+    \\send A "UPDATE t SET v = 16 WHERE id = 1;"
+    \\send B "SELECT id, v FROM t WHERE id = 1 FOR KEY SHARE;"
+    \\send B "INSERT INTO ch VALUES (1, 1);"
+    \\send B "SELECT id, v FROM t WHERE id = 1 FOR SHARE;"
+    \\send B "ROLLBACK;"
+    \\send B "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t;"
+    \\send A "UPDATE t SET v = 17 WHERE id = 1;"
+    \\send B "SELECT id FROM t WHERE id = 1 FOR NO KEY UPDATE;"
+    \\send B "ROLLBACK;"
+    \\send B "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t;"
+    \\send A "UPDATE t SET k = 101 WHERE id = 1;"
+    \\send B "SELECT id FROM t WHERE id = 1 FOR KEY SHARE;"
+    \\send B "ROLLBACK;"
+    \\send B "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t;"
+    \\send A "UPDATE t SET k = 1 WHERE id = 1;"
+    \\send B "INSERT INTO ch VALUES (2, 1);"
+    \\send B "ROLLBACK;"
+    \\send B "SELECT id, t_id FROM ch ORDER BY id;"
+    \\Q -c "DROP TABLE ch"
     \\show A; show B
     \\
     \\echo "== own changes are not someone else's"

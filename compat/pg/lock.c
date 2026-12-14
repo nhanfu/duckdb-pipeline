@@ -368,10 +368,11 @@ serialization_failure(Relation rel, bool deleted)
 
 void
 duckpg_check_row_current(Relation rel, DuckpgReader *reader, char **row, Datum *values, bool *isnull,
-						 int64 rowid, uint64 key, bool locking)
+						 int64 rowid, uint64 key, bool locking, bool key_share)
 {
 	Oid			relid = RelationGetRelid(rel);
 	Bitmapset  *pk;
+	Bitmapset  *keys;
 	TupleDesc	desc = RelationGetDescr(rel);
 	StringInfoData sql;
 	DuckpgResult *res;
@@ -407,8 +408,12 @@ duckpg_check_row_current(Relation rel, DuckpgReader *reader, char **row, Datum *
 	if (res->rows == NIL)
 		serialization_failure(rel, !locking);
 	cur = linitial(res->rows);
+	keys = key_share ? RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_KEY) : NULL;
 	for (i = 0; i < reader->ncols; i++)
 	{
+		/* KEY SHARE conflicts only with a change of a key column (or a delete, above). */
+		if (key_share && !bms_is_member(reader->attnos[i] - FirstLowInvalidHeapAttributeNumber, keys))
+			continue;
 		if ((row[i] == NULL) != (cur[i] == NULL) ||
 			(row[i] != NULL && strcmp(row[i], cur[i]) != 0))
 			serialization_failure(rel, false);
@@ -425,7 +430,7 @@ duckpg_lock_changed_row(Relation rel, int mode, DuckpgReader *reader, char **row
 		return;
 	key = duckpg_row_key(rel, values, isnull, rowid);
 	(void) duckpg_lock_row(rel, mode, key, false, false);
-	duckpg_check_row_current(rel, reader, row, values, isnull, rowid, key, false);
+	duckpg_check_row_current(rel, reader, row, values, isnull, rowid, key, false, false);
 	duckpg_note_row_written(RelationGetRelid(rel), key);
 }
 
@@ -567,7 +572,8 @@ dlr_exec(CustomScanState *node)
 				locked = false;
 				break;
 			}
-			duckpg_check_row_current(m->rel, duckpg_target_reader(m->scan), row, values, isnull, rowid, key, true);
+			duckpg_check_row_current(m->rel, duckpg_target_reader(m->scan), row, values, isnull, rowid, key, true,
+									 m->mode == LockTupleKeyShare);
 		}
 		MemoryContextSwitchTo(old);
 		if (locked)
