@@ -17,6 +17,7 @@ test {
     _ = @import("e2e/duck_relay_snapshot.zig");
     _ = @import("e2e/duck_upstream.zig");
     _ = @import("e2e/duck_max_replicas.zig");
+    _ = @import("e2e/duck_relay_tree_status.zig");
     _ = @import("e2e/duck_log_default.zig");
     _ = @import("e2e/partition_config.zig");
     _ = @import("e2e/writer_sql_mode.zig");
