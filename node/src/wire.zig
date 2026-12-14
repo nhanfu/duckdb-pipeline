@@ -51,9 +51,10 @@ pub fn parameterStatus(out: *std.ArrayList(u8), a: std.mem.Allocator, name: []co
     endMsg(out, s);
 }
 
-pub fn readyForQuery(out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
+/// status: 'I' idle, 'T' in a transaction, 'E' in a failed transaction.
+pub fn readyForQuery(out: *std.ArrayList(u8), a: std.mem.Allocator, status: u8) !void {
     const s = try beginMsg(out, a, 'Z');
-    try out.append(a, 'I');
+    try out.append(a, status);
     endMsg(out, s);
 }
 
@@ -124,7 +125,7 @@ test "a ready-for-query message is idle" {
     const a = std.testing.allocator;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
-    try readyForQuery(&out, a);
+    try readyForQuery(&out, a, 'I');
     try std.testing.expectEqualSlices(u8, &.{ 'Z', 0, 0, 0, 5, 'I' }, out.items);
 }
 

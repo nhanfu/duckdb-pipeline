@@ -106,14 +106,22 @@ test "the token comparison is exact" {
     try std.testing.expect(!sameBytes("abc", "ab"));
 }
 
-const Param = struct { data: []u8, binary: bool };
+const Param = struct { data: []u8, binary: bool, oid: u32 };
+
+const Stmt = struct { sql: []u8, oids: []u32 };
+
+fn freeStmt(st: Stmt) void {
+    gpa.free(st.sql);
+    gpa.free(st.oids);
+}
 
 const Portal = struct { sql: []u8, params: []?Param, fmts: []u16 };
 
 const Session = struct {
     conn: c.duckdb_connection,
     min_pos: u64 = 0,
-    stmts: std.StringHashMap([]u8),
+    txn: u8 = 'I',
+    stmts: std.StringHashMap(Stmt),
     portals: std.StringHashMap(Portal),
 
     fn open(db: c.duckdb_database) !Session {
@@ -122,14 +130,14 @@ const Session = struct {
         errdefer c.duckdb_disconnect(&conn);
         if (!exec(conn, "USE duckfile")) return error.OpenFailed;
         if (!exec(conn, "SET enable_external_access = false")) return error.OpenFailed;
-        return .{ .conn = conn, .stmts = std.StringHashMap([]u8).init(gpa), .portals = std.StringHashMap(Portal).init(gpa) };
+        return .{ .conn = conn, .stmts = std.StringHashMap(Stmt).init(gpa), .portals = std.StringHashMap(Portal).init(gpa) };
     }
 
     fn close(self: *Session) void {
         var it = self.stmts.iterator();
         while (it.next()) |e| {
             gpa.free(e.key_ptr.*);
-            gpa.free(e.value_ptr.*);
+            freeStmt(e.value_ptr.*);
         }
         self.stmts.deinit();
         var pit = self.portals.iterator();
@@ -141,6 +149,44 @@ const Session = struct {
         c.duckdb_disconnect(&self.conn);
     }
 };
+
+/// Tracks BEGIN and COMMIT, so the reply to Sync says whether a transaction is open.
+fn noteStatement(sess: *Session, sql: []const u8) void {
+    var it = std.mem.tokenizeAny(u8, sql, " \t\r\n;(");
+    const w = it.next() orelse return;
+    if (std.ascii.eqlIgnoreCase(w, "begin") or std.ascii.eqlIgnoreCase(w, "start")) {
+        sess.txn = 'T';
+    } else if (std.ascii.eqlIgnoreCase(w, "commit") or std.ascii.eqlIgnoreCase(w, "end") or
+        std.ascii.eqlIgnoreCase(w, "rollback") or std.ascii.eqlIgnoreCase(w, "abort"))
+    {
+        sess.txn = 'I';
+    }
+}
+
+/// The command tag of a transaction statement (BEGIN, COMMIT or ROLLBACK), or null for others.
+fn txnTag(sql: []const u8) ?[]const u8 {
+    var it = std.mem.tokenizeAny(u8, sql, " \t\r\n;(");
+    const w = it.next() orelse return null;
+    if (std.ascii.eqlIgnoreCase(w, "begin") or std.ascii.eqlIgnoreCase(w, "start")) return "BEGIN";
+    if (std.ascii.eqlIgnoreCase(w, "commit") or std.ascii.eqlIgnoreCase(w, "end")) return "COMMIT";
+    if (std.ascii.eqlIgnoreCase(w, "rollback") or std.ascii.eqlIgnoreCase(w, "abort")) return "ROLLBACK";
+    return null;
+}
+
+fn noteFailure(sess: *Session) void {
+    if (sess.txn == 'T') sess.txn = 'E';
+}
+
+/// True when a reply holding whole messages contains an ErrorResponse.
+fn hasError(msgs: []const u8) bool {
+    var i: usize = 0;
+    while (i + 5 <= msgs.len) {
+        if (msgs[i] == 'E') return true;
+        const n = std.mem.readInt(u32, msgs[i + 1 ..][0..4], .big);
+        i += 1 + n;
+    }
+    return false;
+}
 
 fn freePortal(p: Portal) void {
     gpa.free(p.sql);
@@ -191,6 +237,7 @@ fn handle(io: std.Io, fd: c_int, shared: *Shared, tls_srv: ?tls.Server) !void {
             out.clearRetainingCapacity();
             try wire.errorResponse(&out, gpa, "08P01", "this server requires TLS");
             try link.writeAll(out.items);
+            out.clearRetainingCapacity();
             return error.TlsRequired;
         }
         _ = try link.take(a, len - 8);
@@ -200,6 +247,7 @@ fn handle(io: std.Io, fd: c_int, shared: *Shared, tls_srv: ?tls.Server) !void {
     out.clearRetainingCapacity();
     try wire.askCleartext(&out, gpa);
     try link.writeAll(out.items);
+    out.clearRetainingCapacity();
 
     const tag = try link.takeByte();
     if (tag != 'p') return error.BadAuth;
@@ -211,6 +259,7 @@ fn handle(io: std.Io, fd: c_int, shared: *Shared, tls_srv: ?tls.Server) !void {
         out.clearRetainingCapacity();
         try wire.errorResponse(&out, gpa, "28P01", "password authentication failed");
         try link.writeAll(out.items);
+        out.clearRetainingCapacity();
         return error.AuthFailed;
     }
 
@@ -218,6 +267,7 @@ fn handle(io: std.Io, fd: c_int, shared: *Shared, tls_srv: ?tls.Server) !void {
         out.clearRetainingCapacity();
         try wire.errorResponse(&out, gpa, "58000", "cannot open a session on the data file");
         try link.writeAll(out.items);
+        out.clearRetainingCapacity();
         return error.OpenFailed;
     };
     defer session.close();
@@ -226,8 +276,9 @@ fn handle(io: std.Io, fd: c_int, shared: *Shared, tls_srv: ?tls.Server) !void {
     try wire.authOk(&out, gpa);
     try wire.parameterStatus(&out, gpa, "server_version", "16.0 (duck-node)");
     try wire.parameterStatus(&out, gpa, "client_encoding", "UTF8");
-    try wire.readyForQuery(&out, gpa);
+    try wire.readyForQuery(&out, gpa, 'I');
     try link.writeAll(out.items);
+    out.clearRetainingCapacity();
     out.clearRetainingCapacity();
 
     var skip = false;
@@ -241,28 +292,34 @@ fn handle(io: std.Io, fd: c_int, shared: *Shared, tls_srv: ?tls.Server) !void {
             'X' => return,
             'Q' => {
                 out.clearRetainingCapacity();
-                try query(io, a, &out, &session, shared, std.mem.sliceTo(body, 0));
-                try wire.readyForQuery(&out, gpa);
+                const sql = std.mem.sliceTo(body, 0);
+                try query(io, a, &out, &session, shared, sql);
+                if (hasError(out.items)) noteFailure(&session) else noteStatement(&session, sql);
+                try wire.readyForQuery(&out, gpa, session.txn);
                 try link.writeAll(out.items);
+                out.clearRetainingCapacity();
             },
             'P', 'B', 'D', 'E', 'C' => {
                 if (!skip) extended(a, &out, &session, mtag, body) catch |e| {
                     skip = true;
+                    noteFailure(&session);
                     if (e != error.ExtendedFailed) wire.errorResponse(&out, gpa, "0A000", @errorName(e)) catch {};
                 };
             },
             'H' => try link.writeAll(out.items),
             'S' => {
                 skip = false;
-                try wire.readyForQuery(&out, gpa);
+                try wire.readyForQuery(&out, gpa, session.txn);
                 try link.writeAll(out.items);
+                out.clearRetainingCapacity();
                 out.clearRetainingCapacity();
             },
             else => {
                 out.clearRetainingCapacity();
                 try wire.errorResponse(&out, gpa, "0A000", "unsupported message");
-                try wire.readyForQuery(&out, gpa);
+                try wire.readyForQuery(&out, gpa, session.txn);
                 try link.writeAll(out.items);
+                out.clearRetainingCapacity();
             },
         }
     }
@@ -312,15 +369,19 @@ fn extended(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, tag: 
         'P' => {
             const name = try cur.cstr();
             const text = try cur.cstr();
+            const nparams = try cur.u16v();
+            const oids = try gpa.alloc(u32, nparams);
+            errdefer gpa.free(oids);
+            for (oids) |*o| o.* = @bitCast(try cur.i32v());
             const sql = try gpa.dupe(u8, text);
             errdefer gpa.free(sql);
             const key = try gpa.dupe(u8, name);
             errdefer gpa.free(key);
             if (sess.stmts.fetchRemove(name)) |old| {
                 gpa.free(old.key);
-                gpa.free(old.value);
+                freeStmt(old.value);
             }
-            try sess.stmts.put(key, sql);
+            try sess.stmts.put(key, .{ .sql = sql, .oids = oids });
             try wire.beginEmpty(out, gpa, '1');
         },
         'B' => {
@@ -333,7 +394,7 @@ fn extended(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, tag: 
                 pfmts[i] = try cur.u16v();
                 if (pfmts[i] > 1) return wireFail(out, "08P01", "unknown format code");
             }
-            const sql_src = sess.stmts.get(stmt) orelse return wireFail(out, "26000", "prepared statement does not exist");
+            const st = sess.stmts.get(stmt) orelse return wireFail(out, "26000", "prepared statement does not exist");
             const nparams = try cur.u16v();
             const params = try gpa.alloc(?Param, nparams);
             var made: usize = 0;
@@ -344,7 +405,8 @@ fn extended(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, tag: 
             for (0..nparams) |i| {
                 const plen = try cur.i32v();
                 const binary = formatAt(pfmts[0..nfmt], i) == 1;
-                params[i] = if (plen < 0) null else .{ .data = try gpa.dupe(u8, try cur.bytes(@intCast(plen))), .binary = binary };
+                const declared: u32 = if (i < st.oids.len) st.oids[i] else 0;
+                params[i] = if (plen < 0) null else .{ .data = try gpa.dupe(u8, try cur.bytes(@intCast(plen))), .binary = binary, .oid = declared };
                 made += 1;
             }
             const nres = try cur.u16v();
@@ -354,7 +416,7 @@ fn extended(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, tag: 
                 f.* = try cur.u16v();
                 if (f.* > 1) return wireFail(out, "08P01", "unknown format code");
             }
-            const sql_copy = try gpa.dupe(u8, sql_src);
+            const sql_copy = try gpa.dupe(u8, st.sql);
             errdefer gpa.free(sql_copy);
             const key = try gpa.dupe(u8, portal);
             errdefer gpa.free(key);
@@ -369,13 +431,14 @@ fn extended(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, tag: 
             const kind = try cur.byte();
             const name = try cur.cstr();
             if (kind == 'S') {
-                const sql = sess.stmts.get(name) orelse return wireFail(out, "26000", "prepared statement does not exist");
-                try describeStatement(a, out, sess, sql);
+                const st = sess.stmts.get(name) orelse return wireFail(out, "26000", "prepared statement does not exist");
+                try describeStatement(a, out, sess, st.sql);
             } else if (kind == 'P') {
                 const p = sess.portals.get(name) orelse return wireFail(out, "34000", "portal does not exist");
                 var outcome = runPortal(a, sess, p);
                 defer outcome.deinit();
                 if (outcome.err) |e| return wireFail(out, e.code, e.msg);
+                if (txnTag(p.sql) != null) return wire.beginEmpty(out, gpa, 'n');
                 try writeDescription(a, out, &outcome.res.?, p.fmts);
             } else {
                 return wireFail(out, "08P01", "unknown describe target");
@@ -388,6 +451,8 @@ fn extended(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, tag: 
             var outcome = runPortal(a, sess, p);
             defer outcome.deinit();
             if (outcome.err) |e| return wireFail(out, e.code, e.msg);
+            noteStatement(sess, p.sql);
+            if (txnTag(p.sql)) |done| return wire.commandComplete(out, gpa, done);
             try writeRows(a, out, &outcome.res.?, p.fmts);
         },
         'C' => {
@@ -396,7 +461,7 @@ fn extended(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, tag: 
             if (kind == 'S') {
                 if (sess.stmts.fetchRemove(name)) |old| {
                     gpa.free(old.key);
-                    gpa.free(old.value);
+                    freeStmt(old.value);
                 }
             } else if (kind == 'P') {
                 if (sess.portals.fetchRemove(name)) |old| {
@@ -424,6 +489,13 @@ const Outcome = struct {
 };
 
 /// Prepares and runs a portal's single SELECT with its text parameters. Nothing else runs.
+/// Statements the read endpoint runs: SELECT, and transaction control so clients can wrap reads
+/// in BEGIN and COMMIT. Writes, DDL and everything else are refused.
+fn readOnlyStatement(stmt: c.duckdb_prepared_statement) bool {
+    const t = c.duckdb_prepared_statement_type(stmt);
+    return t == c.DUCKDB_STATEMENT_TYPE_SELECT or t == c.DUCKDB_STATEMENT_TYPE_TRANSACTION;
+}
+
 fn runPortal(a: std.mem.Allocator, sess: *Session, p: Portal) Outcome {
     var o: Outcome = .{};
     const z = a.allocSentinel(u8, p.sql.len, 0) catch {
@@ -437,7 +509,7 @@ fn runPortal(a: std.mem.Allocator, sess: *Session, p: Portal) Outcome {
         o.err = .{ .code = "42000", .msg = std.mem.span(c.duckdb_prepare_error(stmt)) };
         return o;
     }
-    if (c.duckdb_prepared_statement_type(stmt) != c.DUCKDB_STATEMENT_TYPE_SELECT) {
+    if (!readOnlyStatement(stmt)) {
         o.err = .{ .code = "25006", .msg = "only SELECT runs on the read endpoint" };
         return o;
     }
@@ -478,49 +550,45 @@ const pg_epoch_us: i64 = 946684800000000;
 fn bindParam(stmt: c.duckdb_prepared_statement, idx: c.idx_t, v: ?Param) BindError!void {
     const p = v orelse return bindOk(c.duckdb_bind_null(stmt, idx));
     if (!p.binary) return bindOk(c.duckdb_bind_varchar_length(stmt, idx, p.data.ptr, @intCast(p.data.len)));
-    const t: u32 = @intCast(c.duckdb_param_type(stmt, idx));
+    const oid: u32 = if (p.oid != 0) p.oid else oidOf(c.duckdb_param_type(stmt, idx));
     const d = p.data;
-    switch (t) {
-        1 => {
+    switch (oid) {
+        16 => {
             if (d.len != 1) return error.BindFailed;
             return bindOk(c.duckdb_bind_boolean(stmt, idx, d[0] != 0));
         },
-        2 => {
-            if (d.len != 1) return error.BindFailed;
-            return bindOk(c.duckdb_bind_int8(stmt, idx, @bitCast(d[0])));
-        },
-        3 => {
+        21 => {
             if (d.len != 2) return error.BindFailed;
             return bindOk(c.duckdb_bind_int16(stmt, idx, std.mem.readInt(i16, d[0..2], .big)));
         },
-        4 => {
+        23 => {
             if (d.len != 4) return error.BindFailed;
             return bindOk(c.duckdb_bind_int32(stmt, idx, std.mem.readInt(i32, d[0..4], .big)));
         },
-        5 => {
+        20 => {
             if (d.len != 8) return error.BindFailed;
             return bindOk(c.duckdb_bind_int64(stmt, idx, std.mem.readInt(i64, d[0..8], .big)));
         },
-        10 => {
+        700 => {
             if (d.len != 4) return error.BindFailed;
             return bindOk(c.duckdb_bind_float(stmt, idx, @bitCast(std.mem.readInt(u32, d[0..4], .big))));
         },
-        11 => {
+        701 => {
             if (d.len != 8) return error.BindFailed;
             return bindOk(c.duckdb_bind_double(stmt, idx, @bitCast(std.mem.readInt(u64, d[0..8], .big))));
         },
-        12, 31 => {
-            if (d.len != 8) return error.BindFailed;
-            const micros = std.mem.readInt(i64, d[0..8], .big) + pg_epoch_us;
-            return bindOk(c.duckdb_bind_timestamp(stmt, idx, .{ .micros = micros }));
-        },
-        13 => {
+        1082 => {
             if (d.len != 4) return error.BindFailed;
             const days = std.mem.readInt(i32, d[0..4], .big) + pg_epoch_days;
             return bindOk(c.duckdb_bind_date(stmt, idx, .{ .days = days }));
         },
-        18 => return bindOk(c.duckdb_bind_blob(stmt, idx, d.ptr, @intCast(d.len))),
-        0, 17 => return bindOk(c.duckdb_bind_varchar_length(stmt, idx, d.ptr, @intCast(d.len))),
+        1114, 1184 => {
+            if (d.len != 8) return error.BindFailed;
+            const micros = std.mem.readInt(i64, d[0..8], .big) + pg_epoch_us;
+            return bindOk(c.duckdb_bind_timestamp(stmt, idx, .{ .micros = micros }));
+        },
+        17 => return bindOk(c.duckdb_bind_blob(stmt, idx, d.ptr, @intCast(d.len))),
+        25, 1043 => return bindOk(c.duckdb_bind_varchar_length(stmt, idx, d.ptr, @intCast(d.len))),
         else => return error.UnsupportedBinary,
     }
 }
@@ -699,7 +767,7 @@ fn query(io: std.Io, a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Sessi
         if (c.duckdb_prepare_extracted_statement(sess.conn, ex, i, &stmts[i]) != c.DuckDBSuccess) {
             return wire.errorResponse(out, gpa, "42000", std.mem.span(c.duckdb_prepare_error(stmts[i])));
         }
-        if (c.duckdb_prepared_statement_type(stmts[i]) != c.DUCKDB_STATEMENT_TYPE_SELECT) {
+        if (!readOnlyStatement(stmts[i])) {
             return wire.errorResponse(out, gpa, "25006", "only SELECT runs on the read endpoint");
         }
     }
@@ -716,6 +784,9 @@ fn query(io: std.Io, a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Sessi
         }
         if (last) |*l| c.duckdb_destroy_result(l);
         last = res;
+    }
+    if (count == 1) {
+        if (txnTag(t)) |tag| return wire.commandComplete(out, gpa, tag);
     }
     try writeResult(a, out, &last.?);
 }
@@ -1178,6 +1249,187 @@ test "binary parameters and results use the column types" {
     try std.testing.expectEqualSlices(u8, "1tT2DCZ", got.tags);
     try std.testing.expect(std.mem.indexOf(u8, got.row, &.{ 0, 0, 0, 0, 0, 0, 0, 2 }) != null);
     try std.testing.expect(std.mem.indexOf(u8, got.row, "b") != null);
+
+    try link.writeAll(try frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "transaction control runs on the read endpoint, and writes are still refused" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    var node: TestNode = undefined;
+    try node.setup("endpoint-txn-test.duckdb", aa);
+    defer node.teardown();
+
+    var server = try tcpServer(io);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &node.shared, @as(?tls.Server, null), @as(?usize, 1) });
+
+    var stream = try tcpClient(io, port);
+    defer stream.close(io);
+    const link = tls.Link{ .fd = stream.socket.handle };
+    _ = try login(link, aa, "user\x00reader\x00\x00", test_token);
+
+    const begin = try simple(link, aa, "BEGIN");
+    try std.testing.expectEqual(@as(usize, 0), begin.err.len);
+    const read = try simple(link, aa, "SELECT v FROM kv WHERE k = 2");
+    try std.testing.expectEqual(@as(usize, 0), read.err.len);
+    try std.testing.expect(std.mem.indexOf(u8, read.row, "b") != null);
+    const commit = try simple(link, aa, "COMMIT");
+    try std.testing.expectEqual(@as(usize, 0), commit.err.len);
+    const write = try simple(link, aa, "INSERT INTO kv VALUES (9, 'z')");
+    try std.testing.expect(std.mem.indexOf(u8, write.err, "only SELECT") != null);
+
+    try link.writeAll(try frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "an extended batch after a simple query does not repeat the earlier reply" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    var node: TestNode = undefined;
+    try node.setup("endpoint-repeat-test.duckdb", aa);
+    defer node.teardown();
+
+    var server = try tcpServer(io);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &node.shared, @as(?tls.Server, null), @as(?usize, 1) });
+
+    var stream = try tcpClient(io, port);
+    defer stream.close(io);
+    const link = tls.Link{ .fd = stream.socket.handle };
+    _ = try login(link, aa, "user\x00reader\x00\x00", test_token);
+
+    _ = try simple(link, aa, "BEGIN");
+    const parse = try pgMsg(aa, 'P', &.{ "\x00", "SELECT k FROM kv WHERE k = 2\x00", &.{ 0, 0 } });
+    const bind = try pgMsg(aa, 'B', &.{ "\x00", "\x00", &.{ 0, 0 }, &.{ 0, 0 }, &.{ 0, 0 } });
+    const exec_msg = try pgMsg(aa, 'E', &.{ "\x00", &.{ 0, 0, 0, 0 } });
+    const sync = try pgMsg(aa, 'S', &.{});
+    const got = try batch(link, aa, &.{ parse, bind, exec_msg, sync });
+    try std.testing.expectEqualSlices(u8, "12DCZ", got.tags);
+
+    try link.writeAll(try frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "binary parameters follow the type the client declared in Parse" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    var node: TestNode = undefined;
+    try node.setup("endpoint-declared-test.duckdb", aa);
+    defer node.teardown();
+
+    var server = try tcpServer(io);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &node.shared, @as(?tls.Server, null), @as(?usize, 1) });
+
+    var stream = try tcpClient(io, port);
+    defer stream.close(io);
+    const link = tls.Link{ .fd = stream.socket.handle };
+    _ = try login(link, aa, "user\x00reader\x00\x00", test_token);
+
+    const parse = try pgMsg(aa, 'P', &.{ "\x00", "SELECT v FROM kv WHERE k = $1\x00", &.{ 0, 1 }, &.{ 0, 0, 0, 21 } });
+    const bind = try pgMsg(aa, 'B', &.{ "\x00", "\x00", &.{ 0, 1 }, &.{ 0, 1 }, &.{ 0, 1 }, &.{ 0, 0, 0, 2 }, &.{ 0, 2 }, &.{ 0, 0 } });
+    const exec_msg = try pgMsg(aa, 'E', &.{ "\x00", &.{ 0, 0, 0, 0 } });
+    const sync = try pgMsg(aa, 'S', &.{});
+    const got = try batch(link, aa, &.{ parse, bind, exec_msg, sync });
+    try std.testing.expectEqualSlices(u8, "12DCZ", got.tags);
+    try std.testing.expect(std.mem.indexOf(u8, got.row, "b") != null);
+
+    try link.writeAll(try frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "ready-for-query reports the transaction state: idle, in a transaction, failed" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    var node: TestNode = undefined;
+    try node.setup("endpoint-state-test.duckdb", aa);
+    defer node.teardown();
+
+    var server = try tcpServer(io);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &node.shared, @as(?tls.Server, null), @as(?usize, 1) });
+
+    var stream = try tcpClient(io, port);
+    defer stream.close(io);
+    const link = tls.Link{ .fd = stream.socket.handle };
+    _ = try login(link, aa, "user\x00reader\x00\x00", test_token);
+
+    const sync = try pgMsg(aa, 'S', &.{});
+    _ = try simple(link, aa, "BEGIN");
+    try link.writeAll(sync);
+    const in_txn = try readMsg(link, aa);
+    try std.testing.expectEqual(@as(u8, 'Z'), in_txn.tag);
+    try std.testing.expectEqualSlices(u8, "T", in_txn.body);
+
+    _ = try simple(link, aa, "SELECT * FROM no_such_table");
+    try link.writeAll(sync);
+    const failed = try readMsg(link, aa);
+    try std.testing.expectEqualSlices(u8, "E", failed.body);
+
+    _ = try simple(link, aa, "ROLLBACK");
+    try link.writeAll(sync);
+    const idle = try readMsg(link, aa);
+    try std.testing.expectEqualSlices(u8, "I", idle.body);
+
+    try link.writeAll(try frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "a transaction statement is completed with its command tag" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    var node: TestNode = undefined;
+    try node.setup("endpoint-tag-test.duckdb", aa);
+    defer node.teardown();
+
+    var server = try tcpServer(io);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &node.shared, @as(?tls.Server, null), @as(?usize, 1) });
+
+    var stream = try tcpClient(io, port);
+    defer stream.close(io);
+    const link = tls.Link{ .fd = stream.socket.handle };
+    _ = try login(link, aa, "user\x00reader\x00\x00", test_token);
+
+    try link.writeAll(try frame(aa, 'Q', "BEGIN\x00"));
+    var tag: []const u8 = "";
+    while (true) {
+        const m = try readMsg(link, aa);
+        if (m.tag == 'C') tag = m.body;
+        if (m.tag == 'Z') break;
+    }
+    try std.testing.expectEqualSlices(u8, "BEGIN\x00", tag);
+
+    try link.writeAll(try frame(aa, 'Q', "COMMIT\x00"));
+    tag = "";
+    while (true) {
+        const m = try readMsg(link, aa);
+        if (m.tag == 'C') tag = m.body;
+        if (m.tag == 'Z') break;
+    }
+    try std.testing.expectEqualSlices(u8, "COMMIT\x00", tag);
 
     try link.writeAll(try frame(aa, 'X', ""));
     thread.join();

@@ -126,7 +126,8 @@ Status: plan, revised after review. No code changed yet.
   (0, 4, 16 replicas, `perf fanout`) was run four times in debug (autocommit insert p50 about
   6.4 ms, 9.6 ms and 20 ms), and twice in ReleaseFast on this machine: p50 6.5 / 5.9 ms (0
   replicas), 9.1 / 9.1 ms (4), 19.3 / 19.4 ms (16); p99 about 8 / 8 ms, 13 / 13 ms, 34 / 31 ms.
-  Not measured: other machines and other hardware, which this environment does not have.
+  Not measured: other machines and other hardware, which this environment does not have. This
+  is the one item of the plan this environment cannot complete.
 - `node/` (option c, code written in node/): config (`src/config.zig`), format version
   (`src/format.zig`), record decoding and authentication (`src/record.zig`), replay into DuckDB
   (`src/replay.zig`), and `duck-node sync`, which reads the upstream's key and log over libpq and
@@ -181,6 +182,13 @@ Status: plan, revised after review. No code changed yet.
   SELECT, a failed batch skipped until Sync (`12EZ`), a refused write. Checked with libpq
   (`PQexecParams`, `PQprepare`/`PQexecPrepared`) over TLS against the running node: the values
   match the primary, and an INSERT is refused.
+- Client drivers checked over TLS against the running node, each with a parameterised read, a
+  checksum of the whole table (matches the primary: 2151 rows, `d9ef23c0…`), and a refused write:
+  JDBC (pgjdbc 42.7.4, autocommit off), psycopg 3.3, pgx v5 (Go), node-postgres (`pg`), libpq,
+  and psql. Found and fixed on the way: transaction control refused (BEGIN/COMMIT now run),
+  ReadyForQuery always said idle (now idle, in a transaction, or failed), a reply sent twice after
+  a simple query, parameters decoded by DuckDB's type instead of the type the client declared in
+  Parse, and BEGIN answered with a row set instead of its command tag.
 - Binary parameters and results: parameters are bound by the type DuckDB infers for them (int2,
   int4, int8, float4/8, bool, date, timestamp, bytea, text); each result column is sent in the
   format the client asked for. Column OIDs in RowDescription and ParameterDescription come from
