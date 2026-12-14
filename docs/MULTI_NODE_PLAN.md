@@ -1,69 +1,90 @@
 # Refactor plan: replication to many nodes
 
-Status: plan. No code changed yet.
+Status: plan, revised after review. No code changed yet.
 
 ## What the code does today
 
-- The primary keeps a table of replicas (`src/common/replsrc.zig`, `g_replicas`, at most
-  `max_replicas = 32`). It tracks each replica's progress and waits for
-  `duck.sync_replicas` of them. This part already supports several replicas.
-- Every replica gets its full state from the primary:
-  - A new replica asks for a snapshot (`S`), which copies every DuckDB file of the
-    database (`snapshotBegin`). The copy runs while the primary holds the write lock
-    (`wlog.lockWrites`) and `dblock`, so writes on the primary stop for the time the copy
-    takes. The cost grows with database size and with each new node.
-  - Then every replica reads the log (`L`) from the primary.
-- A replica cannot serve the log. `replsrc.handle` answers `duck.log is off on this server,
-  or it is a replica` whenever the node is not the primary. So replicas can only hang off
-  the primary, and the primary's fan-out and write stall grow with the number of nodes.
-- A standby has one upstream (`duck.primary_conninfo`), and the topology is flat.
-
-So the design is right for a few replicas. It is wrong for many nodes because the primary is
-the only source (copies and log reads) and every snapshot stalls its writes.
+- The primary keeps a replica table (`src/common/replsrc.zig`, `g_replicas`, `max_replicas = 32`).
+  It tracks each replica's progress and waits for `duck.sync_replicas` of them. With more than
+  32 replicas, `noteAck` overwrites the oldest entry silently, so sync commit becomes wrong
+  without an error.
+- A new replica gets a snapshot (`S`). `snapshotBegin` holds `wlog.lockWrites` and `dblock`
+  until it returns, and copies the DuckDB files into a local directory inside that lock. The
+  network transfer (`T`) happens after the lock is released. So the stall is the local copy
+  time, which grows with database size.
+- A replica cannot serve the log. `replsrc.handle` answers `duck.log is off on this server, or
+  it is a replica` because `wlog.g_log` is set only on the primary (`wlog.zig`). The replica
+  does have its own log file (`<db>.dlog`, opened in `replica.zig`), but nothing exposes it.
+- A standby has one upstream (`duck.primary_conninfo`), so the topology is flat.
 
 ## Target
 
 - Replicas can take a snapshot and the log from another replica (a relay), so the primary
   serves a few relays instead of every node.
-- A new node never stalls the primary's writes.
-- The number of replicas is not a fixed constant.
+- A new node does not stall the primary's writes.
+- The number of replicas is configurable, not a fixed constant.
 
 ## Phases
 
-1. **Measure the stall.** Test: primary with N rows, one autocommit writer, a new replica
-   starts; record the writer's max latency during the snapshot. Test name:
-   `perf: writes on the primary while a replica copies a snapshot`. This sets the baseline.
+0. **Decide the data model.** Full copy of the whole database on every node (assumed here),
+   or a subset of tables or partitions. A subset filters snapshots and logs, which changes
+   phases 2 and 3.
+1. **Measure the stall.** Primary with N rows and one autocommit writer; start a new replica;
+   record the writer's maximum latency during the snapshot. Test name:
+   `perf: writes on the primary while a replica copies a snapshot`. This is the baseline.
 2. **Snapshot without the write lock.** Options, to choose after phase 1:
-   - (a) Take the copy from a replica instead of the primary (needs phase 3).
-   - (b) Copy-on-write: take the copy with a file-level snapshot (hard links or reflink) under
-     the lock, which is short, and copy the linked files after the lock is released.
-   - (c) Checkpoint and copy the files while writes continue, then replay the log from the
-     position recorded at the checkpoint (needs DuckDB to keep the files stable).
-3. **Relay.** A replica writes each received record to its own duck log before it applies
-   it (same format, same position numbers, same epoch and history). `replsrc.handle` then
-   serves `L`, `S`, `T`, `U` on a replica too. Its sync-commit accounting stays on the
-   primary. Test: a 3-node chain (primary -> relay -> replica) replicates, and a relay restart
-   resumes from its own log.
-4. **Topology config.** `duck.upstream` (conninfo of the node to copy from, the primary or a
-   relay) replaces the single `duck.primary_conninfo` meaning. The primary's `max_replicas`
-   becomes a config value, and `replication_status()` reports the tree.
+   - (a) Copy from a relay. Needs phase 3, and the relay has to reach a quiet point: no open
+     replay session, so the snapshot does not start in the middle of a transaction. Under
+     continuous load that point may never come; the relay would then pause its applier while
+     copying.
+   - (b) Reflink (`FICLONE`) on btrfs or xfs: clone the files under the lock, which is short,
+     and copy the clones afterwards. Hard links do not work, because DuckDB rewrites blocks in
+     place and a hard link shares the same inode. A filesystem without reflink needs a fallback
+     (for example, the current copy under the lock).
+   - (c) Dropped: a checkpoint does not give a stable file while writes continue.
+   - (d) To evaluate: take a read transaction under the lock only to record the position, then
+     export the database from that transaction. This is MVCC-based and may grow the primary's
+     WAL or version storage for large databases.
+3. **Relay.** Lift the primary-only parts of the replication code so a replica can serve `L`,
+   `S`, `T`, `U`:
+   - Epoch, history and the database path are primary globals (`wlog.g_history`,
+     `wlog.g_db_path`). A replica keeps its own copies in `<db>.repl/`, and `snapRoot` returns
+     an empty path on a replica. Move these into a structure both roles use.
+   - `replsrc.init()` must run on the replica. `noteAck` locks `g_rmu` without checking that it
+     was initialised.
+   - `g_last_commit` and the `W` request are correct only on the primary; a relay reports its
+     own `applied` and `flushed`.
+   - Retention: `replica.zig` trims the log up to its own `applied` position. A relay must keep
+     what its children still need, so trimming uses the minimum of its own position and the
+     children's `retainFrom`.
+   - Sync commit: a child's acknowledgement does not reach the primary, so
+     `duck.sync_replicas = 1` counts only the relay's copy. Define this in the design.
+   - Latency adds up per hop, because each relay confirms only after it has flushed.
+   - A relay that resnapshots makes all its children resnapshot at once. Limit how many
+     children may resnapshot concurrently.
+   - Test: a 3-node chain (primary -> relay -> replica); a relay restart resumes from its own
+     log; a child resnapshots from its relay.
+4. **Topology config.** `duck.upstream` (the node to copy from: primary or relay) replaces the
+   single `duck.primary_conninfo` meaning. `max_replicas` becomes a configured value, stored in
+   dynamically allocated memory. `replication_status()` reports the tree.
 5. **Failover over the tree.** Re-point the children of a failed relay to another upstream.
-   Reuse the epoch and history checks already in `wlog.zig` (`historyAllows`).
-6. **Tests and benchmarks.** E2E: 4-node tree, a relay dying and coming back, a promotion.
-   Perf: primary write latency with 0, 4 and 16 replicas joining.
+   `logRead` returns `need_snapshot` when a child's position is ahead of the new upstream
+   (`from > have`). If the epoch and the byte stream match, the child should resume instead of
+   resnapshotting. Reuse the epoch and history checks in `wlog.zig` (`historyAllows`).
+6. **Tests and benchmarks.** E2E: 4-node tree, relay down and back up, promotion. Perf: primary
+   write latency with 0, 4 and 16 replicas joining.
 
 ## Decisions needed
 
-- What "multi-node" means here: full copies of the whole database on every node (assumed in
-  this plan), or each node holds a subset of tables or partitions. A subset changes phase 2
-  and 3, because a snapshot and a log would be filtered.
-- Whether `node/` (the read node, `node/DESIGN.md`) is a replica of this tree (it would use
+- Full copies or a subset of tables (phase 0).
+- Whether `node/` (the read node, `node/DESIGN.md`) is a replica in this tree (it would use
   `duck.log_read` and `duck.snapshot_read` from an upstream) or a separate system.
+- Which phase-2 option to take: (a), (b), or (d).
 
 ## Risks
 
-- A relay adds a second copy of the log on every relay. Disk use grows with the tree depth.
-- The retention rule (`retainFrom`, 10 minutes, `duck.log_keep_size`) applies on each
-  relay, and a relay behind its own upstream must keep what its children still need.
-- Sync commit counts only replicas of the primary. Commits confirmed by a relay's children
-  are not counted, unless phase 3 defines it.
+- Every node must share the log encryption key. The nonce is `(gen, position)`, so a relay
+  must keep each record's `gen` unchanged.
+- A relay adds a second copy of the log at every hop. Disk use grows with the depth of the tree.
+- Several relays resnapshotting at once can stall the primary; see the concurrency limit in
+  phase 3.
