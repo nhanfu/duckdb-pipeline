@@ -101,7 +101,9 @@ Status: plan, revised after review. No code changed yet.
 - Phase 3: done for the points that need a test. Retention (relay keeps what its children
   need), wait-path log spam, epoch on receive, one snapshot at a time per relay, and a
   four-node chain. Not done: the wait-versus-divergence case (not reproduced).
-- Phase 4: partly done. `duck.upstream` takes an ordered list of upstreams; the reader
+- Phase 4: partly done. `max_replicas` is configurable (`duck.max_replicas`), and a relay's
+  status lists its readers. Items below are the rest of phase 4.
+- Phase 4 (earlier notes): `duck.upstream` takes an ordered list of upstreams; the reader
   uses the first that answers and moves on when a read fails. `replication_status` reports
   the index and count. Not done: `duck.upstream` replaces `duck.log_source_conninfo` (the old
   name still works), `max_replicas` is still a fixed 32, and the status does not show the
@@ -110,8 +112,10 @@ Status: plan, revised after review. No code changed yet.
   promotion. A reader moves to the next upstream when its relay is down (test
   "upstream list"). Not done: children are not re-pointed by the server; the list is set in
   configuration, and a reader that is ahead of its new upstream is not tested.
-- Phase 6: partly done. 4-node chain test exists. Promotion and relay-down tests exist. The
-  benchmark with 0, 4 and 16 replicas is not done.
+- Phase 6: partly done. 4-node chain test, promotion and relay-down tests exist. The
+  fan-out benchmark (0, 4, 16 replicas, `perf fanout`) is written and run once: autocommit
+  insert p50 6.3 ms, 9.7 ms, 20.9 ms. One run only, so the numbers are not yet repeated or
+  stable.
 - `node/`: design only. No `build.zig` and no code yet.
 
 ## Decisions needed (old list, kept for reference)
