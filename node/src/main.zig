@@ -2,6 +2,7 @@ const std = @import("std");
 const config = @import("config.zig");
 const format = @import("format.zig");
 const record = @import("record.zig");
+const replay = @import("replay.zig");
 
 pub const version = "0.1.0";
 
@@ -29,4 +30,5 @@ test {
     _ = config;
     _ = format;
     _ = record;
+    _ = replay;
 }

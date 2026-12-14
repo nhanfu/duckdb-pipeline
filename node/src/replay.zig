@@ -1,0 +1,184 @@
+//! Replays the primary's log records into a DuckDB file. Mirrors the replica's rules
+//! (src/common/replica.zig applyOne): a frame runs as soon as it is read, except a commit
+//! intent, which waits for the session's next commit or abort record. Each log session is one
+//! DuckDB connection of the same database.
+const std = @import("std");
+const c = @import("duckc");
+const record = @import("record.zig");
+
+const gpa = std.heap.c_allocator;
+
+pub const Error = error{
+    OpenFailed,
+    ReplayFailed,
+    Unresolved,
+    InDoubt,
+    Unsupported,
+    OutOfMemory,
+};
+
+/// A record as the replay reads it: header plus decrypted payload.
+pub const Entry = struct { h: record.Header, payload: []const u8 };
+
+pub const Replay = struct {
+    db: c.duckdb_database,
+    sessions: std.AutoHashMap(u64, c.duckdb_connection),
+
+    pub fn open(path: [:0]const u8) Error!Replay {
+        var db: c.duckdb_database = undefined;
+        if (c.duckdb_open(path.ptr, &db) != c.DuckDBSuccess) return error.OpenFailed;
+        return .{ .db = db, .sessions = std.AutoHashMap(u64, c.duckdb_connection).init(gpa) };
+    }
+
+    pub fn close(self: *Replay) void {
+        var it = self.sessions.valueIterator();
+        while (it.next()) |conn| closeConn(conn.*);
+        self.sessions.deinit();
+        c.duckdb_close(&self.db);
+    }
+
+    /// Applies the records in order. `entries` holds the whole batch, so a commit intent can
+    /// look ahead to its session's decision.
+    pub fn apply(self: *Replay, entries: []const Entry) Error!void {
+        for (entries, 0..) |e, i| {
+            switch (e.h.kind) {
+                .frame => {
+                    if (e.h.req != 'Q') return error.Unsupported;
+                    const fp = splitFrame(e.payload) orelse return error.ReplayFailed;
+                    if (e.h.flags & record.flag_intent != 0) {
+                        switch (try self.resolution(entries[i + 1 ..], e.h.session)) {
+                            .commit => try self.run(e.h.session, fp.sql),
+                            .abort => try self.run(e.h.session, "ROLLBACK"),
+                            .in_doubt => return error.InDoubt,
+                        }
+                    } else {
+                        try self.run(e.h.session, fp.sql);
+                    }
+                },
+                .commit, .abort => {},
+                .close => self.closeSession(e.h.session),
+                .restart => self.closeAll(),
+                .in_doubt => return error.InDoubt,
+                .epoch => return error.Unsupported,
+                _ => return error.Unsupported,
+            }
+        }
+    }
+
+    const Decision = enum { commit, abort, in_doubt };
+
+    /// The decision for a commit intent of `session`: the next commit or abort record of that
+    /// session. A restart or an in-doubt record means the outcome is unknown.
+    fn resolution(self: *Replay, rest: []const Entry, session: u64) Error!Decision {
+        _ = self;
+        for (rest) |e| {
+            switch (e.h.kind) {
+                .restart, .in_doubt => return .in_doubt,
+                .epoch => return error.Unsupported,
+                .commit => if (e.h.session == session) return .commit,
+                .abort => if (e.h.session == session) return .abort,
+                else => {},
+            }
+        }
+        return error.Unresolved;
+    }
+
+    fn connFor(self: *Replay, session: u64) Error!c.duckdb_connection {
+        if (self.sessions.get(session)) |conn| return conn;
+        var conn: c.duckdb_connection = undefined;
+        if (c.duckdb_connect(self.db, &conn) != c.DuckDBSuccess) return error.ReplayFailed;
+        self.sessions.put(session, conn) catch return error.OutOfMemory;
+        return conn;
+    }
+
+    fn run(self: *Replay, session: u64, sql: []const u8) Error!void {
+        const conn = try self.connFor(session);
+        const z = gpa.allocSentinel(u8, sql.len, 0) catch return error.OutOfMemory;
+        defer gpa.free(z);
+        @memcpy(z[0..sql.len], sql);
+        var r: c.duckdb_result = undefined;
+        defer c.duckdb_destroy_result(&r);
+        if (c.duckdb_query(conn, z.ptr, &r) != c.DuckDBSuccess) return error.ReplayFailed;
+    }
+
+    fn closeSession(self: *Replay, session: u64) void {
+        if (self.sessions.fetchRemove(session)) |kv| closeConn(kv.value);
+    }
+
+    fn closeAll(self: *Replay) void {
+        var it = self.sessions.valueIterator();
+        while (it.next()) |conn| closeConn(conn.*);
+        self.sessions.clearRetainingCapacity();
+    }
+
+    fn closeConn(conn: c.duckdb_connection) void {
+        var r: c.duckdb_result = undefined;
+        _ = c.duckdb_query(conn, "ROLLBACK", &r);
+        c.duckdb_destroy_result(&r);
+        var cn = conn;
+        c.duckdb_disconnect(&cn);
+    }
+};
+
+/// A frame payload: a 2-byte tag length, the tag, then the request text. The request kind is
+/// the frame header's req byte.
+pub const FrameParts = struct { tag: []const u8, sql: []const u8 };
+
+pub fn splitFrame(p: []const u8) ?FrameParts {
+    if (p.len < 2) return null;
+    const n = std.mem.readInt(u16, p[0..2], .little);
+    if (p.len < 2 + n) return null;
+    return .{ .tag = p[2 .. 2 + n], .sql = p[2 + n ..] };
+}
+
+test "splitFrame reads the tag and the request text" {
+    const payload = [_]u8{ 2, 0, 'a', 'b', 'S', 'E', 'L' };
+    const f = splitFrame(&payload).?;
+    try std.testing.expectEqualStrings("ab", f.tag);
+    try std.testing.expectEqualStrings("SEL", f.sql);
+}
+
+fn scalarText(db: c.duckdb_database, sql: [:0]const u8, a: std.mem.Allocator) ![]u8 {
+    var conn: c.duckdb_connection = undefined;
+    if (c.duckdb_connect(db, &conn) != c.DuckDBSuccess) return error.ReplayFailed;
+    defer c.duckdb_disconnect(&conn);
+    var r: c.duckdb_result = undefined;
+    defer c.duckdb_destroy_result(&r);
+    if (c.duckdb_query(conn, sql.ptr, &r) != c.DuckDBSuccess) return error.ReplayFailed;
+    const v = c.duckdb_value_varchar(&r, 0, 0);
+    defer c.duckdb_free(v);
+    return a.dupe(u8, std.mem.span(v));
+}
+
+test "replays a real primary's log segment into DuckDB" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const seg = @embedFile("fixtures/primary-kv.seg");
+    const key = record.deriveKey("0201693a7fb2bd489646bb4714306fc4f0d902d8aef85aa5706cb0782ccd5fbc").?;
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(a);
+    var entries: std.ArrayList(Entry) = .empty;
+    var off: usize = 0;
+    while (off < seg.len) {
+        const d = record.decode(seg[off..], off, key, &plain, a) orelse return error.TestUnexpectedResult;
+        try entries.append(aa, .{ .h = d.h, .payload = try aa.dupe(u8, d.payload) });
+        off += @intCast(d.h.size());
+    }
+
+    const path = "node-replay-test.duckdb";
+    _ = std.c.unlink(path);
+    var rp = try Replay.open(path);
+    defer {
+        rp.close();
+        _ = std.c.unlink(path);
+    }
+    try rp.apply(entries.items);
+
+    const n = try scalarText(rp.db, "SELECT count(*) FROM kv", aa);
+    try std.testing.expectEqualStrings("2000", n);
+    const v = try scalarText(rp.db, "SELECT v FROM kv WHERE k = 1500", aa);
+    try std.testing.expectEqualStrings("b1500", v);
+}
