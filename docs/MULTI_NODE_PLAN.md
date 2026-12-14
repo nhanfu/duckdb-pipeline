@@ -144,9 +144,19 @@ Status: plan, revised after review. No code changed yet.
   password checked against the token file, simple queries only, one client at a time, the data
   file attached READ_ONLY. Checked with psql against a node synced from a real primary: the right
   token returns 2000 rows, a wrong one is refused, an INSERT is refused by the read-only attach.
-  Not done: TLS, extended query protocol, concurrent clients, and a Zig integration test of the
-  endpoint (the psql checks above were manual). Not done: TLS (OpenSSL), client authentication
-  beyond the token, and the read-key role (the node needs SELECT on `duck.encryption_key`, which is revoked from PUBLIC). Resume with new primary writes is not yet tested.
+  Also a Zig integration test (`endpoint.zig`): a loopback server, the right token returns 3 rows,
+  a wrong one is refused with 28P01; with the token check disabled the test fails. Not done:
+  TLS (OpenSSL), extended query protocol, concurrent clients, and client authentication beyond the
+  token.
+
+- Read-key role (`node/sql/read_role.sql`): USAGE on schema duck, SELECT on duck.encryption_key,
+  EXECUTE on the snapshot and log read functions. Checked on the test primary: with the grants the
+  node bootstraps (2000 rows, same checksum); without them it stops at the key read and writes no
+  file. A failed bootstrap no longer leaves a dirty state behind. The role's password is set
+  outside the repo.
+
+- Not verified: continued sync after new primary writes. The test primary's psql table `kv` is not
+  the DuckDB table the log carries, so a psql insert does not reach the node.
 
 ## Decisions needed (old list, kept for reference)
 
