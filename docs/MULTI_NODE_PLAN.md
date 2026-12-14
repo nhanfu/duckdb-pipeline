@@ -126,8 +126,13 @@ Status: plan, revised after review. No code changed yet.
   (0, 4, 16 replicas, `perf fanout`) was run four times in debug (autocommit insert p50 about
   6.4 ms, 9.6 ms and 20 ms), and twice in ReleaseFast on this machine: p50 6.5 / 5.9 ms (0
   replicas), 9.1 / 9.1 ms (4), 19.3 / 19.4 ms (16); p99 about 8 / 8 ms, 13 / 13 ms, 34 / 31 ms.
-  Not measured: other machines and other hardware, which this environment does not have. This
-  is the one item of the plan this environment cannot complete.
+  Also in a Docker container (Ubuntu 24.04, PostgreSQL 18.7 from PGDG, built from commit `466fb7b`
+  with the host's Zig and DuckDB mounted read-only): p50 7.0 / 7.1 ms (0 replicas), 9.8 / 10.1 ms
+  (4), 20.4 / 20.2 ms (16). The container shares this machine's CPU and kernel, so it checks a
+  separate userland and PostgreSQL build, not other hardware. The node test suite also passes in
+  that container (43/43).
+  Not measured: other hardware. This environment has no second machine, so the cross-machine
+  measurement stays open until one is available.
 - `node/` (option c, code written in node/): config (`src/config.zig`), format version
   (`src/format.zig`), record decoding and authentication (`src/record.zig`), replay into DuckDB
   (`src/replay.zig`), and `duck-node sync`, which reads the upstream's key and log over libpq and
