@@ -2671,3 +2671,47 @@ Datum duck_replication_status(PG_FUNCTION_ARGS)
 	pl = duck_rpc('Z', &b, &len);
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(pl, (int) len));
 }
+
+/*
+ * Read-your-writes across servers: duck.last_commit_seq() on the primary gives the log position
+ * just after the newest commit; duck.wait_seq(seq, timeout_ms) on a replica waits until it has
+ * applied the log that far (true) or the timeout passes (false). On the primary wait_seq is true
+ * once the position is on disk.
+ */
+PG_FUNCTION_INFO_V1(duck_last_commit_seq);
+Datum duck_last_commit_seq(PG_FUNCTION_ARGS)
+{
+	StringInfoData b;
+	uint32 len;
+	char *pl;
+	uint64 v;
+
+	initStringInfo(&b);
+	pl = duck_rpc('G', &b, &len);
+	if (len < 8)
+		ereport(ERROR, (errmsg("duck: short answer from the SQL endpoint")));
+	memcpy(&v, pl, 8);
+	PG_RETURN_INT64((int64) v);
+}
+
+PG_FUNCTION_INFO_V1(duck_wait_seq);
+Datum duck_wait_seq(PG_FUNCTION_ARGS)
+{
+	StringInfoData b;
+	uint32 len;
+	char *pl;
+	int64 seq = PG_GETARG_INT64(0);
+	int32 ms = PG_GETARG_INT32(1);
+
+	if (seq < 0)
+		ereport(ERROR, (errmsg("duck: the position must not be negative")));
+	if (ms < 0)
+		ms = 0;
+	if (ms > 300000)
+		ereport(ERROR, (errmsg("duck: wait at most 300000 ms")));
+	initStringInfo(&b);
+	rpc_put_u64(&b, (uint64) seq);
+	rpc_put_u32(&b, (uint32) ms);
+	pl = duck_rpc('W', &b, &len);
+	PG_RETURN_BOOL(len >= 1 && pl[0] == 1);
+}

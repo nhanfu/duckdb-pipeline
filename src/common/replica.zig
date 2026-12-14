@@ -43,12 +43,44 @@ const Status = struct {
 
 var g_st: Status = .{};
 var g_stmu: c.pthread_mutex_t = undefined;
+/// Signalled each time the applied position moves (duck.wait_seq waits on it).
+var g_stcv: c.pthread_cond_t = undefined;
 var g_stinit = false;
 
 fn stInit() void {
     if (g_stinit) return;
     _ = c.pthread_mutex_init(&g_stmu, null);
+    _ = c.pthread_cond_init(&g_stcv, null);
     g_stinit = true;
+}
+
+fn setApplied(pos: u64) void {
+    _ = c.pthread_mutex_lock(&g_stmu);
+    g_st.applied = pos;
+    g_st.last_apply_ms = msNow();
+    _ = c.pthread_cond_broadcast(&g_stcv);
+    _ = c.pthread_mutex_unlock(&g_stmu);
+}
+
+fn appliedPos() u64 {
+    _ = c.pthread_mutex_lock(&g_stmu);
+    defer _ = c.pthread_mutex_unlock(&g_stmu);
+    return g_st.applied;
+}
+
+/// Waits until this replica has applied the log up to `seq` (a position from
+/// duck.last_commit_seq() on the primary), or `timeout_ms` passes. True when it has.
+pub fn waitApplied(seq: u64, timeout_ms: u32) bool {
+    stInit();
+    _ = c.pthread_mutex_lock(&g_stmu);
+    defer _ = c.pthread_mutex_unlock(&g_stmu);
+    const deadline = msNow() + timeout_ms;
+    while (g_st.applied < seq) {
+        const now = msNow();
+        if (now >= deadline) return false;
+        dlog.timedWait(&g_stcv, &g_stmu, @intCast(@min(deadline - now, 1000)));
+    }
+    return true;
 }
 
 fn setStatus(comptime f: []const u8, v: anytype) void {
@@ -445,8 +477,7 @@ const Applier = struct {
                 off += @intCast(rec.h.size());
                 self.sf.st.applied = next;
             }
-            setStatus("applied", self.sf.st.applied);
-            setStatus("last_apply_ms", msNow());
+            setApplied(self.sf.st.applied);
         }
     }
 
@@ -519,6 +550,31 @@ const Applier = struct {
     }
 };
 
+/// Runs the Applier on its own thread, so receiving (and acknowledging) the log never waits for
+/// DuckDB to apply it: a synchronous commit on the primary waits only for the log to be on disk here.
+const ApplyThread = struct {
+    ap: *Applier,
+    stop: std.atomic.Value(bool) = .init(false),
+    /// 0 running, 1 diverged, 2 failed, 3 stopped.
+    result: std.atomic.Value(u8) = .init(0),
+
+    fn main(self: *ApplyThread) void {
+        while (true) {
+            const seen = self.ap.log.flushedPos();
+            self.ap.applyAvailable() catch |e| {
+                if (e != error.Diverged) std.debug.print("duck: replica cannot apply the log: {s}\n", .{@errorName(e)});
+                self.result.store(if (e == error.Diverged) 1 else 2, .release);
+                return;
+            };
+            if (self.stop.load(.acquire)) {
+                self.result.store(3, .release);
+                return;
+            }
+            _ = self.ap.log.waitFlushed(seen, 100);
+        }
+    }
+};
+
 fn sleepOrStop(ms: u32, should_stop: ?*const fn () bool) bool {
     var left = ms;
     while (left > 0) {
@@ -559,8 +615,24 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         ap.sf.close();
     }
     setStatus("epoch", start.epoch);
-    setStatus("applied", start.applied);
+    setApplied(start.applied);
     setStatus("received", log.end);
+
+    // Apply what is already here first (also after a restart), so a promotion finds it done.
+    ap.applyAvailable() catch |e| switch (e) {
+        error.Diverged => {
+            forgetState(db_path);
+            return .resnapshot;
+        },
+        else => return e,
+    };
+    var at: ApplyThread = .{ .ap = &ap };
+    const thread = try std.Thread.spawn(.{}, ApplyThread.main, .{&at});
+    var joined = false;
+    defer if (!joined) {
+        at.stop.store(true, .release);
+        thread.join();
+    };
 
     var name_buf: [64]u8 = undefined;
     var host: [64]u8 = undefined;
@@ -578,18 +650,40 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
     var trim_tick: u32 = 0;
+    // The applier thread has its own (ap.plain); this one checks records as they arrive.
+    var check_plain: std.ArrayList(u8) = .empty;
+    defer check_plain.deinit(gpa);
 
     while (true) {
         if (should_stop) |stop| if (stop()) return .stopped;
-        // Apply what is already here first (also after a restart), so a promotion finds it done.
-        ap.applyAvailable() catch |e| switch (e) {
-            error.Diverged => {
+        switch (at.result.load(.acquire)) {
+            0 => {},
+            1 => {
                 forgetState(db_path);
                 return .resnapshot;
             },
-            else => return e,
-        };
+            else => return error.ApplyFailed,
+        }
         if (promoted()) {
+            // Finish applying everything received before the worker restarts as the primary.
+            at.stop.store(true, .release);
+            thread.join();
+            joined = true;
+            switch (at.result.load(.acquire)) {
+                1 => {
+                    forgetState(db_path);
+                    return .resnapshot;
+                },
+                2 => return error.ApplyFailed,
+                else => {},
+            }
+            ap.applyAvailable() catch |e| switch (e) {
+                error.Diverged => {
+                    forgetState(db_path);
+                    return .resnapshot;
+                },
+                else => return e,
+            };
             std.debug.print("duck: this server was promoted; the worker restarts as the primary\n", .{});
             return .promoted;
         }
@@ -605,7 +699,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         const a = arena.allocator();
         const params = [_][:0]const u8{
             num(a, log.end),            num(a, read_chunk),        num(a, 500),
-            num(a, log.flushedPos()),   num(a, ap.sf.st.applied),  num(a, ap.sf.st.epoch),
+            num(a, log.flushedPos()),   num(a, appliedPos()),      num(a, start.epoch),
             name_z,
         };
         if (!callBytes(conn.?, "SELECT duck.log_read($1::bigint, $2::int, $3::int, $4::bigint, $5::bigint, $6::bigint, $7)", &params, &buf, gpa) or buf.items.len < 9) {
@@ -629,7 +723,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         var off: usize = 0;
         var pos = log.end;
         while (off < recs.len) {
-            const rec = dlog.decodeRecord(recs[off..], pos, key, &ap.plain, gpa) orelse {
+            const rec = dlog.decodeRecord(recs[off..], pos, key, &check_plain, gpa) orelse {
                 std.debug.print("duck: replica got a log record it cannot read at position {d}; asking again\n", .{pos});
                 break;
             };
@@ -649,7 +743,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         try log.sync();
         setStatus("received", log.end);
         trim_tick += 1;
-        if (trim_tick % 256 == 0) log.trim(ap.sf.st.applied);
+        if (trim_tick % 256 == 0) log.trim(appliedPos());
     }
 }
 
