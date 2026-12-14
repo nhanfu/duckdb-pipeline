@@ -133,37 +133,6 @@ make_duck_plan(Plan *orig, List *tlist, char *sql, List *columns, List *exprs)
 	return (Plan *) cs;
 }
 
-/*
- * Row locks of compat tables (FOR UPDATE and the like) are not taken yet: their rows are not in
- * the Postgres table that a LockRows node would lock. Removing the clause keeps the rest of the
- * query as it is.
- */
-static bool
-strip_rowmarks_walker(Node *node, void *context)
-{
-	if (node == NULL)
-		return false;
-	if (IsA(node, Query))
-	{
-		Query	   *q = (Query *) node;
-		List	   *kept = NIL;
-		ListCell   *lc;
-
-		foreach(lc, q->rowMarks)
-		{
-			RowMarkClause *rc = lfirst(lc);
-			RangeTblEntry *rte = rt_fetch(rc->rti, q->rtable);
-
-			if (rte->rtekind == RTE_RELATION && duckpg_is_compat_relation(rte->relid))
-				continue;
-			kept = lappend(kept, rc);
-		}
-		q->rowMarks = kept;
-		return query_tree_walker(q, strip_rowmarks_walker, context, 0);
-	}
-	return expression_tree_walker(node, strip_rowmarks_walker, context);
-}
-
 static PlannedStmt *
 duckpg_planner(Query *parse, const char *query_string, int cursorOptions, ParamListInfo boundParams)
 {
@@ -181,8 +150,6 @@ duckpg_planner(Query *parse, const char *query_string, int cursorOptions, ParamL
 		if (sql == NULL && why != NULL)
 			elog(DEBUG1, "duckpg: the query stays in Postgres: %s", why);
 	}
-	if (parse->utilityStmt == NULL)
-		(void) strip_rowmarks_walker((Node *) parse, NULL);
 	if (prev_planner_hook)
 		stmt = prev_planner_hook(parse, query_string, cursorOptions, boundParams);
 	else
@@ -190,6 +157,7 @@ duckpg_planner(Query *parse, const char *query_string, int cursorOptions, ParamL
 	if (sql == NULL)
 	{
 		duckpg_modify_plan(stmt);
+		duckpg_lock_plan(stmt);
 		return stmt;
 	}
 
@@ -464,7 +432,7 @@ duckpg_reader_values(DuckpgReader *r, char **row, Datum *values, bool *isnull, i
 /* ---------------------------------------------------------------- DuckScan */
 
 /* What a DuckScan reads besides the columns. */
-#define DUCKS_TARGET	1		/* the rows an UPDATE or DELETE changes: every column and the rowid */
+#define DUCKS_TARGET	1		/* rows an UPDATE or DELETE changes, or FOR UPDATE locks: every column and the rowid */
 
 typedef struct DuckRelScanState
 {
@@ -575,6 +543,14 @@ ducks_plan_path(PlannerInfo *root, RelOptInfo *rel, struct CustomPath *best_path
 	if (rel->relid == (Index) root->parse->resultRelation &&
 		(root->parse->commandType == CMD_UPDATE || root->parse->commandType == CMD_DELETE))
 		flags |= DUCKS_TARGET;
+	else
+	{
+		PlanRowMark *rc = get_plan_rowmark(root->rowMarks, rel->relid);
+
+		/* FOR UPDATE and the like (lock.c) look at the whole row they lock. */
+		if (rc != NULL && RowMarkRequiresRowShareLock(rc->markType))
+			flags |= DUCKS_TARGET;
+	}
 	pull_varattnos((Node *) rel->reltarget->exprs, rel->relid, &attrs);
 	pull_varattnos((Node *) quals, rel->relid, &attrs);
 	pull_varattnos((Node *) tlist, rel->relid, &attrs);
@@ -690,17 +666,24 @@ ducks_explain(CustomScanState *node, List *ancestors, ExplainState *es)
 	ExplainPropertyText("DuckDB", ((DuckRelScanState *) node)->sql, es);
 }
 
+typedef struct FindScan
+{
+	Index		rti;			/* 0: the scan of the rows an UPDATE or DELETE changes */
+	PlanState  *found;
+} FindScan;
+
 static bool
 find_target_walker(PlanState *ps, void *context)
 {
-	PlanState **found = context;
+	FindScan   *f = context;
 
 	if (ps == NULL)
 		return false;
 	if (IsA(ps, CustomScanState) && ((CustomScanState *) ps)->methods == &ducks_exec_methods &&
-		(((DuckRelScanState *) ps)->flags & DUCKS_TARGET))
+		(((DuckRelScanState *) ps)->flags & DUCKS_TARGET) &&
+		(f->rti == 0 || ((Scan *) ps->plan)->scanrelid == f->rti))
 	{
-		*found = ps;
+		f->found = ps;
 		return true;
 	}
 	return planstate_tree_walker(ps, find_target_walker, context);
@@ -709,21 +692,39 @@ find_target_walker(PlanState *ps, void *context)
 PlanState *
 duckpg_find_target_scan(PlanState *ps)
 {
-	PlanState  *found = NULL;
+	FindScan	f = {0, NULL};
 
-	(void) find_target_walker(ps, &found);
-	return found;
+	(void) find_target_walker(ps, &f);
+	return f.found;
 }
 
-void
+PlanState *
+duckpg_find_locked_scan(PlanState *ps, Index rti)
+{
+	FindScan	f = {rti, NULL};
+
+	(void) find_target_walker(ps, &f);
+	return f.found;
+}
+
+char	  **
 duckpg_target_row(PlanState *scan, ItemPointer tid, Datum *values, bool *isnull, int natts, int64 *rowid)
 {
 	DuckRelScanState *s = (DuckRelScanState *) scan;
 	int64		pos = ((int64) ItemPointerGetBlockNumberNoCheck(tid) << 15) + ItemPointerGetOffsetNumberNoCheck(tid) - 1;
+	char	  **row;
 
 	if (s->result == NULL || pos < 0 || pos >= list_length(s->result->rows))
 		elog(ERROR, "duckpg: no row %lld in the scan of the table being changed", (long long) pos);
-	duckpg_reader_values(&s->reader, list_nth(s->result->rows, (int) pos), values, isnull, natts, rowid);
+	row = list_nth(s->result->rows, (int) pos);
+	duckpg_reader_values(&s->reader, row, values, isnull, natts, rowid);
+	return row;
+}
+
+DuckpgReader *
+duckpg_target_reader(PlanState *scan)
+{
+	return &((DuckRelScanState *) scan)->reader;
 }
 
 /* ---------------------------------------------------------------- setup */
@@ -741,4 +742,5 @@ duckpg_query_init(void)
 	prev_planner_hook = planner_hook;
 	planner_hook = duckpg_planner;
 	duckpg_modify_init();
+	duckpg_lock_init();
 }

@@ -214,6 +214,12 @@ duckpg_conn_exec(DuckpgConn *conn, const char *sql)
 {
 	DuckpgResult *res = query(conn, sql, true);
 
+	if (res->error != NULL && strstr(res->error, "Conflict on") != NULL)
+		/* DuckDB's own check that two transactions changed the same row. */
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("could not serialize access due to concurrent update"),
+				 errdetail("DuckDB refused \"%s\": %s", sql, res->error)));
 	if (res->error != NULL)
 		ereport(ERROR, (errmsg("duckpg: DuckDB refused \"%s\": %s", sql, res->error)));
 	return res;

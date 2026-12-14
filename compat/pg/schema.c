@@ -67,6 +67,8 @@ static DuckpgConn conn = {-1, InvalidOid};
 static bool in_duck_txn = false;		/* a DuckDB transaction is open on conn */
 static bool duck_committed = false;		/* this Postgres transaction committed DuckDB */
 static bool resync_needed = false;		/* a subtransaction rolled back */
+static bool duck_dirty = false;			/* this DuckDB transaction wrote (beyond `written`) */
+static bool snapshot_stale = false;		/* a READ COMMITTED statement started since BEGIN */
 static int	utility_depth = 0;
 static List *pending = NIL;				/* relids noted since the last reconcile */
 static List *touched = NIL;				/* relids reconciled in this transaction */
@@ -294,6 +296,22 @@ ensure_duck_txn(void)
 {
 	uint64		gen;
 
+	if (in_duck_txn && snapshot_stale)
+	{
+		/*
+		 * Under READ COMMITTED each statement sees what committed before it started. A
+		 * DuckDB transaction that has only read starts again; one that wrote keeps its
+		 * snapshot (it cannot let go of its own changes).
+		 */
+		snapshot_stale = false;
+		if (written == NIL && touched == NIL && pending == NIL && !duck_dirty)
+		{
+			in_duck_txn = false;
+			if (!duckpg_conn_try(&conn, "ROLLBACK"))
+				duckpg_conn_close(&conn);
+		}
+	}
+	snapshot_stale = false;
 	if (in_duck_txn)
 		return;
 	if (!callbacks_registered)
@@ -318,6 +336,7 @@ ensure_duck_txn(void)
 	gen = duckpg_worker_generation(MyDatabaseId);
 	if ((uint64) stored_generation() == gen)
 		return;
+	duck_dirty = true;
 	reconcile_all();
 	(void) duckpg_conn_exec(&conn, psprintf("UPDATE duckpg_meta.state SET generation = " INT64_FORMAT, (int64) gen));
 }
@@ -332,6 +351,20 @@ duckpg_session(void)
 {
 	ensure_duck_txn();
 	return &conn;
+}
+
+/* Called as each statement starts (an ExecutorStart hook in lock.c). */
+void
+duckpg_statement_start(void)
+{
+	if (in_duck_txn && !IsolationUsesXactSnapshot())
+		snapshot_stale = true;
+}
+
+bool
+duckpg_table_reshaped(Oid relid)
+{
+	return list_member_oid(touched, relid);
 }
 
 /* ---------------------------------------------------------------- one table */
@@ -770,6 +803,8 @@ reset_txn_state(void)
 	written = NIL;
 	partition_cmds = NIL;
 	resync_needed = false;
+	duck_dirty = false;
+	snapshot_stale = false;
 	utility_depth = 0;
 	in_duck_txn = false;
 	duck_committed = false;

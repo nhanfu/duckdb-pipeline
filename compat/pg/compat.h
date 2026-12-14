@@ -103,8 +103,14 @@ extern void duckpg_reader_init(DuckpgReader *r, TupleDesc desc, List *attnos, bo
 extern void duckpg_reader_values(DuckpgReader *r, char **row, Datum *values, bool *isnull, int natts, int64 *rowid);
 /* The DuckScan under `ps` that reads the rows an UPDATE or DELETE changes, or NULL. */
 extern struct PlanState *duckpg_find_target_scan(struct PlanState *ps);
-/* The row of that scan whose row identity is `tid`: every column and the DuckDB rowid. */
-extern void duckpg_target_row(struct PlanState *scan, ItemPointer tid, Datum *values, bool *isnull, int natts, int64 *rowid);
+/* The DuckScan under `ps` of range table entry `rti` that reads the rows FOR UPDATE locks. */
+extern struct PlanState *duckpg_find_locked_scan(struct PlanState *ps, Index rti);
+/*
+ * The row of such a scan whose row identity is `tid`: every column and the DuckDB rowid.
+ * Returns the row as DuckDB gave it (the text of each value, as its reader reads it).
+ */
+extern char **duckpg_target_row(struct PlanState *scan, ItemPointer tid, Datum *values, bool *isnull, int natts, int64 *rowid);
+extern DuckpgReader *duckpg_target_reader(struct PlanState *scan);
 
 /* modify.c: writes to compat tables */
 extern void duckpg_modify_init(void);
@@ -119,5 +125,33 @@ extern void duckpg_truncate(List *relids);
 extern char *duckpg_value_sql(Form_pg_attribute att, Datum v, bool isnull);
 /* Gives the rows a new column's value after ALTER TABLE ... ADD COLUMN (schema.c). */
 extern void duckpg_fill_new_column(Relation rel, Form_pg_attribute att);
+
+/* lock.c: row locks of compat tables */
+extern void duckpg_lock_init(void);
+/* Replaces the row locking of compat tables in `stmt` (LockRows) with DuckLockRows. */
+extern void duckpg_lock_plan(struct PlannedStmt *stmt);
+/* The identity of a row for row locks: its primary key, or its DuckDB rowid. */
+extern uint64 duckpg_row_key(Relation rel, Datum *values, bool *isnull, int64 rowid);
+/*
+ * Locks a row of `rel` in `mode` (a LockTupleMode). With `skip` (SKIP LOCKED) returns false
+ * when another transaction holds a lock that conflicts; with `nowait` raises an error then.
+ */
+extern bool duckpg_lock_row(Relation rel, int mode, uint64 key, bool nowait, bool skip);
+/*
+ * Checks that the row this transaction read (`row`, as `reader` reads it, with `values` and
+ * `rowid`) is still the last committed version: raises "could not serialize access" when
+ * another transaction changed or deleted it since. Rows this transaction wrote pass.
+ */
+extern void duckpg_check_row_current(Relation rel, DuckpgReader *reader, char **row, Datum *values,
+									 bool *isnull, int64 rowid, uint64 key);
+/* Locks and checks a row that an UPDATE (or ON CONFLICT DO UPDATE) or DELETE changes. */
+extern void duckpg_lock_changed_row(Relation rel, int mode, DuckpgReader *reader, char **row,
+									Datum *values, bool *isnull, int64 rowid);
+/* Notes that this transaction wrote the row `key` of `relid`. */
+extern void duckpg_note_row_written(Oid relid, uint64 key);
+/* Whether the DuckDB transaction must start again before a statement (READ COMMITTED). */
+extern void duckpg_statement_start(void);
+/* True when this transaction changed the shape of `relid` in DuckDB (schema.c). */
+extern bool duckpg_table_reshaped(Oid relid);
 
 #endif

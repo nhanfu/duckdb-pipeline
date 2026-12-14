@@ -19,7 +19,10 @@
  * COPY FROM goes the same way (duckpg_copy_from), and so does TRUNCATE. A new column with a
  * default gives every row its value (duckpg_fill_new_column).
  *
- * Not done here yet (later parts of the plan): row locks, unique and foreign key checks,
+ * Each row that UPDATE or DELETE changes is locked first (lock.c), and so is the existing row
+ * of ON CONFLICT DO UPDATE.
+ *
+ * Not done here yet (later parts of the plan): unique and foreign key checks,
  * triggers (a write that would fire a trigger of the user's own fails instead), undo for
  * savepoints.
  */
@@ -45,6 +48,8 @@
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "nodes/extensible.h"
+#include "nodes/lockoptions.h"
+#include "utils/datum.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
@@ -300,6 +305,7 @@ typedef struct DuckModifyState
 	ResultRelInfo *rri;
 	PlanState  *child;
 	PlanState  *target;			/* the DuckScan of the rows to change (UPDATE, DELETE) */
+	Bitmapset  *keycols;		/* columns a foreign key may point to (offset as in pull_varattnos) */
 	AttrNumber	ctid_attno;
 	List	   *update_cols;
 	Bitmapset  *generated;		/* stored generated columns */
@@ -319,6 +325,7 @@ typedef struct DuckModifyState
 	TupleTableSlot *oc_slot;
 	ExprState  *oc_where;
 	int64		first_new_rowid;	/* rowids from here on were inserted by this statement */
+	char	  **existing_raw;	/* the row in s->existing as DuckDB gave it */
 } DuckModifyState;
 
 static Node *dmod_create_state(CustomScan *cscan);
@@ -521,6 +528,8 @@ dmod_begin(CustomScanState *node, EState *estate, int eflags)
 	}
 	if (s->op == CMD_UPDATE)
 		s->update_cols = linitial(mt->updateColnosLists);
+	if (s->op == CMD_UPDATE || s->op == CMD_INSERT)
+		s->keycols = RelationGetIndexAttrBitmap(s->rel, INDEX_ATTR_BITMAP_KEY);
 	s->changed = rowid_set(CurrentMemoryContext);
 
 	if (mt->returningLists != NIL)
@@ -686,7 +695,10 @@ find_conflict(DuckModifyState *s, EState *estate, int64 *rowid)
 					same = DatumGetBool(FunctionCall2Coll(&a->eq[k], a->index->rd_indcollation[k], key[k], other[k]));
 			}
 			if (same)
+			{
+				s->existing_raw = lfirst(rc);
 				return true;
+			}
 		}
 	}
 	return false;
@@ -720,6 +732,38 @@ update_row(DuckModifyState *s, int64 rowid, List *cols)
 	(void) duckpg_conn_exec(duckpg_session(), sql.data);
 }
 
+/*
+ * Locks the row an UPDATE changes: FOR UPDATE when a column that a foreign key may point to
+ * gets another value, FOR NO KEY UPDATE otherwise (as heap_update decides).
+ */
+static void
+lock_updated_row(DuckModifyState *s, char **raw, int64 rowid)
+{
+	TupleDesc	desc = RelationGetDescr(s->rel);
+	int			mode = LockTupleNoKeyExclusive;
+	int			k = -1;
+
+	while ((k = bms_next_member(s->keycols, k)) >= 0)
+	{
+		AttrNumber	attno = k + FirstLowInvalidHeapAttributeNumber;
+		Form_pg_attribute att;
+
+		if (attno <= 0)
+			continue;
+		att = TupleDescAttr(desc, attno - 1);
+		if (s->old_slot->tts_isnull[attno - 1] != s->new_slot->tts_isnull[attno - 1] ||
+			(!s->new_slot->tts_isnull[attno - 1] &&
+			 !datum_image_eq(s->old_slot->tts_values[attno - 1], s->new_slot->tts_values[attno - 1],
+							 att->attbyval, att->attlen)))
+			mode = LockTupleExclusive;
+	}
+	duckpg_lock_changed_row(s->rel, mode, duckpg_target_reader(s->target), raw, s->old_slot->tts_values,
+							s->old_slot->tts_isnull, rowid);
+	if (mode == LockTupleExclusive)
+		duckpg_note_row_written(RelationGetRelid(s->rel),
+								duckpg_row_key(s->rel, s->new_slot->tts_values, s->new_slot->tts_isnull, rowid));
+}
+
 /* Handles one INSERT row with ON CONFLICT; false when nothing was written. */
 static bool
 insert_on_conflict(DuckModifyState *s, EState *estate, TupleTableSlot *plan_slot)
@@ -745,6 +789,17 @@ insert_on_conflict(DuckModifyState *s, EState *estate, TupleTableSlot *plan_slot
 				(errcode(ERRCODE_CARDINALITY_VIOLATION),
 				 errmsg("ON CONFLICT DO UPDATE command cannot affect row a second time"),
 				 errhint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")));
+	/* The existing row is locked before anything is computed from it, as in Postgres. */
+	{
+		ListCell   *lc;
+		int			mode = LockTupleNoKeyExclusive;
+
+		foreach(lc, s->mt->onConflictCols)
+			if (bms_is_member(lfirst_int(lc) - FirstLowInvalidHeapAttributeNumber, s->keycols))
+				mode = LockTupleExclusive;
+		duckpg_lock_changed_row(s->rel, mode, &s->reader, s->existing_raw, s->existing->tts_values,
+								s->existing->tts_isnull, rowid);
+	}
 	econtext->ecxt_scantuple = s->existing;
 	econtext->ecxt_innertuple = s->new_slot;
 	econtext->ecxt_outertuple = NULL;
@@ -807,20 +862,23 @@ dmod_exec(CustomScanState *node)
 			bool		isnull;
 			Datum		d = ExecGetJunkAttribute(plan_slot, s->ctid_attno, &isnull);
 			int64		rowid;
+			char	  **raw;
 
 			if (isnull)
 				elog(ERROR, "duckpg: a row to change has no row identity");
 			if (s->target == NULL)
 				elog(ERROR, "duckpg: the rows to change were not read from DuckDB");
 			ExecClearTuple(s->old_slot);
-			duckpg_target_row(s->target, DatumGetItemPointer(d), s->old_slot->tts_values,
-							  s->old_slot->tts_isnull, desc->natts, &rowid);
+			raw = duckpg_target_row(s->target, DatumGetItemPointer(d), s->old_slot->tts_values,
+									s->old_slot->tts_isnull, desc->natts, &rowid);
 			ExecStoreVirtualTuple(s->old_slot);
 			/* A row that the plan gives twice (a join with two matches) changes once. */
 			if (rowid_add(s->changed, rowid))
 			{
 				if (s->op == CMD_DELETE)
 				{
+					duckpg_lock_changed_row(s->rel, LockTupleExclusive, duckpg_target_reader(s->target), raw,
+											s->old_slot->tts_values, s->old_slot->tts_isnull, rowid);
 					batch_add_rowid(&s->batch, rowid);
 					ret_row = s->old_slot;
 				}
@@ -843,6 +901,7 @@ dmod_exec(CustomScanState *node)
 					}
 					ExecStoreVirtualTuple(s->new_slot);
 					complete_and_check(s, estate, s->new_slot, CMD_UPDATE);
+					lock_updated_row(s, raw, rowid);
 					update_row(s, rowid, s->update_cols);
 					ret_row = s->new_slot;
 				}

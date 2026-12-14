@@ -3,4 +3,5 @@ test {
     _ = @import("compat/schema.zig");
     _ = @import("compat/query.zig");
     _ = @import("compat/write.zig");
+    _ = @import("compat/lock.zig");
 }
