@@ -73,7 +73,21 @@ Status: plan, revised after review. No code changed yet.
 6. **Tests and benchmarks.** E2E: 4-node tree, relay down and back up, promotion. Perf: primary
    write latency with 0, 4 and 16 replicas joining.
 
-## Decisions needed
+## Decisions made
+
+- Data model: full copy on every node (phase 0).
+- Phase 2: option (a), snapshot from a relay. Reason: it removes the copy from the primary
+  entirely. Option (b) needs reflink, which ext4 (the current root filesystem) does not have.
+  Option (c) is rejected. Option (d) is logical and needs a separate check of encryption.
+- Order: phase 3 (relay) first, then phase 2(a). The relay pauses its own applier while it
+  copies, which delays only its children.
+
+## Decisions still open
+
+- Whether `node/` (the read node) is a replica in this tree or a separate system.
+- The concrete relay protocol details (see phase 3).
+
+## Decisions needed (old list, kept for reference)
 
 - Decided: full copies on every node (phase 0).
 - Whether `node/` (the read node, `node/DESIGN.md`) is a replica in this tree (it would use
