@@ -131,9 +131,11 @@ Status: plan, revised after review. No code changed yet.
   (`src/replay.zig`), and `duck-node sync`, which reads the upstream's key and log over libpq and
   replays them (`src/upstream.zig`, `src/sync.zig`). Checked: replay of a real primary's segment
   gives 2000 rows; a sync against a real primary reaches log position 1086, and its checksum
-  matches a reader copied from the same data. Not done: snapshot bootstrap (sync needs the log
-  from position 0), state kept between runs, the read endpoint, TLS, client authentication, and
-  the token file check.
+  matches a reader copied from the same data. Sync keeps a state file (`<data>.node`) with a
+  clean or dirty position, resumes from it, and refuses a dirty state or a data file without
+  state. Not done: snapshot bootstrap (sync needs the log from position 0), the read endpoint, TLS,
+  client authentication, and the token file check. Resume with new primary writes is not yet
+  tested.
 
 ## Decisions needed (old list, kept for reference)
 

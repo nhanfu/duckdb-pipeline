@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     if (sync_mode) {
-        const pos = sync.catchUp(init.arena.allocator(), cfg) catch |e| {
+        const pos = sync.catchUp(init.io, init.arena.allocator(), cfg) catch |e| {
             std.debug.print("duck-node: sync failed: {s}\n", .{@errorName(e)});
             std.process.exit(1);
         };

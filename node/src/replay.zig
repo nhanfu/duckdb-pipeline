@@ -23,18 +23,30 @@ pub const Entry = struct { h: record.Header, payload: []const u8 };
 pub const Replay = struct {
     db: c.duckdb_database,
     sessions: std.AutoHashMap(u64, c.duckdb_connection),
+    open_txn: std.AutoHashMap(u64, void),
 
     pub fn open(path: [:0]const u8) Error!Replay {
         var db: c.duckdb_database = undefined;
         if (c.duckdb_open(path.ptr, &db) != c.DuckDBSuccess) return error.OpenFailed;
-        return .{ .db = db, .sessions = std.AutoHashMap(u64, c.duckdb_connection).init(gpa) };
+        return .{
+            .db = db,
+            .sessions = std.AutoHashMap(u64, c.duckdb_connection).init(gpa),
+            .open_txn = std.AutoHashMap(u64, void).init(gpa),
+        };
     }
 
     pub fn close(self: *Replay) void {
         var it = self.sessions.valueIterator();
         while (it.next()) |conn| closeConn(conn.*);
         self.sessions.deinit();
+        self.open_txn.deinit();
         c.duckdb_close(&self.db);
+    }
+
+    /// True when no session has a transaction open: the database then holds exactly the records
+    /// applied so far.
+    pub fn quiet(self: *Replay) bool {
+        return self.open_txn.count() == 0;
     }
 
     /// Applies the records in order. `entries` holds the whole batch, so a commit intent can
@@ -51,13 +63,25 @@ pub const Replay = struct {
                             .abort => try self.run(e.h.session, "ROLLBACK"),
                             .in_doubt => return error.InDoubt,
                         }
+                        _ = self.open_txn.remove(e.h.session);
                     } else {
                         try self.run(e.h.session, fp.sql);
+                        if (startsWithWord(fp.sql, "BEGIN") or startsWithWord(fp.sql, "START")) {
+                            self.open_txn.put(e.h.session, {}) catch return error.OutOfMemory;
+                        } else if (startsWithWord(fp.sql, "COMMIT") or startsWithWord(fp.sql, "END") or startsWithWord(fp.sql, "ROLLBACK")) {
+                            _ = self.open_txn.remove(e.h.session);
+                        }
                     }
                 },
                 .commit, .abort => {},
-                .close => self.closeSession(e.h.session),
-                .restart => self.closeAll(),
+                .close => {
+                    self.closeSession(e.h.session);
+                    _ = self.open_txn.remove(e.h.session);
+                },
+                .restart => {
+                    self.closeAll();
+                    self.open_txn.clearRetainingCapacity();
+                },
                 .in_doubt => return error.InDoubt,
                 .epoch => return error.Unsupported,
                 _ => return error.Unsupported,
@@ -106,6 +130,7 @@ pub const Replay = struct {
     }
 
     fn closeAll(self: *Replay) void {
+        self.open_txn.clearRetainingCapacity();
         var it = self.sessions.valueIterator();
         while (it.next()) |conn| closeConn(conn.*);
         self.sessions.clearRetainingCapacity();
@@ -119,6 +144,19 @@ pub const Replay = struct {
         c.duckdb_disconnect(&cn);
     }
 };
+
+fn startsWithWord(sql: []const u8, word: []const u8) bool {
+    const s = std.mem.trimStart(u8, sql, " \t\r\n");
+    if (s.len < word.len) return false;
+    if (!std.ascii.eqlIgnoreCase(s[0..word.len], word)) return false;
+    return s.len == word.len or !std.ascii.isAlphanumeric(s[word.len]);
+}
+
+test "startsWithWord matches a whole first word" {
+    try std.testing.expect(startsWithWord("  begin", "BEGIN"));
+    try std.testing.expect(startsWithWord("COMMIT;", "COMMIT"));
+    try std.testing.expect(!startsWithWord("BEGINNING", "BEGIN"));
+}
 
 /// A frame payload: a 2-byte tag length, the tag, then the request text. The request kind is
 /// the frame header's req byte.
