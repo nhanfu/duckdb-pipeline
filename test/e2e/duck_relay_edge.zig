@@ -178,3 +178,43 @@ test "relay edge: a reader behind the relay's trimmed log copies a snapshot from
 fn sleep(c: *cl.Cluster, ms: i64) void {
     c.io.sleep(.fromMilliseconds(ms), .awake) catch {};
 }
+
+test "relay edge: a reader logs its wait for a relay once, not on every retry" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try cl.Cluster.init(a, std.testing.io, "duck_redge_spam_p");
+    var r = try cl.Cluster.init(a, std.testing.io, "duck_redge_spam_r");
+    var s = try cl.Cluster.init(a, std.testing.io, "duck_redge_spam_s");
+    var failed = true;
+    defer {
+        s.deinit(failed);
+        r.deinit(failed);
+        p.deinit(failed);
+    }
+    try primaryWithKv(&p);
+    _ = try p.query("INSERT INTO kv SELECT range, 'a' || range FROM range(0, 1000)");
+    try r.startStandby(&p, "");
+    try r.waitListening(try r.mainSock(), 600);
+    try waitSameKv(&p, &r, 120);
+
+    _ = try r.writeWork("replica.duckdb.pause", "");
+    sleep(&p, 1000);
+    _ = try p.query("INSERT INTO kv SELECT range, 'b' || range FROM range(1000, 2000)");
+
+    try s.startStandbyOnPort(&p, p.pg_port + 2, try relayConf(a, &r));
+    try s.waitListening(try s.mainSock(), 600);
+    try waitLog(&s, "has not received position", 60);
+    sleep(&p, 3000);
+    const log = try s.readLog();
+    const n = std.mem.count(u8, log, "has not received position");
+    try cl.expect(n <= 2, "the reader printed its wait {d} times in 3 s; it should print it once", .{n});
+
+    try r.removeFile(try r.path("replica.duckdb.pause"));
+    try waitSameKv(&p, &s, 120);
+    try noSnapshotCopy(&s);
+
+    s.stop();
+    r.stop();
+    failed = false;
+}

@@ -741,6 +741,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         else => return e,
     };
     // The epoch of the newest record received: what the primary checks against its history.
+    var relay_wait_logged = false;
     var recv_epoch = ap.sf.st.epoch;
     var at: ApplyThread = .{ .ap = &ap };
     const thread = try std.Thread.spawn(.{}, ApplyThread.main, .{&at});
@@ -833,7 +834,10 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         setStatus("primary_flushed", primary_flushed);
         if (status == replsrc.status_need_snapshot and g_log_from_relay and log.end > primary_flushed) {
             // A relay that has not received this far yet: wait for it, do not copy a new snapshot.
-            std.debug.print("duck: the relay has not received position {d} yet (it has up to {d}); waiting\n", .{ log.end, primary_flushed });
+            if (!relay_wait_logged) {
+                std.debug.print("duck: the relay has not received position {d} yet (it has up to {d}); waiting\n", .{ log.end, primary_flushed });
+                relay_wait_logged = true;
+            }
             if (sleepOrStop(200, should_stop)) return .stopped;
             continue;
         }
@@ -842,6 +846,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
             forgetState(db_path);
             return .resnapshot;
         }
+        relay_wait_logged = false;
         const recs = buf.items[9..];
         if (recs.len == 0) continue;
         // Check every record before it is kept: whole, at the right position, and authentic.
