@@ -36,15 +36,20 @@ io_all(int fd, char *buf, size_t n, bool write_side)
 }
 
 static bool
-send_frame(int fd, char kind, const char *payload)
+send_frame_n(int fd, char kind, const char *payload, size_t len)
 {
-	size_t		len = strlen(payload);
 	char		hdr[5];
 	uint32		be = pg_hton32((uint32) len);
 
 	hdr[0] = kind;
 	memcpy(hdr + 1, &be, 4);
 	return io_all(fd, hdr, 5, true) && io_all(fd, (char *) payload, len, true);
+}
+
+static bool
+send_frame(int fd, char kind, const char *payload)
+{
+	return send_frame_n(fd, kind, payload, strlen(payload));
 }
 
 static bool
@@ -136,15 +141,19 @@ duckpg_conn_close(DuckpgConn *conn)
 	conn->fd = -1;
 }
 
+/*
+ * Sends a request of `kind` with `data` and reads its answer. `sql` names the request for
+ * the after callback ('Q': the statement itself).
+ */
 static DuckpgResult *
-query(DuckpgConn *conn, const char *sql, bool raise)
+request(DuckpgConn *conn, char req, const char *data, size_t dlen, const char *sql, bool raise)
 {
 	DuckpgResult *res = palloc0(sizeof(DuckpgResult));
 	char		kind;
 	char	   *payload;
 	uint32		len;
 
-	if (conn->fd < 0 || !send_frame(conn->fd, 'Q', sql))
+	if (conn->fd < 0 || !send_frame_n(conn->fd, req, data, dlen))
 		goto broken;
 	for (;;)
 	{
@@ -210,16 +219,65 @@ broken:
 	return res;
 }
 
+static DuckpgResult *
+query(DuckpgConn *conn, const char *sql, bool raise)
+{
+	return request(conn, 'Q', sql, strlen(sql), sql, raise);
+}
+
 DuckpgResult *
 duckpg_conn_query(DuckpgConn *conn, const char *sql)
 {
 	return query(conn, sql, true);
 }
 
+void
+duckpg_conn_send(DuckpgConn *conn, char kind, const char *data, size_t len)
+{
+	if (conn->fd >= 0 && send_frame_n(conn->fd, kind, data, len))
+		return;
+	if (conn->fd >= 0)
+		close(conn->fd);
+	conn->fd = -1;
+	ereport(ERROR, (errmsg("duckpg: lost the connection to the DuckDB worker of database %u", conn->dboid)));
+}
+
+/*
+ * A request whose answer is the payload of 'B' or 'C' (replication requests): returns it and
+ * its length; raises the worker's error.
+ */
+char *
+duckpg_conn_call(DuckpgConn *conn, char kind, const char *data, size_t dlen, uint32 *out_len)
+{
+	char		k;
+	char	   *payload;
+	uint32		len;
+
+	if (conn->fd < 0 || !send_frame_n(conn->fd, kind, data, dlen) || !recv_frame(conn->fd, &k, &payload, &len))
+	{
+		if (conn->fd >= 0)
+			close(conn->fd);
+		conn->fd = -1;
+		ereport(ERROR, (errmsg("duckpg: lost the connection to the DuckDB worker of database %u", conn->dboid)));
+	}
+	if (k == 'E')
+		ereport(ERROR, (errmsg("duckpg: %s", payload)));
+	if (k != 'B' && k != 'C')
+		ereport(ERROR, (errmsg("duckpg: unexpected answer '%c' from the DuckDB worker", k)));
+	*out_len = len;
+	return payload;
+}
+
 DuckpgResult *
 duckpg_conn_exec(DuckpgConn *conn, const char *sql)
 {
-	DuckpgResult *res = query(conn, sql, true);
+	return duckpg_conn_exec_kind(conn, 'Q', sql, strlen(sql), sql);
+}
+
+DuckpgResult *
+duckpg_conn_exec_kind(DuckpgConn *conn, char kind, const char *data, size_t dlen, const char *sql)
+{
+	DuckpgResult *res = request(conn, kind, data, dlen, sql, true);
 
 	if (res->error != NULL && strstr(res->error, "Conflict on") != NULL)
 		/* DuckDB's own check that two transactions changed the same row. */

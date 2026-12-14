@@ -8,7 +8,12 @@
  *     database that was dropped and removes its files;
  *   - the worker, which opens <data_dir>/<database oid>/db.duckdb and serves it on the SQL
  *     endpoint <data_dir>/<database oid>/db.duckdb.sock (compat/zig/worker.zig);
- *   - CREATE DATABASE ... TEMPLATE <managed database>, which copies the template's DuckDB file.
+ *   - CREATE DATABASE ... TEMPLATE <managed database>, which copies the template's DuckDB file;
+ *   - replication (duckpg.log = on): the worker of each database keeps a log of the commits
+ *     of its DuckDB file (src/common/wlog.zig), and on a hot standby it copies the primary's
+ *     file and follows that log (replica.zig) instead of opening the file read-write. The
+ *     standby reaches the primary through the functions in schema duckpg of the postgres
+ *     database (repl.c), which the launcher creates there.
  *
  * Workers do not connect to their database, so DROP DATABASE and CREATE DATABASE ... TEMPLATE
  * never wait for them.
@@ -23,6 +28,8 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/xact.h"
+#include "access/xlog.h"
+#include "access/xlogrecovery.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_database.h"
@@ -67,12 +74,32 @@ PG_MODULE_MAGIC;
 PGDLLEXPORT void duckpg_launcher_main(Datum arg);
 PGDLLEXPORT void duckpg_worker_main(Datum arg);
 
-/* compat/zig/worker.zig */
-extern int duckpg_worker_run(const char *dir, const char *memory_limit, int (*should_stop)(void));
+/* compat/zig/worker.zig (Options there has the same layout) */
+typedef struct DuckpgWorkerOptions
+{
+	const char *dir;
+	const char *memory_limit;
+	int			(*should_stop) (void);
+	int			(*in_recovery) (void);
+	uint64		system_id;
+	uint32		dboid;
+	int32		log;			/* duckpg.log */
+	int32		standby;		/* the server was in recovery when the worker started */
+	int32		sync_replicas;
+	const char *dbname;
+	const char *primary_conninfo;
+	int32		sync_timeout_ms;
+} DuckpgWorkerOptions;
+
+extern int	duckpg_worker_run(const DuckpgWorkerOptions *opts);
 
 static char *duckpg_databases = NULL;
 static char *duckpg_data_dir_setting = NULL;
 static char *duckpg_memory_limit = NULL;
+static bool duckpg_log = false;
+static char *duckpg_primary_conninfo = NULL;
+static int	duckpg_sync_replicas = 1;
+static int	duckpg_sync_timeout = 10000;
 
 /* Seconds a database's worker waits after a failed start before the launcher tries again. */
 #define DUCKPG_RETRY_SECONDS 5
@@ -103,6 +130,19 @@ static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 static volatile sig_atomic_t duckpg_stop = 0;
 
 /* ---------------------------------------------------------------- settings and paths */
+
+bool
+duckpg_log_on(void)
+{
+	return duckpg_log && !RecoveryInProgress();
+}
+
+/* A hot standby whose workers follow the primary's log. */
+static bool
+duckpg_follows_primary(void)
+{
+	return duckpg_log && duckpg_primary_conninfo != NULL && duckpg_primary_conninfo[0] != '\0';
+}
 
 const char *
 duckpg_data_dir(void)
@@ -291,6 +331,12 @@ duckpg_should_stop(void)
 	return duckpg_stop || !PostmasterIsAlive();
 }
 
+static int
+duckpg_in_recovery(void)
+{
+	return GetRecoveryState() != RECOVERY_STATE_DONE;
+}
+
 static void
 duckpg_release_slot(int code, Datum arg)
 {
@@ -362,8 +408,32 @@ duckpg_worker_main(Datum arg)
 	duckpg_db_dir(dboid, dir, sizeof dir);
 	if (!duckpg_mkdir(duckpg_data_dir()) || !duckpg_mkdir(dir))
 		proc_exit(1);
-	ereport(LOG, (errmsg("duckpg: serving database \"%s\" from %s/db.duckdb", MyBgworkerEntry->bgw_extra, dir)));
-	rc = duckpg_worker_run(dir, duckpg_memory_limit, duckpg_should_stop);
+	{
+		DuckpgWorkerOptions o;
+
+		memset(&o, 0, sizeof o);
+		o.dir = dir;
+		o.memory_limit = duckpg_memory_limit;
+		o.should_stop = duckpg_should_stop;
+		o.in_recovery = duckpg_in_recovery;
+		o.system_id = GetSystemIdentifier();
+		o.dboid = dboid;
+		o.log = duckpg_log;
+		o.standby = duckpg_in_recovery();
+		o.sync_replicas = duckpg_sync_replicas;
+		o.dbname = MyBgworkerEntry->bgw_extra;
+		o.primary_conninfo = duckpg_primary_conninfo ? duckpg_primary_conninfo : "";
+		o.sync_timeout_ms = duckpg_sync_timeout;
+		if (o.standby && !duckpg_follows_primary())
+		{
+			/* The launcher starts none in recovery then; one started before is not needed. */
+			ereport(LOG, (errmsg("duckpg: database \"%s\" waits for the end of recovery", MyBgworkerEntry->bgw_extra)));
+			proc_exit(1);
+		}
+		ereport(LOG, (errmsg("duckpg: serving database \"%s\" from %s/db.duckdb%s", MyBgworkerEntry->bgw_extra, dir,
+							 o.standby ? " as a replica of the primary" : duckpg_log ? " with its replication log" : "")));
+		rc = duckpg_worker_run(&o);
+	}
 	proc_exit(rc == 0 ? 0 : 1);
 }
 
@@ -450,7 +520,7 @@ duckpg_start_worker(const DuckpgDb *d)
 	snprintf(w.bgw_name, BGW_MAXLEN, "duckpg worker %s", d->name);
 	snprintf(w.bgw_type, BGW_MAXLEN, "duckpg worker");
 	w.bgw_flags = BGWORKER_SHMEM_ACCESS;
-	w.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	w.bgw_start_time = BgWorkerStart_ConsistentState;
 	w.bgw_restart_time = BGW_NEVER_RESTART;
 	snprintf(w.bgw_library_name, BGW_MAXLEN, "duck_compat");
 	snprintf(w.bgw_function_name, BGW_MAXLEN, "duckpg_worker_main");
@@ -533,7 +603,11 @@ duckpg_launcher_scan(MemoryContext ctx, bool first)
 	ListCell   *lc;
 	int			i;
 	TimestampTz now = GetCurrentTimestamp();
+	/* In recovery only a standby that follows the primary's log serves its databases. */
+	bool		start = !RecoveryInProgress() || duckpg_follows_primary();
 
+	if (duckpg_log && !RecoveryInProgress())
+		duckpg_install_repl_functions();
 	for (i = 0; i < nknown; i++)
 		known[i].live = false;
 	foreach(lc, dbs)
@@ -551,7 +625,7 @@ duckpg_launcher_scan(MemoryContext ctx, bool first)
 			}
 			continue;
 		}
-		if (duckpg_worker_pid(d->oid) != 0)
+		if (duckpg_worker_pid(d->oid) != 0 || !start)
 			continue;
 		if (k->last_start != 0 && !TimestampDifferenceExceeds(k->last_start, now, DUCKPG_RETRY_SECONDS * 1000))
 			continue;
@@ -591,7 +665,8 @@ duckpg_launcher_main(Datum arg)
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
-	BackgroundWorkerInitializeConnection(NULL, NULL, 0);
+	/* With duckpg.log on it creates the replication functions in the postgres database. */
+	BackgroundWorkerInitializeConnection(duckpg_log ? "postgres" : NULL, NULL, 0);
 	pgstat_report_appname("duckpg launcher");
 
 	LWLockAcquire(duckpg_shared->lock, LW_EXCLUSIVE);
@@ -902,6 +977,18 @@ _PG_init(void)
 	DefineCustomStringVariable("duckpg.memory_limit",
 							   "DuckDB memory limit of each managed database, as DuckDB takes it (for example 1GB)",
 							   NULL, &duckpg_memory_limit, "1GB", PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("duckpg.log",
+							 "Keep a replication log of each managed database's DuckDB file, so that hot standbys follow it",
+							 NULL, &duckpg_log, false, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("duckpg.primary_conninfo",
+							   "On a hot standby: libpq connection string to the primary (its postgres database is used), from which the DuckDB files are copied and followed",
+							   NULL, &duckpg_primary_conninfo, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+	DefineCustomIntVariable("duckpg.sync_replicas",
+							"Standbys that must have a DuckDB commit in their own log before the commit is answered",
+							NULL, &duckpg_sync_replicas, 1, 0, 16, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("duckpg.sync_timeout",
+							"Milliseconds a DuckDB commit waits for duckpg.sync_replicas standbys",
+							NULL, &duckpg_sync_timeout, 10000, 0, INT_MAX, PGC_POSTMASTER, GUC_UNIT_MS, NULL, NULL, NULL);
 	duckpg_query_init();
 	MarkGUCPrefixReserved("duckpg");
 
@@ -919,7 +1006,7 @@ _PG_init(void)
 	snprintf(w.bgw_name, BGW_MAXLEN, "duckpg launcher");
 	snprintf(w.bgw_type, BGW_MAXLEN, "duckpg launcher");
 	w.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
-	w.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	w.bgw_start_time = BgWorkerStart_ConsistentState;
 	w.bgw_restart_time = 5;
 	snprintf(w.bgw_library_name, BGW_MAXLEN, "duck_compat");
 	snprintf(w.bgw_function_name, BGW_MAXLEN, "duckpg_launcher_main");

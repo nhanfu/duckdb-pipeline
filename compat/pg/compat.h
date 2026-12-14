@@ -22,6 +22,12 @@ extern const char *duckpg_data_dir(void);
 extern void duckpg_db_dir(Oid dboid, char *out, size_t n);
 /* The start of the worker that serves `dboid` (changes each time it starts), or 0. */
 extern uint64 duckpg_worker_generation(Oid dboid);
+/* duckpg.log is on and this server is the primary: writes carry their replica forms. */
+extern bool duckpg_log_on(void);
+
+/* repl.c: the functions a standby calls on the primary (duckpg.log) */
+/* Creates them in the postgres database when missing (the launcher, outside recovery). */
+extern void duckpg_install_repl_functions(void);
 
 /* DuckDB gives rows that the current transaction inserted rowids from here on. */
 #define DUCKPG_LOCAL_ROWID_START INT64CONST(36028797018960000)
@@ -52,9 +58,17 @@ extern DuckpgResult *duckpg_conn_exec(DuckpgConn *conn, const char *sql);
 /* Runs one statement without raising errors (for abort paths); false when it failed. */
 extern bool duckpg_conn_try(DuckpgConn *conn, const char *sql);
 extern void duckpg_conn_close(DuckpgConn *conn);
+/* Sends a frame that gets no answer; raises an error when the connection fails. */
+extern void duckpg_conn_send(DuckpgConn *conn, char kind, const char *data, size_t len);
+/* Like duckpg_conn_exec for a request of another kind; `sql` names it in errors. */
+extern DuckpgResult *duckpg_conn_exec_kind(DuckpgConn *conn, char kind, const char *data, size_t len, const char *sql);
+/* A replication request: the payload of the answer, or the worker's error raised. */
+extern char *duckpg_conn_call(DuckpgConn *conn, char kind, const char *data, size_t len, uint32 *out_len);
 
 /* schema.c */
 extern DuckpgConn *duckpg_session(void);
+/* Runs a write in the DuckDB transaction; `forms` (pairs of SQL and tag) replace it on replicas. */
+extern DuckpgResult *duckpg_exec_with_forms(const char *sql, List *forms);
 /* The DuckDB type of a compat table column of this Postgres type. */
 extern const char *duckpg_duck_type(Oid typid, int32 typmod);
 extern void duckpg_schema_init(void);

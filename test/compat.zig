@@ -7,4 +7,5 @@ test {
     _ = @import("compat/savepoint.zig");
     _ = @import("compat/constraint.zig");
     _ = @import("compat/dump.zig");
+    _ = @import("compat/replica.zig");
 }

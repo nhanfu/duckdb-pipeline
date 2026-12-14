@@ -205,7 +205,86 @@ typedef struct Batch
 	int			rows;
 	bool		delete;
 	DuckpgChecks *checks;		/* told when the rows are sent */
+	/* duckpg.log: how replicas find the rows a DELETE batch removes (see repl_cond) */
+	Oid			relid;
+	bool		by_key;			/* one DELETE whose condition is the OR of `keys` */
+	StringInfoData keys;
+	List	   *forms;			/* otherwise one form per row */
 } Batch;
+
+/* ---------------------------------------------------------------- replica forms
+ *
+ * With duckpg.log on, each write to DuckDB carries the statements that make the same change
+ * on a replica (schema.c logs them at commit). A replica's rowids differ from the primary's,
+ * so a changed row is named by its values: by the table's primary key when it has one that
+ * is checked at once (no two rows share it at any time), otherwise by every column, as DuckDB
+ * gave them, in a statement that changes one of the rows that look so. Rows that look the
+ * same are the same to Postgres, so either one may change.
+ */
+
+/* The primary key columns that name rows (offset as in pull_varattnos), or NULL. */
+static Bitmapset *
+repl_pk(Relation rel)
+{
+	return RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_PRIMARY_KEY);
+}
+
+/*
+ * The condition that a row of `rel` is the one with `values` (by primary key `pk`) or, with
+ * no key, the one `reader` read as `raw`.
+ */
+static char *
+repl_cond(Relation rel, Bitmapset *pk, Datum *values, bool *isnull, DuckpgReader *reader, char **raw)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	StringInfoData buf;
+	int			k = -1;
+	int			i;
+
+	initStringInfo(&buf);
+	if (!bms_is_empty(pk))
+	{
+		while ((k = bms_next_member(pk, k)) >= 0)
+		{
+			AttrNumber	attno = k + FirstLowInvalidHeapAttributeNumber;
+			char	   *col = psprintf("\"a%d\"", attno);
+
+			if (attno <= 0)
+				continue;
+			appendStringInfo(&buf, "%s%s", buf.len ? " AND " : "",
+							 isnull[attno - 1] ? psprintf("%s IS NULL", col)
+							 : duckpg_eq_sql(TupleDescAttr(desc, attno - 1), col, values[attno - 1]));
+		}
+		return buf.data;
+	}
+	for (i = 0; i < reader->ncols; i++)
+	{
+		AttrNumber	attno = reader->attnos[i];
+		Form_pg_attribute att = TupleDescAttr(desc, attno - 1);
+		char	   *e = duckpg_scan_column(att->atttypid, att->atttypmod, psprintf("\"a%d\"", attno));
+
+		appendStringInfo(&buf, "%s%s %s", i ? " AND " : "", e,
+						 raw[i] ? psprintf("= %s", quote_text(raw[i])) : "IS NULL");
+	}
+	if (buf.len == 0)
+		appendStringInfoString(&buf, "true");
+	return buf.data;
+}
+
+/* The WHERE clause that picks the one row `cond` names on a replica. */
+static char *
+repl_where(Oid relid, bool by_key, const char *cond)
+{
+	if (by_key)
+		return psprintf("WHERE %s", cond);
+	return psprintf("WHERE rowid IN (SELECT rowid FROM \"r%u\" WHERE %s LIMIT 1)", relid, cond);
+}
+
+static List *
+repl_form(List *forms, char *sql, char *tag)
+{
+	return lappend(lappend(forms, sql), tag);
+}
 
 static void
 batch_init_insert(Batch *b, Relation rel)
@@ -230,6 +309,10 @@ batch_init_insert(Batch *b, Relation rel)
 	b->rows = 0;
 	b->delete = false;
 	b->checks = NULL;
+	b->relid = RelationGetRelid(rel);
+	b->by_key = false;
+	b->keys.data = NULL;
+	b->forms = NIL;
 }
 
 static void
@@ -241,6 +324,10 @@ batch_init_delete(Batch *b, Relation rel)
 	b->rows = 0;
 	b->delete = true;
 	b->checks = NULL;
+	b->relid = RelationGetRelid(rel);
+	b->by_key = !bms_is_empty(repl_pk(rel));
+	initStringInfo(&b->keys);
+	b->forms = NIL;
 }
 
 static void
@@ -250,10 +337,16 @@ batch_flush(Batch *b)
 		return;
 	if (b->delete)
 		appendStringInfoChar(&b->sql, ')');
-	(void) duckpg_conn_exec(duckpg_session(), b->sql.data);
+	if (b->delete && b->by_key && b->keys.len > 0)
+		b->forms = repl_form(NIL, psprintf("DELETE FROM \"r%u\" WHERE %s", b->relid, b->keys.data),
+							 psprintf("DELETE %d", b->rows));
+	(void) duckpg_exec_with_forms(b->sql.data, b->forms);
 	b->sql.len = b->prefix;
 	b->sql.data[b->prefix] = '\0';
 	b->rows = 0;
+	b->forms = NIL;
+	if (b->keys.data)
+		resetStringInfo(&b->keys);
 	duckpg_checks_flushed(b->checks);
 }
 
@@ -286,9 +379,15 @@ batch_add_row(Batch *b, TupleDesc desc, Datum *values, bool *isnull)
 		batch_flush(b);
 }
 
+/* Adds a row to delete: its rowid here, and `cond` (repl_cond, or NULL) for replicas. */
 static void
-batch_add_rowid(Batch *b, int64 rowid)
+batch_add_rowid(Batch *b, int64 rowid, const char *cond)
 {
+	if (cond && b->by_key)
+		appendStringInfo(&b->keys, "%s(%s)", b->keys.len ? " OR " : "", cond);
+	else if (cond)
+		b->forms = repl_form(b->forms, psprintf("DELETE FROM \"r%u\" %s", b->relid, repl_where(b->relid, false, cond)),
+							 "DELETE 1");
 	appendStringInfo(&b->sql, "%s" INT64_FORMAT, b->rows ? ", " : "", rowid);
 	if (++b->rows >= BATCH_ROWS)
 		batch_flush(b);
@@ -592,9 +691,12 @@ complete_and_check(DuckModifyState *s, EState *estate, TupleTableSlot *slot, Cmd
 	slot_getallattrs(slot);
 }
 
-/* UPDATE of the row `rowid` to s->new_slot: the columns in `cols` and the generated ones. */
+/*
+ * UPDATE of the row `rowid` to s->new_slot: the columns in `cols` and the generated ones.
+ * `old` is the row before, as `reader` read it into `raw` (the replica forms name it so).
+ */
 static void
-update_row(DuckModifyState *s, int64 rowid, List *cols)
+update_row(DuckModifyState *s, int64 rowid, List *cols, TupleTableSlot *old, DuckpgReader *reader, char **raw)
 {
 	TupleDesc	desc = RelationGetDescr(s->rel);
 	StringInfoData sql;
@@ -616,8 +718,24 @@ update_row(DuckModifyState *s, int64 rowid, List *cols)
 								   s->new_slot->tts_isnull[attno - 1]));
 		first = false;
 	}
-	appendStringInfo(&sql, " WHERE rowid = " INT64_FORMAT, rowid);
-	(void) duckpg_conn_exec(duckpg_session(), sql.data);
+	{
+		List	   *forms = NIL;
+		int			set_len = sql.len;
+
+		if (duckpg_log_on())
+		{
+			Bitmapset  *pk = repl_pk(s->rel);
+			Oid			relid = RelationGetRelid(s->rel);
+
+			appendStringInfo(&sql, " %s", repl_where(relid, !bms_is_empty(pk),
+													 repl_cond(s->rel, pk, old->tts_values, old->tts_isnull, reader, raw)));
+			forms = repl_form(NIL, pstrdup(sql.data), "UPDATE 1");
+			sql.len = set_len;
+			sql.data[set_len] = '\0';
+		}
+		appendStringInfo(&sql, " WHERE rowid = " INT64_FORMAT, rowid);
+		(void) duckpg_exec_with_forms(sql.data, forms);
+	}
 }
 
 /* Whether this transaction made the version of the row `rowid` that `slot` holds. */
@@ -740,7 +858,7 @@ insert_on_conflict(DuckModifyState *s, EState *estate, TupleTableSlot *plan_slot
 	(void) rowid_add(s->changed, rowid);
 	duckpg_checks_old_row(s->checks, s->existing, s->new_slot, false);
 	duckpg_checks_new_row(s->checks, s->new_slot, s->existing, rowid, own, false);
-	update_row(s, rowid, s->mt->onConflictCols);
+	update_row(s, rowid, s->mt->onConflictCols, s->existing, &s->reader, s->existing_raw);
 	return true;
 }
 
@@ -808,7 +926,9 @@ dmod_exec(CustomScanState *node)
 					duckpg_lock_changed_row(s->rel, LockTupleExclusive, duckpg_target_reader(s->target), raw,
 											s->old_slot->tts_values, s->old_slot->tts_isnull, rowid);
 					duckpg_checks_old_row(s->checks, s->old_slot, NULL, true);
-					batch_add_rowid(&s->batch, rowid);
+					batch_add_rowid(&s->batch, rowid,
+									duckpg_log_on() ? repl_cond(s->rel, repl_pk(s->rel), s->old_slot->tts_values,
+																s->old_slot->tts_isnull, duckpg_target_reader(s->target), raw) : NULL);
 					ret_row = s->old_slot;
 				}
 				else
@@ -835,7 +955,7 @@ dmod_exec(CustomScanState *node)
 					lock_updated_row(s, raw, rowid);
 					duckpg_checks_old_row(s->checks, s->old_slot, s->new_slot, false);
 					duckpg_checks_new_row(s->checks, s->new_slot, s->old_slot, rowid, own, false);
-					update_row(s, rowid, s->update_cols);
+					update_row(s, rowid, s->update_cols, s->old_slot, duckpg_target_reader(s->target), raw);
 					ret_row = s->new_slot;
 				}
 				written = true;
@@ -1252,7 +1372,13 @@ duckpg_fill_new_column(Relation rel, Form_pg_attribute att)
 
 		if (def == NULL || (desc->constr && desc->constr->missing && desc->constr->missing[attno - 1].am_present))
 			return;
-		r = duckpg_conn_exec(conn, psprintf("SELECT rowid FROM \"r%u\"", relid));
+		DuckpgReader reader;
+		Bitmapset  *pk = repl_pk(rel);
+		Datum	   *values = palloc(sizeof(Datum) * desc->natts);
+		bool	   *nulls = palloc(sizeof(bool) * desc->natts);
+
+		duckpg_reader_init(&reader, desc, NIL, true);
+		r = duckpg_conn_exec(conn, psprintf("SELECT %s FROM \"r%u\"", reader.select_list, relid));
 		if (r->rows == NIL)
 			return;
 		duckpg_note_write(relid);
@@ -1262,10 +1388,18 @@ duckpg_fill_new_column(Relation rel, Form_pg_attribute att)
 		{
 			char	  **row = lfirst(lc);
 			bool		isnull;
+			int64		rowid;
+			char	   *set;
+			List	   *forms = NIL;
 			Datum		v = ExecEvalExprSwitchContext(es, GetPerTupleExprContext(estate), &isnull);
 
-			(void) duckpg_conn_exec(conn, psprintf("UPDATE \"r%u\" SET \"a%d\" = %s WHERE rowid = %s", relid, attno,
-												   duckpg_value_sql(att, v, isnull), row[0]));
+			duckpg_reader_values(&reader, row, values, nulls, desc->natts, &rowid);
+			set = psprintf("UPDATE \"r%u\" SET \"a%d\" = %s", relid, attno, duckpg_value_sql(att, v, isnull));
+			if (duckpg_log_on())
+				forms = repl_form(NIL, psprintf("%s %s", set, repl_where(relid, !bms_is_empty(pk),
+																		 repl_cond(rel, pk, values, nulls, &reader, row))),
+								  "UPDATE 1");
+			(void) duckpg_exec_with_forms(psprintf("%s WHERE rowid = " INT64_FORMAT, set, rowid), forms);
 			ResetPerTupleExprContext(estate);
 		}
 		FreeExecutorState(estate);
@@ -1285,19 +1419,28 @@ duckpg_fill_new_column(Relation rel, Form_pg_attribute att)
 		r = duckpg_conn_exec(conn, psprintf("SELECT %s FROM \"r%u\"", reader.select_list, relid));
 		if (r->rows != NIL)
 			duckpg_note_write(relid);
+		Bitmapset  *pk = repl_pk(rel);
+
 		foreach(lc, r->rows)
 		{
 			int64		rowid;
+			char	   *where = NULL;
+			char	   *set;
+			List	   *forms = NIL;
 
 			ExecClearTuple(slot);
 			duckpg_reader_values(&reader, lfirst(lc), slot->tts_values, slot->tts_isnull, desc->natts, &rowid);
 			ExecStoreVirtualTuple(slot);
+			if (duckpg_log_on())
+				where = repl_where(relid, !bms_is_empty(pk),
+								   repl_cond(rel, pk, slot->tts_values, slot->tts_isnull, &reader, lfirst(lc)));
 			ExecComputeStoredGenerated(rri, estate, slot, CMD_INSERT);
 			slot_getallattrs(slot);
-			(void) duckpg_conn_exec(conn, psprintf("UPDATE \"r%u\" SET \"a%d\" = %s WHERE rowid = " INT64_FORMAT,
-												   relid, attno,
-												   duckpg_value_sql(att, slot->tts_values[attno - 1], slot->tts_isnull[attno - 1]),
-												   rowid));
+			set = psprintf("UPDATE \"r%u\" SET \"a%d\" = %s", relid, attno,
+						   duckpg_value_sql(att, slot->tts_values[attno - 1], slot->tts_isnull[attno - 1]));
+			if (where)
+				forms = repl_form(NIL, psprintf("%s %s", set, where), "UPDATE 1");
+			(void) duckpg_exec_with_forms(psprintf("%s WHERE rowid = " INT64_FORMAT, set, rowid), forms);
 			ResetPerTupleExprContext(estate);
 		}
 		ExecResetTupleTable(estate->es_tupleTable, false);

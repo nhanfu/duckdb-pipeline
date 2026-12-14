@@ -43,6 +43,7 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/xact.h"
+#include "access/xlog.h"
 #include "catalog/catalog.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
@@ -79,7 +80,12 @@ static bool resync_needed = false;		/* a subtransaction rolled back */
 static bool duck_dirty = false;			/* this DuckDB transaction wrote (beyond `written`) */
 static bool snapshot_stale = false;		/* a READ COMMITTED statement started since BEGIN */
 
-/* The redo log of the DuckDB transaction: records of a uint32 length and the statement. */
+/*
+ * The redo log of the DuckDB transaction: records of a uint32 length and the statement, then
+ * (duckpg.log) a uint32 count and that many replica forms, each a uint32 length and its SQL
+ * and a uint32 length and the command tag it gives. A replica runs the forms in place of the
+ * statement: they name rows by their values, not by a DuckDB rowid, which differs there.
+ */
 typedef struct RedoMark
 {
 	SubTransactionId subid;
@@ -95,6 +101,8 @@ static off_t redo_off = 0;
 static List *redo_marks = NIL;			/* where each open subtransaction began */
 static bool replay_needed = false;		/* a subtransaction that changed DuckDB rolled back */
 static bool replaying = false;
+static List *next_forms = NIL;			/* forms of the next statement (pairs of sql, tag) */
+static void ensure_duck_txn(void);
 static bool duck_broken = false;		/* a statement failed in the DuckDB transaction */
 static bool duck_unusable = false;		/* a replay did not finish */
 static int	utility_depth = 0;
@@ -252,9 +260,21 @@ is_write(const char *sql)
 }
 
 static void
-redo_append(const char *sql)
+redo_write(const char *s)
+{
+	uint32		len = strlen(s);
+
+	BufFileWrite(redo, &len, sizeof(len));
+	BufFileWrite(redo, s, len);
+	redo_len += sizeof(len) + len;
+}
+
+static void
+redo_append(const char *sql, const char *tag)
 {
 	uint32		len = strlen(sql);
+	uint32		n;
+	ListCell   *lc;
 
 	if (redo == NULL)
 	{
@@ -271,20 +291,97 @@ redo_append(const char *sql)
 		ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: could not seek in the redo log")));
 	BufFileWrite(redo, &len, sizeof(len));
 	BufFileWrite(redo, sql, len);
-	BufFileTell(redo, &redo_fileno, &redo_off);
 	redo_len += sizeof(len) + len;
+	if (duckpg_log_on())
+	{
+		/*
+		 * The statement replicates as it is unless the caller gave other forms; the
+		 * worker's own bookkeeping (which start the file was compared at) not at all.
+		 */
+		if (next_forms != NIL)
+			n = list_length(next_forms) / 2;
+		else
+			n = pg_strncasecmp(sql, "UPDATE duckpg_meta.state ", 25) == 0 ? 0 : 1;
+		BufFileWrite(redo, &n, sizeof(n));
+		redo_len += sizeof(n);
+		if (next_forms != NIL)
+			foreach(lc, next_forms)
+				redo_write(lfirst(lc));
+		else if (n == 1)
+		{
+			redo_write(sql);
+			redo_write(tag ? tag : "");
+		}
+	}
+	BufFileTell(redo, &redo_fileno, &redo_off);
+}
+
+/* Reads `len` bytes of the redo log into *buf (grown as needed), NUL terminated. */
+static void
+redo_read_str(char **buf, uint32 *cap)
+{
+	uint32		len;
+
+	BufFileReadExact(redo, &len, sizeof(len));
+	if (len + 1 > *cap)
+	{
+		*cap = Max(len + 1, 1024);
+		*buf = *buf ? repalloc(*buf, *cap) : palloc(*cap);
+	}
+	if (len > 0)
+		BufFileReadExact(redo, *buf, len);
+	(*buf)[len] = '\0';
 }
 
 /* Keeps the redo log of the session connection, and notes when DuckDB failed. */
 static void
 session_after(DuckpgConn *c, const char *sql, DuckpgResult *res)
 {
+	List	   *forms = next_forms;
+
 	if (!in_duck_txn || replaying)
 		return;
+	next_forms = NIL;
 	if (res->error != NULL)
 		duck_broken = true;
 	else if (is_write(sql))
-		redo_append(sql);
+	{
+		next_forms = forms;
+		PG_TRY();
+		{
+			redo_append(sql, res->tag);
+		}
+		PG_FINALLY();
+		{
+			next_forms = NIL;
+		}
+		PG_END_TRY();
+	}
+}
+
+/*
+ * Runs a write in the DuckDB transaction whose replica forms are `forms` (pairs of SQL and
+ * command tag, see the redo log). With duckpg.log off the forms are not needed and ignored.
+ */
+DuckpgResult *
+duckpg_exec_with_forms(const char *sql, List *forms)
+{
+	DuckpgResult *volatile r = NULL;
+
+	ensure_duck_txn();
+	if (duckpg_log_on())
+		next_forms = forms;
+	/* No return inside PG_TRY: it would leave the error stack pointing at this frame. */
+	PG_TRY();
+	{
+		r = duckpg_conn_exec(&conn, sql);
+	}
+	PG_FINALLY();
+	{
+		next_forms = NIL;
+	}
+	PG_END_TRY();
+	return r;
 }
 
 static void
@@ -299,6 +396,8 @@ ensure_conn(void)
 						get_database_name(MyDatabaseId)),
 				 errhint("Check the server log for duckpg errors; the launcher starts a worker for each managed database.")));
 	conn.after = session_after;
+	/* This connection is a backend's: the worker takes its commits under duckpg.log. */
+	duckpg_conn_send(&conn, 'b', "", 0);
 }
 
 static int64
@@ -354,18 +453,21 @@ replay(void)
 			ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: could not seek in the redo log")));
 		while (pos < redo_len)
 		{
-			uint32		len;
+			uint32		n;
 
-			BufFileReadExact(redo, &len, sizeof(len));
-			if (len + 1 > cap)
-			{
-				cap = Max(len + 1, 1024);
-				buf = buf ? repalloc(buf, cap) : palloc(cap);
-			}
-			BufFileReadExact(redo, buf, len);
-			buf[len] = '\0';
+			redo_read_str(&buf, &cap);
+			pos += sizeof(uint32) + strlen(buf);
 			(void) duckpg_conn_exec(&conn, buf);
-			pos += sizeof(len) + len;
+			if (!duckpg_log_on())
+				continue;
+			/* The forms stay where they are; the commit reads them. */
+			BufFileReadExact(redo, &n, sizeof(n));
+			pos += sizeof(n);
+			for (uint32 i = 0; i < 2 * n; i++)
+			{
+				redo_read_str(&buf, &cap);
+				pos += sizeof(uint32) + strlen(buf);
+			}
 		}
 	}
 	PG_FINALLY();
@@ -455,6 +557,9 @@ ensure_duck_txn(void)
 	}
 	duck_begin();
 	in_duck_txn = true;
+	/* A hot standby's file follows the primary's (duckpg.log), which compares it there. */
+	if (RecoveryInProgress())
+		return;
 	gen = duckpg_worker_generation(MyDatabaseId);
 	if ((uint64) stored_generation() == gen)
 		return;
@@ -928,6 +1033,56 @@ duckpg_object_access(ObjectAccessType access, Oid classId, Oid objectId, int sub
 	}
 }
 
+/*
+ * Commits the DuckDB transaction. With duckpg.log on, a transaction that wrote sends the
+ * replica forms of its writes first ('y' frames), then commits with 'Y': the worker logs
+ * the forms and the commit together, in the order transactions commit.
+ */
+static void
+duck_commit(void)
+{
+	StringInfoData chunk;
+	char	   *buf = NULL;
+	uint32		cap = 0;
+	int64		pos = 0;
+
+	if (!duckpg_log_on() || redo_len == 0)
+	{
+		(void) duckpg_conn_exec(&conn, "COMMIT");
+		return;
+	}
+	initStringInfo(&chunk);
+	if (BufFileSeek(redo, 0, 0, SEEK_SET) != 0)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("duckpg: could not seek in the redo log")));
+	while (pos < redo_len)
+	{
+		uint32		n;
+
+		redo_read_str(&buf, &cap);
+		pos += sizeof(uint32) + strlen(buf);
+		BufFileReadExact(redo, &n, sizeof(n));
+		pos += sizeof(n);
+		for (uint32 i = 0; i < 2 * n; i++)
+		{
+			uint32		len;
+
+			redo_read_str(&buf, &cap);
+			len = strlen(buf);
+			pos += sizeof(uint32) + len;
+			appendBinaryStringInfo(&chunk, (char *) &len, sizeof(len));
+			appendBinaryStringInfo(&chunk, buf, len);
+		}
+		if (chunk.len >= 4 * 1024 * 1024)
+		{
+			duckpg_conn_send(&conn, 'y', chunk.data, chunk.len);
+			resetStringInfo(&chunk);
+		}
+	}
+	if (chunk.len > 0)
+		duckpg_conn_send(&conn, 'y', chunk.data, chunk.len);
+	(void) duckpg_conn_exec_kind(&conn, 'Y', "", 0, "COMMIT");
+}
+
 static void
 reset_txn_state(void)
 {
@@ -952,6 +1107,7 @@ reset_txn_state(void)
 	utility_depth = 0;
 	in_duck_txn = false;
 	duck_committed = false;
+	next_forms = NIL;
 }
 
 static void
@@ -969,7 +1125,7 @@ duckpg_xact_callback(XactEvent event, void *arg)
 			{
 				/* A COMMIT that fails has rolled back in DuckDB already. */
 				in_duck_txn = false;
-				(void) duckpg_conn_exec(&conn, "COMMIT");
+				duck_commit();
 				duck_committed = true;
 			}
 			break;

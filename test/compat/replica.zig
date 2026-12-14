@@ -1,0 +1,242 @@
+//! Replicas of compat databases (P9 of the plan). With `duckpg.log = on` the worker of each
+//! managed database writes every committed transaction to a duck log, as the rows it changed
+//! (keyed by primary key, or by the whole old row when the table has none), never as the SQL
+//! the backend ran. A hot standby (`pg_basebackup -R` with `duckpg.primary_conninfo`) copies
+//! a snapshot of the DuckDB file and then applies the log, so its rows match the primary's.
+//!
+//! Commits wait for `duckpg.sync_replicas` replicas to have them on disk, so a commit that
+//! answered survives a crash of the primary and a promotion of the standby. Writes from many
+//! sessions run side by side and only their commits take turns.
+const std = @import("std");
+const cl = @import("../framework/cluster.zig");
+const h = @import("common.zig");
+
+const db = "odoo_like";
+
+fn primaryConf(a: std.mem.Allocator) ![]const u8 {
+    return std.mem.concat(a, u8, &.{ try h.compatConf(a, db), "\nduckpg.log = on\nduckpg.sync_replicas = 1\nduckpg.sync_timeout = 10000\n" });
+}
+
+fn standbyConf(a: std.mem.Allocator, p: *cl.Cluster) ![]const u8 {
+    return std.fmt.allocPrint(a, "duckpg.primary_conninfo = 'host={s} port={d} user={s}'\n", .{ p.sock, p.pg_port, p.user });
+}
+
+fn startPair(a: std.mem.Allocator, p: *cl.Cluster, s: *cl.Cluster) !void {
+    try p.linkCompat();
+    try p.init_db(try primaryConf(a));
+    try p.start();
+    _ = try p.psql("postgres", "CREATE DATABASE " ++ db ++ " TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C.utf8'");
+    _ = try p.psql(db, "CREATE TABLE seed(a int PRIMARY KEY); INSERT INTO seed VALUES (1)");
+    try s.linkCompat();
+    try s.startStandby(p, try standbyConf(a, p));
+    try waitSame(p, s, "SELECT a FROM seed ORDER BY a", 60);
+}
+
+/// Waits until `sql` prints the same thing on the standby as on the primary.
+fn waitSame(p: *cl.Cluster, s: *cl.Cluster, sql: []const u8, timeout_s: usize) !void {
+    // psqlOutcome prints headers and a row count, so both sides go through it.
+    const w = try p.psqlOutcome(db, sql);
+    if (!w.ok) return cl.fail("the primary refused {s}: {s}", .{ sql, w.err });
+    const want = w.out;
+    var got: []const u8 = "";
+    for (0..timeout_s * 4) |_| {
+        const o = try s.psqlOutcome(db, sql);
+        got = if (o.ok) o.out else o.err;
+        if (o.ok and std.mem.eql(u8, o.out, want)) return;
+        s.io.sleep(.fromMilliseconds(250), .awake) catch {};
+    }
+    return cl.fail("the standby does not match the primary for {s}\n--- primary\n{s}\n--- standby\n{s}", .{ sql, want, got });
+}
+
+/// One row per table: its name, its row count and an md5 of its rows in order.
+fn checksumSql(a: std.mem.Allocator, tables: []const []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (tables, 0..) |t, i| {
+        if (i > 0) try out.appendSlice(a, " UNION ALL ");
+        try out.print(a, "SELECT '{s}', count(*), md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), '')) FROM {s} x", .{ t, t });
+    }
+    return out.items;
+}
+
+const writes_sql =
+    \\SET TimeZone = 'UTC';
+    \\CREATE TABLE t(id int PRIMARY KEY, v text, n numeric, d date, ts timestamptz, j jsonb, arr int[]);
+    \\CREATE TABLE nopk(a int, b text, m numeric);
+    \\CREATE TABLE two(k1 int, k2 text, v int, PRIMARY KEY (k1, k2));
+    \\CREATE TABLE parent(id int PRIMARY KEY);
+    \\CREATE TABLE child(id int PRIMARY KEY, p int REFERENCES parent ON DELETE CASCADE ON UPDATE CASCADE);
+    \\CREATE TABLE tr(a int);
+    \\CREATE TABLE dropped(a int);
+    \\INSERT INTO t SELECT g, 'v' || g, g * 1.5, DATE '2024-01-01' + g, TIMESTAMPTZ '2024-01-01 00:00+00' + g * INTERVAL '1 hour',
+    \\  jsonb_build_object('g', g), ARRAY[g, NULL, g + 1] FROM generate_series(1, 300) g;
+    \\UPDATE t SET v = v || 'x', n = n * 2 WHERE id % 3 = 0;
+    \\UPDATE t SET id = id + 1000 WHERE id > 290;
+    \\DELETE FROM t WHERE id % 7 = 0;
+    \\INSERT INTO t(id, v) VALUES (5, 'dup') ON CONFLICT (id) DO UPDATE SET v = 'conflict ' || excluded.v;
+    \\INSERT INTO t(id, v) VALUES (7, 'new 7') ON CONFLICT (id) DO NOTHING;
+    \\INSERT INTO t(id, v) VALUES (8, 'not new') ON CONFLICT (id) DO NOTHING;
+    \\INSERT INTO nopk VALUES (1, 'a', 1.10), (1, 'a', 1.10), (2, 'b', NULL), (1, 'a', 1.1), (NULL, NULL, 3);
+    \\UPDATE nopk SET b = 'c' WHERE a = 1 AND m = 1.10;
+    \\UPDATE nopk SET m = 4 WHERE a IS NULL;
+    \\DELETE FROM nopk WHERE a = 2;
+    \\INSERT INTO two VALUES (1, 'a', 1), (1, 'b', 2), (2, 'a', 3);
+    \\UPDATE two SET v = v * 10 WHERE k2 = 'a';
+    \\UPDATE two SET k2 = 'z' WHERE k1 = 1 AND k2 = 'b';
+    \\DELETE FROM two WHERE k1 = 2;
+    \\COPY t(id, v, n) FROM STDIN (FORMAT csv);
+    \\5000,copied,1.25
+    \\5001,copied too,
+    \\\.
+    \\BEGIN;
+    \\INSERT INTO t(id, v) VALUES (6000, 'kept');
+    \\SAVEPOINT s;
+    \\UPDATE t SET v = 'rolled back' WHERE id < 100;
+    \\DELETE FROM t WHERE id < 50;
+    \\ROLLBACK TO s;
+    \\INSERT INTO t(id, v) VALUES (6001, 'kept too');
+    \\COMMIT;
+    \\BEGIN;
+    \\INSERT INTO t(id, v) VALUES (6002, 'never');
+    \\ROLLBACK;
+    \\INSERT INTO parent SELECT generate_series(1, 10);
+    \\INSERT INTO child SELECT g, g FROM generate_series(1, 10) g;
+    \\DELETE FROM parent WHERE id <= 3;
+    \\UPDATE parent SET id = 100 WHERE id = 10;
+    \\INSERT INTO tr VALUES (1), (2);
+    \\TRUNCATE tr;
+    \\INSERT INTO tr VALUES (3);
+    \\INSERT INTO dropped VALUES (1);
+    \\DROP TABLE dropped;
+    \\ALTER TABLE t ADD COLUMN extra int DEFAULT 42;
+    \\ALTER TABLE nopk ADD COLUMN extra text DEFAULT 'e';
+    \\ALTER TABLE t ALTER COLUMN n TYPE numeric(12,3);
+    \\ALTER TABLE t DROP COLUMN arr;
+    \\CREATE TABLE ctas AS SELECT id, v FROM t WHERE id < 50;
+    \\
+;
+
+const all_tables = [_][]const u8{ "t", "nopk", "two", "parent", "child", "tr", "ctas" };
+
+test "with duckpg.log on, a standby gets every kind of write and refuses writes of its own" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try cl.Cluster.init(a, std.testing.io, "compat_repl_p");
+    var s = try cl.Cluster.init(a, std.testing.io, "compat_repl_s");
+    var failed = true;
+    defer p.deinit(failed);
+    defer s.deinit(failed);
+    try startPair(a, &p, &s);
+
+    _ = try p.psqlFile(db, try p.writeWork("writes.sql", writes_sql));
+    try waitSame(&p, &s, try checksumSql(a, &all_tables), 60);
+    const dropped = try s.psqlOutcome(db, "SELECT count(*) FROM dropped");
+    try cl.expect(!dropped.ok, "the standby still has the dropped table", .{});
+
+    // A standby takes no writes: neither through Postgres nor on the worker's socket.
+    try cl.expect(s.psqlFails(db, "INSERT INTO tr VALUES (9)"), "the standby took an INSERT", .{});
+    const ssock = try h.dbSock(&s, db);
+    try s.waitListening(ssock, 150);
+    const sw = try s.queryAt(ssock, "CREATE TABLE zz(a INTEGER)");
+    try cl.expect(std.mem.indexOf(u8, sw, "E ") != null, "the standby's worker took a write on its socket: {s}", .{sw});
+
+    // With the log on, the primary's worker takes no write that bypasses the log either.
+    const psock = try h.dbSock(&p, db);
+    const pw = try p.queryAt(psock, "CREATE TABLE zz(a INTEGER)");
+    try cl.expect(std.mem.indexOf(u8, pw, "E ") != null, "the primary's worker took a write on its socket outside the log: {s}", .{pw});
+
+    // Reads on the standby work inside a transaction too.
+    const rr = try s.psqlOutcome(db, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t; SELECT count(*) FROM child; COMMIT;");
+    try cl.expect(rr.ok, "a read transaction on the standby failed: {s}", .{rr.err});
+
+    // More writes after the first batch still reach it, and so does a restart of the standby.
+    _ = try p.psql(db, "UPDATE t SET v = 'after' WHERE id = 1; INSERT INTO tr VALUES (4)");
+    try waitSame(&p, &s, try checksumSql(a, &all_tables), 60);
+    s.stop();
+    _ = try p.psql(db, "UPDATE t SET v = 'while stopped' WHERE id = 2; DELETE FROM tr WHERE a = 3");
+    try s.restart();
+    try waitSame(&p, &s, try checksumSql(a, &all_tables), 60);
+    failed = false;
+}
+
+const writer_script =
+    \\#!/bin/bash
+    \\set -u
+    \\Q() { "$PSQL" -X -A -t -q -h "$SOCK" -p "$PORT" -U "$PGU" -d "$DB" "$@"; }
+    \\Q -c "CREATE TABLE c(id int PRIMARY KEY, w int, n int); CREATE TABLE hot(id int PRIMARY KEY, n int); INSERT INTO hot SELECT generate_series(1, 5), 0"
+    \\for w in 1 2 3 4 5 6; do
+    \\  ( for i in $(seq 1 40); do
+    \\      ok=0
+    \\      for try in $(seq 1 100); do
+    \\        if Q -c "BEGIN; INSERT INTO c VALUES ($w * 1000 + $i, $w, 0); UPDATE hot SET n = n + 1 WHERE id = $(( i % 5 + 1 )); UPDATE c SET n = n + 1 WHERE w = $w; COMMIT;" 2>/tmp/writer_err_$$_$w; then ok=1; break; fi
+    \\        grep -q "could not serialize" /tmp/writer_err_$$_$w || break
+    \\      done
+    \\      [ $ok = 1 ] || { echo "writer $w failed at $i"; cat /tmp/writer_err_$$_$w; }
+    \\    done ) &
+    \\done
+    \\wait
+    \\Q -c "SELECT count(*), sum(n) FROM c"
+    \\Q -c "SELECT sum(n) FROM hot"
+    \\
+;
+
+test "many sessions write at once and the standby ends with the same rows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try cl.Cluster.init(a, std.testing.io, "compat_repl_cp");
+    var s = try cl.Cluster.init(a, std.testing.io, "compat_repl_cs");
+    var failed = true;
+    defer p.deinit(failed);
+    defer s.deinit(failed);
+    try startPair(a, &p, &s);
+
+    const vars = try std.fmt.allocPrint(a, "PSQL='{s}/psql'\nSOCK='{s}'\nPORT={d}\nPGU='{s}'\nDB='{s}'\n", .{ p.pg_bin, p.sock, p.pg_port, p.user, db });
+    const file = try p.writeWork("writers.sh", try std.mem.concat(a, u8, &.{ writer_script[0..12], vars, writer_script[12..] }));
+    // Two writers of one row of hot get 40001 as under REPEATABLE READ (plan 5.5); like Odoo,
+    // each writer retries those.
+    const out = try p.runOut(&.{ "bash", file });
+    // Each writer's last UPDATE of c sees its 40 rows: 40 + 39 + ... + 1 = 820 per writer.
+    try cl.expect(std.mem.eql(u8, std.mem.trim(u8, out, " \n"), "240|4920\n240"), "the writers left {s}", .{out});
+    try waitSame(&p, &s, try checksumSql(a, &.{ "c", "hot" }), 60);
+    failed = false;
+}
+
+test "a commit that answered survives a crash of the primary and a promotion of the standby" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try cl.Cluster.init(a, std.testing.io, "compat_repl_fp");
+    var s = try cl.Cluster.init(a, std.testing.io, "compat_repl_fs");
+    var failed = true;
+    defer p.deinit(failed);
+    defer s.deinit(failed);
+    try startPair(a, &p, &s);
+
+    // The standby is a live replica, so each commit waits for it to have the commit on disk.
+    const status = try p.psql("postgres", "SELECT duckpg.replication_status('odoo_like')");
+    try cl.expect(std.mem.indexOf(u8, status, "\"replicas\":[{") != null, "the primary sees no replica: {s}", .{status});
+    _ = try p.psql(db, "CREATE TABLE f(id int PRIMARY KEY, v text)");
+    var i: usize = 1;
+    while (i <= 30) : (i += 1)
+        _ = try p.psql(db, try std.fmt.allocPrint(a, "INSERT INTO f VALUES ({d}, 'row {d}')", .{ i, i }));
+    p.stopImmediate();
+
+    try s.promote();
+    // The worker starts again as a primary; the committed rows are all there and writes work.
+    var ok = false;
+    var last: []const u8 = "";
+    for (0..120) |_| {
+        const o = try s.psqlOutcome(db, "INSERT INTO f VALUES (31, 'after promote')");
+        if (o.ok) {
+            ok = true;
+            break;
+        }
+        last = o.err;
+        s.io.sleep(.fromMilliseconds(250), .awake) catch {};
+    }
+    try cl.expect(ok, "the promoted standby takes no writes: {s}", .{last});
+    const got = try s.psql(db, "SELECT count(*), min(id), max(id) FROM f");
+    try cl.expect(std.mem.eql(u8, got, "31|1|31"), "after the promotion f holds {s}", .{got});
+    failed = false;
+}
