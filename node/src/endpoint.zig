@@ -25,7 +25,14 @@ pub fn serve(io: std.Io, cfg: config.Config, key_hex: []const u8, data_file: []c
     var server = addr.listen(io, .{ .reuse_address = true }) catch return error.Listen;
     defer server.deinit(io);
     std.debug.print("duck-node: read endpoint listening on {s}:{d}\n", .{ cfg.read_listen_host, cfg.read_listen_port });
-    while (true) {
+    serveOn(io, &server, key_hex, data_file, token, null);
+}
+
+/// Accepts clients on a listening socket, one at a time. With `max_clients` set it returns after
+/// that many clients (tests use this); otherwise it runs until the process stops.
+pub fn serveOn(io: std.Io, server: *std.Io.net.Server, key_hex: []const u8, data_file: []const u8, token: []const u8, max_clients: ?usize) void {
+    var served: usize = 0;
+    while (max_clients == null or served < max_clients.?) : (served += 1) {
         var stream = server.accept(io) catch continue;
         defer stream.close(io);
         handle(io, stream, key_hex, data_file, token) catch |e| {
@@ -33,6 +40,135 @@ pub fn serve(io: std.Io, cfg: config.Config, key_hex: []const u8, data_file: []c
         };
     }
 }
+
+fn readMsg(r: *std.Io.Reader, a: std.mem.Allocator) !struct { tag: u8, body: []u8 } {
+    const tag = try r.takeByte();
+    const len = try r.takeInt(u32, .big);
+    if (len < 4) return error.BadMessage;
+    const body = try a.dupe(u8, try r.take(len - 4));
+    return .{ .tag = tag, .body = body };
+}
+
+const TestClient = struct {
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    rbuf: [4096]u8 = undefined,
+    wbuf: [4096]u8 = undefined,
+    rd: std.Io.net.Stream.Reader = undefined,
+    wr: std.Io.net.Stream.Writer = undefined,
+
+    fn init(self: *TestClient) void {
+        self.rd = self.stream.reader(self.io, &self.rbuf);
+        self.wr = self.stream.writer(self.io, &self.wbuf);
+    }
+
+    fn send(self: *TestClient, bytes: []const u8) !void {
+        try self.wr.interface.writeAll(bytes);
+        try self.wr.interface.flush();
+    }
+};
+
+fn frame(a: std.mem.Allocator, tag: ?u8, body: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (tag) |t| try out.append(a, t);
+    const len: u32 = @intCast(body.len + 4);
+    var lb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &lb, len, .big);
+    try out.appendSlice(a, &lb);
+    try out.appendSlice(a, body);
+    return out.toOwnedSlice(a);
+}
+
+test "the endpoint serves a query over TCP with the token, and refuses a wrong token" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const key_hex = "0201693a7fb2bd489646bb4714306fc4f0d902d8aef85aa5706cb0782ccd5fbc";
+    const token = "test-token-123";
+    const path = "endpoint-test.duckdb";
+    _ = std.c.unlink(path);
+    defer _ = std.c.unlink(path);
+
+    {
+        var db: c.duckdb_database = undefined;
+        try std.testing.expect(c.duckdb_open(":memory:", &db) == c.DuckDBSuccess);
+        defer c.duckdb_close(&db);
+        var conn: c.duckdb_connection = undefined;
+        try std.testing.expect(c.duckdb_connect(db, &conn) == c.DuckDBSuccess);
+        defer c.duckdb_disconnect(&conn);
+        const setup = try std.fmt.allocPrintSentinel(aa, "ATTACH '{s}' AS duckfile (ENCRYPTION_KEY '{s}'); USE duckfile; CREATE TABLE kv(k BIGINT, v VARCHAR); INSERT INTO kv VALUES (1, 'a'), (2, 'b'), (3, NULL); USE memory; DETACH duckfile;", .{ path, key_hex }, 0);
+        try std.testing.expect(exec(conn, setup));
+    }
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, key_hex, path, token, @as(?usize, 2) });
+
+    {
+        const stream = try (std.Io.net.IpAddress{ .ip4 = try std.Io.net.Ip4Address.parse("127.0.0.1", port) }).connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var cl = TestClient{ .stream = stream, .io = io };
+        cl.init();
+        var startup: std.ArrayList(u8) = .empty;
+        try startup.appendSlice(aa, "user\x00reader\x00database\x00x\x00\x00");
+        var pkt: std.ArrayList(u8) = .empty;
+        var hdr: [8]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], @intCast(startup.items.len + 8), .big);
+        std.mem.writeInt(u32, hdr[4..8], 196608, .big);
+        try pkt.appendSlice(aa, &hdr);
+        try pkt.appendSlice(aa, startup.items);
+        try cl.send(pkt.items);
+        const ask = try readMsg(&cl.rd.interface, aa);
+        try std.testing.expectEqual(@as(u8, 'R'), ask.tag);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 3 }, ask.body);
+        try cl.send(try frame(aa, 'p', try std.fmt.allocPrint(aa, "{s}\x00", .{token})));
+        var saw_ok = false;
+        while (true) {
+            const m = try readMsg(&cl.rd.interface, aa);
+            if (m.tag == 'R' and std.mem.eql(u8, m.body, &.{ 0, 0, 0, 0 })) saw_ok = true;
+            if (m.tag == 'Z') break;
+        }
+        try std.testing.expect(saw_ok);
+        try cl.send(try frame(aa, 'Q', "SELECT count(*) || ':' || coalesce(max(v), 'none') FROM kv\x00"));
+        var got_row = false;
+        while (true) {
+            const m = try readMsg(&cl.rd.interface, aa);
+            if (m.tag == 'D') {
+                got_row = std.mem.indexOf(u8, m.body, "3:") != null;
+            }
+            if (m.tag == 'Z') break;
+        }
+        try std.testing.expect(got_row);
+        try cl.send(try frame(aa, 'X', ""));
+    }
+
+    {
+        const stream = try (std.Io.net.IpAddress{ .ip4 = try std.Io.net.Ip4Address.parse("127.0.0.1", port) }).connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var cl = TestClient{ .stream = stream, .io = io };
+        cl.init();
+        var pkt: std.ArrayList(u8) = .empty;
+        var hdr: [8]u8 = undefined;
+        const body = "user\x00reader\x00\x00";
+        std.mem.writeInt(u32, hdr[0..4], @intCast(body.len + 8), .big);
+        std.mem.writeInt(u32, hdr[4..8], 196608, .big);
+        try pkt.appendSlice(aa, &hdr);
+        try pkt.appendSlice(aa, body);
+        try cl.send(pkt.items);
+        _ = try readMsg(&cl.rd.interface, aa);
+        try cl.send(try frame(aa, 'p', "guess\x00"));
+        const m = try readMsg(&cl.rd.interface, aa);
+        try std.testing.expectEqual(@as(u8, 'E'), m.tag);
+        try std.testing.expect(std.mem.indexOf(u8, m.body, "28P01") != null);
+    }
+
+    thread.join();
+}
+
 
 fn sameBytes(x: []const u8, y: []const u8) bool {
     if (x.len != y.len) return false;
