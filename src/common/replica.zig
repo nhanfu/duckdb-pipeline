@@ -197,7 +197,7 @@ fn noteEpoch(db_path: []const u8, epoch: u64, fork: u64) !void {
     if (h.current() >= epoch) return;
     try h.items.append(gpa, .{ epoch, fork });
     if (!h.save(hp)) return error.HistoryWrite;
-    replsrc.noteRelayEpoch(epoch, fork);
+    try replsrc.noteRelayEpoch(epoch, fork);
 }
 
 /// Adds the epochs of records that are now on disk to the history. A relay serves its readers

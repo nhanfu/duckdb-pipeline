@@ -186,10 +186,10 @@ pub fn loadRelayHistory(h: dlog.History) void {
     g_relay_history = h;
 }
 
-pub fn noteRelayEpoch(epoch: u64, fork: u64) void {
+pub fn noteRelayEpoch(epoch: u64, fork: u64) !void {
     _ = c.pthread_mutex_lock(&g_relay_mu);
     defer _ = c.pthread_mutex_unlock(&g_relay_mu);
-    g_relay_history.items.append(gpa, .{ epoch, fork }) catch {};
+    try g_relay_history.items.append(gpa, .{ epoch, fork });
 }
 
 pub fn source() ?Source {
