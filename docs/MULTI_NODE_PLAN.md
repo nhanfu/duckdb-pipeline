@@ -112,9 +112,9 @@ Status: plan, revised after review. No code changed yet.
   "upstream list"). Not done: children are not re-pointed by the server; the list is set in
   configuration, and a reader that is ahead of its new upstream is not tested.
 - Phase 6: partly done. 4-node chain test, promotion and relay-down tests exist. The
-  fan-out benchmark (0, 4, 16 replicas, `perf fanout`) is written and run once: autocommit
-  insert p50 6.3 ms, 9.7 ms, 20.9 ms. One run only, so the numbers are not yet repeated or
-  stable.
+  fan-out benchmark (0, 4, 16 replicas, `perf fanout`) is run four times: autocommit insert
+  p50 about 6.4 ms, 9.6 ms and 20 ms. Debug build on one dev machine; a release build and
+  other machines are not measured.
 - `node/`: design only. No `build.zig` and no code yet.
 
 ## Decisions needed (old list, kept for reference)
