@@ -12,6 +12,7 @@ pub const Config = struct {
     read_tls_cert: []const u8 = "",
     read_tls_key: []const u8 = "",
     read_client_ca: []const u8 = "",
+    read_unix: []const u8 = "",
     upstream: []const u8 = "",
     data_file: []const u8 = "",
 };
@@ -60,6 +61,8 @@ fn setKey(cfg: *Config, key: []const u8, val: []const u8) ParseError!void {
         cfg.read_tls_key = val;
     } else if (std.mem.eql(u8, key, "duck.read_client_ca")) {
         cfg.read_client_ca = val;
+    } else if (std.mem.eql(u8, key, "duck.read_unix")) {
+        cfg.read_unix = val;
     } else if (std.mem.eql(u8, key, "duck.upstream")) {
         cfg.upstream = val;
     } else if (std.mem.eql(u8, key, "duck.data_file")) {

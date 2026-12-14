@@ -22,42 +22,63 @@ pub const Entry = struct { h: record.Header, payload: []const u8 };
 
 pub const Replay = struct {
     db: c.duckdb_database,
+    owns: bool,
     sessions: std.AutoHashMap(u64, c.duckdb_connection),
     open_txn: std.AutoHashMap(u64, void),
 
     /// Opens the data file the way the primary does: an in-memory database that attaches the
     /// file with its key. The file is DuckDB-encrypted, so a plain open cannot read it.
-    pub fn open(path: [:0]const u8, key_hex: []const u8) Error!Replay {
-        var db: c.duckdb_database = undefined;
-        if (c.duckdb_open(":memory:", &db) != c.DuckDBSuccess) return error.OpenFailed;
-        var rp: Replay = .{
+    pub fn open(path: []const u8, key_hex: []const u8) Error!Replay {
+        const db = try openDb(path, key_hex);
+        return .{
             .db = db,
+            .owns = true,
             .sessions = std.AutoHashMap(u64, c.duckdb_connection).init(gpa),
             .open_txn = std.AutoHashMap(u64, void).init(gpa),
         };
-        errdefer rp.close();
+    }
+
+    /// Replays into a database that another owner opened and keeps: its connections are closed
+    /// here, but the database is not.
+    pub fn attached(db: c.duckdb_database) Replay {
+        return .{
+            .db = db,
+            .owns = false,
+            .sessions = std.AutoHashMap(u64, c.duckdb_connection).init(gpa),
+            .open_txn = std.AutoHashMap(u64, void).init(gpa),
+        };
+    }
+
+    pub fn openDb(path: []const u8, key_hex: []const u8) Error!c.duckdb_database {
+        var db: c.duckdb_database = undefined;
+        if (c.duckdb_open(":memory:", &db) != c.DuckDBSuccess) return error.OpenFailed;
+        errdefer c.duckdb_close(&db);
         const attach = std.fmt.allocPrintSentinel(gpa, "ATTACH '{s}' AS {s} (ENCRYPTION_KEY '{s}')", .{ path, file_alias, key_hex }, 0) catch return error.OutOfMemory;
         defer {
             std.crypto.secureZero(u8, attach);
             gpa.free(attach);
         }
         var conn: c.duckdb_connection = undefined;
-        if (c.duckdb_connect(rp.db, &conn) != c.DuckDBSuccess) return error.OpenFailed;
+        if (c.duckdb_connect(db, &conn) != c.DuckDBSuccess) return error.OpenFailed;
         defer closeConn(conn);
         var r: c.duckdb_result = undefined;
         defer c.duckdb_destroy_result(&r);
         if (c.duckdb_query(conn, attach.ptr, &r) != c.DuckDBSuccess) return error.OpenFailed;
-        return rp;
+        return db;
     }
 
-    const file_alias = "duckfile";
+    pub const file_alias = "duckfile";
+
+    pub fn closeDb(db: *c.duckdb_database) void {
+        c.duckdb_close(db);
+    }
 
     pub fn close(self: *Replay) void {
         var it = self.sessions.valueIterator();
         while (it.next()) |conn| closeConn(conn.*);
         self.sessions.deinit();
         self.open_txn.deinit();
-        c.duckdb_close(&self.db);
+        if (self.owns) c.duckdb_close(&self.db);
     }
 
     /// True when no session has a transaction open: the database then holds exactly the records

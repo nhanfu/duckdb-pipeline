@@ -159,14 +159,24 @@ Status: plan, revised after review. No code changed yet.
   can. With the requirement disabled the test fails. The test certificates in `src/fixtures/tls/`
   are for tests only (the test key is committed on purpose); the CA key was not kept.
 
-- Not done, and in `node/DESIGN.md` but not yet built:
-  - The writer and the readers share one process and one DuckDB instance (`DESIGN.md`). Now
-    `serve` opens the file read-only in its own process, so it cannot run while `sync` holds the
-    file lock. The node has no single process that does both.
-  - Concurrent readers (one client at a time now).
-  - `min_position` reads: a client asks for a log position, the reader waits until it is applied.
-  - The Unix socket listener on the same machine.
-  - The extended query protocol (prepared statements).
+- One process (`duck-node run`, `src/main.zig`): the writer replays the upstream's log into one
+  DuckDB instance, and each client thread opens its own connection to that instance (`DESIGN.md`).
+  Checked on a real primary: TLS query returns the primary's checksum after bootstrap; 100 more
+  primary writes are applied by the running node, which then matches the primary (2150 rows, same
+  checksum); a write through the endpoint is refused; a file read through SQL is refused.
+- Concurrent readers: one thread per client, up to `duck.read_max_connections`. Test: two clients
+  logged in at the same time, both query (`two clients are served at the same time`).
+- `min_position` reads: `SHOW duck_position` returns the applied log position; `SET
+  duck_min_position = N` makes the next queries wait until N is applied, then time out with 57014.
+  Checked on the running node: a query for position 2800 waits while the primary writes, and
+  returns once the node applies it. Test: `a query with a min_position waits`.
+- Unix socket (`duck.read_unix`): same protocol and token, no TLS (local only). Checked with psql
+  through the socket path.
+- Read-only: only SELECT runs (statement types are checked before execution); file access is off on
+  each connection (`enable_external_access = false`). Tests: `readers cannot write, and cannot read
+  files through SQL`.
+- Not done: the extended query protocol (prepared statements). Simple queries only; drivers that
+  use prepared statements by default will not connect yet.
 
 - Read-key role (`node/sql/read_role.sql`): USAGE on schema duck, SELECT on duck.encryption_key,
   EXECUTE on the snapshot and log read functions. Checked on the test primary: with the grants the
