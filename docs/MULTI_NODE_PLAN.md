@@ -126,11 +126,14 @@ Status: plan, revised after review. No code changed yet.
   fan-out benchmark (0, 4, 16 replicas, `perf fanout`) is run four times: autocommit insert
   p50 about 6.4 ms, 9.6 ms and 20 ms. Debug build on one dev machine; a release build and
   other machines are not measured.
-- `node/` (option c, replay written in node/): config parsing (`src/config.zig`), format
-  version (`src/format.zig`), record decoding and authentication (`src/record.zig`), and replay
-  into DuckDB (`src/replay.zig`). Replay matches a real primary's segment (2000 rows). Not done:
-  fetching the log over libpq (`duck.log_read`), the snapshot bootstrap, the read endpoint, TLS,
-  client authentication, and the token file check.
+- `node/` (option c, code written in node/): config (`src/config.zig`), format version
+  (`src/format.zig`), record decoding and authentication (`src/record.zig`), replay into DuckDB
+  (`src/replay.zig`), and `duck-node sync`, which reads the upstream's key and log over libpq and
+  replays them (`src/upstream.zig`, `src/sync.zig`). Checked: replay of a real primary's segment
+  gives 2000 rows; a sync against a real primary reaches log position 1086, and its checksum
+  matches a reader copied from the same data. Not done: snapshot bootstrap (sync needs the log
+  from position 0), state kept between runs, the read endpoint, TLS, client authentication, and
+  the token file check.
 
 ## Decisions needed (old list, kept for reference)
 
