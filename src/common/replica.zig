@@ -63,6 +63,13 @@ fn setApplied(pos: u64) void {
     _ = c.pthread_mutex_unlock(&g_stmu);
 }
 
+/// The log this replica keeps: what it has applied, and what its own readers still need.
+fn trimPos(end: u64) u64 {
+    const applied = appliedPos();
+    const keep = replsrc.retainFrom(end, 4 * replog.settings.keep_bytes) orelse return applied;
+    return @min(applied, keep);
+}
+
 fn appliedPos() u64 {
     _ = c.pthread_mutex_lock(&g_stmu);
     defer _ = c.pthread_mutex_unlock(&g_stmu);
@@ -867,7 +874,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
         try log.sync();
         if (saw_epoch) try noteReceivedEpochs(db_path, recs[0..off], batch_start, key, &check_plain);
         setStatus("received", log.end);
-        log.trim(appliedPos());
+        log.trim(trimPos(log.flushedPos()));
     }
 }
 
