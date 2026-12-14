@@ -156,6 +156,19 @@ test "SELECTs on compat tables run in DuckDB and give the rows Postgres gives" {
     // Prepared statements with parameters.
     try cl.expect(std.mem.endsWith(u8, try withQuery(&c, true, "PREPARE q(int) AS SELECT name FROM partner WHERE id = $1; EXECUTE q(2)"), "\nBeta"), "a prepared statement does not run", .{});
 
+    // EXPLAIN shows, under DuckQuery, the plan Postgres would run: Odoo's own tests read its join types.
+    {
+        const p = try plan(&c, "SELECT p.id, (SELECT name FROM company k WHERE k.id = p.company_id) FROM partner p LEFT JOIN company c ON c.id = p.company_id WHERE p.company_id IS NULL OR c.name IS NULL");
+        try cl.expect(std.mem.indexOf(u8, p, "DuckQuery") != null and std.mem.indexOf(u8, p, "Left Join") != null and
+            std.mem.indexOf(u8, p, "SubPlan") != null, "EXPLAIN does not show the Postgres plan:\n{s}", .{p});
+        const j = try withQuery(&c, true, "EXPLAIN (FORMAT JSON) SELECT p.id FROM partner p LEFT JOIN company c ON c.id = p.company_id WHERE p.company_id IS NULL OR c.name IS NULL");
+        try cl.expect(std.mem.indexOf(u8, j, "\"Join Type\": \"Left\"") != null, "EXPLAIN (FORMAT JSON) has no Left join:\n{s}", .{j});
+        const an = try withQuery(&c, true, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT p.id, (SELECT name FROM company k WHERE k.id = p.company_id) FROM partner p");
+        try cl.expect(std.mem.indexOf(u8, an, "DuckQuery") != null and std.mem.indexOf(u8, an, "rows=5") != null, "EXPLAIN ANALYZE:\n{s}", .{an});
+        const w = try plan(&c, "WITH t AS MATERIALIZED (SELECT company_id FROM partner) SELECT t.company_id, c.name FROM t JOIN company c ON c.id = t.company_id");
+        try cl.expect(std.mem.indexOf(u8, w, "CTE t") != null, "EXPLAIN with a CTE:\n{s}", .{w});
+    }
+
     // What has no translation stays with Postgres, and so do tables that are not compat tables.
     try fallsBack(&c, "SELECT id, md5(name) FROM partner ORDER BY id");
     try fallsBack(&c, "SELECT relname FROM pg_class WHERE relname = 'partner'");

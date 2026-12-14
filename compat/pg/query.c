@@ -133,6 +133,8 @@ make_duck_plan(Plan *orig, List *tlist, char *sql, List *columns, List *exprs)
 	cs->scan.plan.plan_width = orig->plan_width;
 	cs->custom_scan_tlist = scan_tlist;
 	cs->custom_private = list_make3(makeString(sql), colinfo, exprs);
+	/* The plan Postgres would run: EXPLAIN shows it under DuckQuery, nothing runs it. */
+	cs->custom_plans = list_make1(orig);
 	cs->methods = &duckq_plan_methods;
 	return (Plan *) cs;
 }
@@ -166,7 +168,6 @@ duckpg_planner(Query *parse, const char *query_string, int cursorOptions, ParamL
 	}
 
 	stmt->planTree = make_duck_plan(stmt->planTree, parse->targetList, sql, columns, exprs);
-	stmt->subplans = NIL;
 	stmt->parallelModeNeeded = false;
 	stmt->jitFlags = 0;
 	return stmt;
@@ -202,6 +203,10 @@ duckq_begin(CustomScanState *node, EState *estate, int eflags)
 	ListCell   *lc;
 	int			i;
 
+	/* EXPLAIN without ANALYZE shows the Postgres plan too (its subplans stay in the statement). */
+	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
+		node->custom_ps = list_make1(ExecInitNode(linitial(((CustomScan *) node->ss.ps.plan)->custom_plans),
+												  estate, eflags));
 	s->expr_states = NIL;
 	foreach(lc, s->exprs)
 		s->expr_states = lappend(s->expr_states, ExecInitExpr((Expr *) lfirst(lc), &node->ss.ps));
@@ -345,6 +350,10 @@ duckq_exec(CustomScanState *node)
 static void
 duckq_end(CustomScanState *node)
 {
+	ListCell   *lc;
+
+	foreach(lc, node->custom_ps)
+		ExecEndNode((PlanState *) lfirst(lc));
 }
 
 static void
