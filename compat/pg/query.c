@@ -162,8 +162,24 @@ duckpg_planner(Query *parse, const char *query_string, int cursorOptions, ParamL
 		stmt = standard_planner(parse, query_string, cursorOptions, boundParams);
 	if (sql == NULL)
 	{
+		ListCell   *lc;
+
 		duckpg_modify_plan(stmt);
 		duckpg_lock_plan(stmt);
+		/*
+		 * JIT-compiled tuple deforming trusts attnotnull, and DuckScan leaves NULL in the columns
+		 * it does not read, NOT NULL ones too: a plan that reads compat tables runs without JIT.
+		 */
+		foreach(lc, stmt->rtable)
+		{
+			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+			if (rte->rtekind == RTE_RELATION && duckpg_is_compat_relation(rte->relid))
+			{
+				stmt->jitFlags = 0;
+				break;
+			}
+		}
 		return stmt;
 	}
 

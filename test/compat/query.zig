@@ -323,6 +323,19 @@ test "queries DuckDB cannot run whole still read compat tables from DuckDB (Duck
     const prep = "PREPARE q(text) AS SELECT id, md5(name) FROM partner WHERE name = $1; EXECUTE q('Beta')";
     try cl.expect(std.mem.eql(u8, try withQuery(&c, true, prep), try withQuery(&c, false, prep)), "a prepared statement read through DuckScan differs", .{});
 
+    // Postgres compiles costly plans with JIT, and JIT reads a NOT NULL column without checking for
+    // NULL. DuckScan leaves the columns it does not read NULL, the NOT NULL name among them, so the
+    // columns after it must still read right with JIT on.
+    const costs = "SET jit_above_cost = 0; SET jit_inline_above_cost = 0; SET jit_optimize_above_cost = 0; ";
+    for ([_][]const u8{
+        "SELECT id, note, company_id, md5(coalesce(note, '')) FROM partner ORDER BY id",
+        "SELECT p.id, p.code, (SELECT max(price) FROM partner q WHERE q.company_id = p.company_id) FROM partner p, generate_series(1, 2) g ORDER BY 1, 2",
+    }) |sql| {
+        const want = try withQuery(&c, false, try std.fmt.allocPrint(a, "SET jit = off; {s}{s}", .{ costs, sql }));
+        const got = try withQuery(&c, false, try std.fmt.allocPrint(a, "SET jit = on; {s}{s}", .{ costs, sql }));
+        try cl.expect(std.mem.eql(u8, want, got), "JIT reads DuckScan rows wrong: {s}\n--- no JIT\n{s}\n--- JIT\n{s}", .{ sql, want, got });
+    }
+
     // A row that exists only in DuckDB shows that DuckDB answered.
     try h.duckOk(&c, db, try std.fmt.allocPrint(a, "INSERT INTO r{s}(a1, a2) VALUES (99, 'only in duckdb')", .{try tableOid(&c, "partner")}));
     try cl.expect(std.mem.endsWith(u8, try withQuery(&c, true, "SELECT count(md5(name)) FROM partner"), "\n6"), "DuckScan did not read DuckDB", .{});
