@@ -115,7 +115,9 @@ Status: plan, revised after review. No code changed yet.
   fan-out benchmark (0, 4, 16 replicas, `perf fanout`) is run four times: autocommit insert
   p50 about 6.4 ms, 9.6 ms and 20 ms. Debug build on one dev machine; a release build and
   other machines are not measured.
-- `node/`: design only. No `build.zig` and no code yet.
+- `node/`: first slice only (commit e6a15bc). `node/build.zig` builds `duck-node`, which reads and
+  checks its config and holds the log format version. Not done: replay, the DuckDB file, the
+  read endpoint, TLS, client authentication.
 
 ## Decisions needed (old list, kept for reference)
 
