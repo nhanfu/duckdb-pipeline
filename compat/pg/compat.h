@@ -74,5 +74,6 @@ extern char *duckpg_deparse(Query *query, List **columns, List **exprs, char **w
 extern char *duckpg_literal(Oid type, int32 typmod, Datum value, bool isnull);
 /* The number of digits after the point of a numeric value (0 for other types). */
 extern int	duckpg_value_scale(Oid type, Datum value, bool isnull);
+extern char *duckpg_scan_column(Oid type, int32 typmod, const char *col);
 
 #endif

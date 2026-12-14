@@ -11,6 +11,12 @@
  * The rest of the plan Postgres made is kept where the executor and plan cache use it: the
  * range table and its permission info (privileges are checked as usual), and the relation
  * oids that invalidate a cached plan when a table changes.
+ *
+ * A query that DuckDB cannot run whole (a function with no translation, a table of
+ * Postgres's catalog) is planned by Postgres, and each compat table it reads becomes a
+ * "DuckScan": a scan that reads the columns the query needs from DuckDB, on the same
+ * connection and transaction, so it sees this transaction's own rows. Postgres evaluates
+ * the conditions and everything above the scan.
  */
 #include "compat.h"
 
@@ -22,7 +28,15 @@
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/paths.h"
 #include "optimizer/planner.h"
+#include "optimizer/prep.h"
+#include "optimizer/restrictinfo.h"
+#include "parser/parsetree.h"
+#include "access/table.h"
+#include "utils/rel.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -30,6 +44,7 @@
 bool		duckpg_query_enabled = false;
 
 static planner_hook_type prev_planner_hook = NULL;
+static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
 
 typedef struct DuckScanState
 {
@@ -343,6 +358,235 @@ duckq_explain(CustomScanState *node, List *ancestors, ExplainState *es)
 	ExplainPropertyText("DuckDB", buf.data, es);
 }
 
+/* ---------------------------------------------------------------- DuckScan */
+
+typedef struct DuckRelScanState
+{
+	CustomScanState css;
+	char	   *sql;
+	int			ncols;
+	AttrNumber *attnos;			/* the table column of each result column */
+	FmgrInfo   *in_funcs;
+	Oid		   *in_ioparams;
+	int32	   *typmods;
+	DuckpgResult *result;
+	ListCell   *next;
+} DuckRelScanState;
+
+static Plan *ducks_plan_path(PlannerInfo *root, RelOptInfo *rel, struct CustomPath *best_path,
+							 List *tlist, List *clauses, List *custom_plans);
+static Node *ducks_create_state(CustomScan *cscan);
+static void ducks_begin(CustomScanState *node, EState *estate, int eflags);
+static TupleTableSlot *ducks_exec(CustomScanState *node);
+static void ducks_end(CustomScanState *node);
+static void ducks_rescan(CustomScanState *node);
+static void ducks_explain(CustomScanState *node, List *ancestors, ExplainState *es);
+
+static const CustomPathMethods ducks_path_methods = {
+	.CustomName = "DuckScan",
+	.PlanCustomPath = ducks_plan_path,
+};
+
+static const CustomScanMethods ducks_plan_methods = {
+	.CustomName = "DuckScan",
+	.CreateCustomScanState = ducks_create_state,
+};
+
+static const CustomExecMethods ducks_exec_methods = {
+	.CustomName = "DuckScan",
+	.BeginCustomScan = ducks_begin,
+	.ExecCustomScan = ducks_exec,
+	.EndCustomScan = ducks_end,
+	.ReScanCustomScan = ducks_rescan,
+	.ExplainCustomScan = ducks_explain,
+};
+
+/*
+ * Every path of a compat table read by a query becomes one DuckScan, unless the query needs
+ * something only the Postgres table has: a system column (ctid, xmin), or a row lock or
+ * row identity (the target of UPDATE or DELETE, FOR UPDATE), which later parts handle.
+ */
+static void
+duckpg_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
+{
+	CustomPath *cp;
+	Path	   *seq;
+
+	if (prev_set_rel_pathlist_hook)
+		prev_set_rel_pathlist_hook(root, rel, rti, rte);
+	if (!duckpg_query_enabled || rel->reloptkind != RELOPT_BASEREL || rte->rtekind != RTE_RELATION ||
+		rte->relkind != RELKIND_RELATION || rte->tablesample != NULL || rte->inh ||
+		rti == (Index) root->parse->resultRelation || root->parse->rowMarks != NIL ||
+		get_plan_rowmark(root->rowMarks, rti) != NULL || !duckpg_is_compat_relation(rte->relid))
+		return;
+	for (int i = rel->min_attr; i < 0; i++)
+		if (!bms_is_empty(rel->attr_needed[i - rel->min_attr]))
+			return;
+
+	seq = create_seqscan_path(root, rel, NULL, 0);
+	cp = makeNode(CustomPath);
+	cp->path.pathtype = T_CustomScan;
+	cp->path.parent = rel;
+	cp->path.pathtarget = rel->reltarget;
+	cp->path.param_info = NULL;
+	cp->path.parallel_aware = false;
+	cp->path.parallel_safe = false;
+	cp->path.parallel_workers = 0;
+	cp->path.rows = rel->rows;
+	cp->path.startup_cost = seq->startup_cost;
+	cp->path.total_cost = seq->total_cost;
+	cp->path.pathkeys = NIL;
+	cp->flags = 0;
+	cp->methods = &ducks_path_methods;
+
+	rel->pathlist = NIL;
+	rel->partial_pathlist = NIL;
+	rel->consider_parallel = false;
+	add_path(rel, &cp->path);
+}
+
+static Plan *
+ducks_plan_path(PlannerInfo *root, RelOptInfo *rel, struct CustomPath *best_path,
+				List *tlist, List *clauses, List *custom_plans)
+{
+	CustomScan *cs = makeNode(CustomScan);
+	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+	Bitmapset  *attrs = NULL;
+	List	   *quals = extract_actual_clauses(clauses, false);
+	List	   *cols = NIL;
+	bool		whole_row;
+	int			k;
+
+	pull_varattnos((Node *) rel->reltarget->exprs, rel->relid, &attrs);
+	pull_varattnos((Node *) quals, rel->relid, &attrs);
+	pull_varattnos((Node *) tlist, rel->relid, &attrs);
+	whole_row = bms_is_member(0 - FirstLowInvalidHeapAttributeNumber, attrs);
+	for (k = 1; k <= rel->max_attr; k++)
+		if (whole_row || bms_is_member(k - FirstLowInvalidHeapAttributeNumber, attrs))
+			cols = lappend_int(cols, k);
+
+	cs->scan.scanrelid = rel->relid;
+	cs->scan.plan.targetlist = tlist;
+	cs->scan.plan.qual = quals;
+	cs->custom_scan_tlist = NIL;
+	cs->custom_private = list_make2(makeInteger((int) rte->relid), cols);
+	cs->methods = &ducks_plan_methods;
+	return &cs->scan.plan;
+}
+
+static Node *
+ducks_create_state(CustomScan *cscan)
+{
+	DuckRelScanState *s = (DuckRelScanState *) newNode(sizeof(DuckRelScanState), T_CustomScanState);
+
+	s->css.methods = &ducks_exec_methods;
+	return (Node *) s;
+}
+
+static void
+ducks_begin(CustomScanState *node, EState *estate, int eflags)
+{
+	DuckRelScanState *s = (DuckRelScanState *) node;
+	CustomScan *cs = (CustomScan *) node->ss.ps.plan;
+	Oid			relid = (Oid) intVal(linitial(cs->custom_private));
+	List	   *cols = lsecond(cs->custom_private);
+	TupleDesc	desc = RelationGetDescr(node->ss.ss_currentRelation);
+	StringInfoData buf;
+	ListCell   *lc;
+	int			n = 0;
+
+	s->ncols = list_length(cols);
+	s->attnos = palloc0(sizeof(AttrNumber) * Max(s->ncols, 1));
+	s->in_funcs = palloc0(sizeof(FmgrInfo) * Max(s->ncols, 1));
+	s->in_ioparams = palloc0(sizeof(Oid) * Max(s->ncols, 1));
+	s->typmods = palloc0(sizeof(int32) * Max(s->ncols, 1));
+	initStringInfo(&buf);
+	appendStringInfoString(&buf, "SELECT ");
+	foreach(lc, cols)
+	{
+		AttrNumber	attno = (AttrNumber) lfirst_int(lc);
+		Form_pg_attribute att = TupleDescAttr(desc, attno - 1);
+		Oid			func;
+
+		if (att->attisdropped)
+			continue;
+		s->attnos[n] = attno;
+		s->typmods[n] = att->atttypmod;
+		getTypeInputInfo(att->atttypid, &func, &s->in_ioparams[n]);
+		fmgr_info(func, &s->in_funcs[n]);
+		appendStringInfo(&buf, "%s%s", n ? ", " : "",
+						 duckpg_scan_column(att->atttypid, att->atttypmod, psprintf("a%d", attno)));
+		n++;
+	}
+	s->ncols = n;
+	if (n == 0)
+		appendStringInfoString(&buf, "1");
+	appendStringInfo(&buf, " FROM r%u", relid);
+	s->sql = buf.data;
+}
+
+static TupleTableSlot *
+ducks_next(ScanState *ss)
+{
+	DuckRelScanState *s = (DuckRelScanState *) ss;
+	TupleTableSlot *slot = ss->ss_ScanTupleSlot;
+	char	  **row;
+	int			i;
+
+	if (s->result == NULL)
+	{
+		MemoryContext old = MemoryContextSwitchTo(s->css.ss.ps.state->es_query_cxt);
+
+		s->result = duckpg_conn_exec(duckpg_session(), s->sql);
+		s->next = list_head(s->result->rows);
+		MemoryContextSwitchTo(old);
+	}
+	ExecClearTuple(slot);
+	if (s->next == NULL)
+		return slot;
+	row = lfirst(s->next);
+	s->next = lnext(s->result->rows, s->next);
+	memset(slot->tts_isnull, true, sizeof(bool) * slot->tts_tupleDescriptor->natts);
+	for (i = 0; i < s->ncols; i++)
+	{
+		int			k = s->attnos[i] - 1;
+
+		slot->tts_values[k] = (Datum) 0;
+		if (row[i] == NULL)
+			continue;
+		slot->tts_values[k] = InputFunctionCall(&s->in_funcs[i], row[i], s->in_ioparams[i], s->typmods[i]);
+		slot->tts_isnull[k] = false;
+	}
+	return ExecStoreVirtualTuple(slot);
+}
+
+static TupleTableSlot *
+ducks_exec(CustomScanState *node)
+{
+	return ExecScan(&node->ss, ducks_next, duckq_recheck);
+}
+
+static void
+ducks_end(CustomScanState *node)
+{
+}
+
+/* The rows of this statement do not change under it, so a rescan reads them again from memory. */
+static void
+ducks_rescan(CustomScanState *node)
+{
+	DuckRelScanState *s = (DuckRelScanState *) node;
+
+	if (s->result)
+		s->next = list_head(s->result->rows);
+}
+
+static void
+ducks_explain(CustomScanState *node, List *ancestors, ExplainState *es)
+{
+	ExplainPropertyText("DuckDB", ((DuckRelScanState *) node)->sql, es);
+}
+
 /* ---------------------------------------------------------------- setup */
 
 void
@@ -352,6 +596,9 @@ duckpg_query_init(void)
 							 "Runs SELECTs that read only compat tables in DuckDB",
 							 NULL, &duckpg_query_enabled, false, PGC_USERSET, 0, NULL, NULL, NULL);
 	RegisterCustomScanMethods(&duckq_plan_methods);
+	RegisterCustomScanMethods(&ducks_plan_methods);
+	prev_set_rel_pathlist_hook = set_rel_pathlist_hook;
+	set_rel_pathlist_hook = duckpg_set_rel_pathlist;
 	prev_planner_hook = planner_hook;
 	planner_hook = duckpg_planner;
 }

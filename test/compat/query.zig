@@ -228,3 +228,76 @@ test "numeric division, avg, jsonb, to_char, COLLATE and time zones run in DuckD
 
     failed = false;
 }
+
+/// No plan line scans a compat table of these tests (partner, misc) in Postgres.
+fn noPgScan(p: []const u8) bool {
+    for ([_][]const u8{ "Scan on partner", "Scan on misc", "Scan using partner", "Scan using misc", "on partner_", "on misc_" }) |needle|
+        if (std.mem.indexOf(u8, p, needle) != null) return false;
+    return true;
+}
+
+/// `sql` runs in Postgres with every compat table it reads scanned in DuckDB ("DuckScan"),
+/// and gives what Postgres gives from its own tables.
+fn scansDuck(c: *cl.Cluster, sql: []const u8) !void {
+    const p = try plan(c, sql);
+    try cl.expect(std.mem.indexOf(u8, p, "DuckQuery") == null, "should not run whole in DuckDB: {s}\n{s}", .{ sql, p });
+    try cl.expect(std.mem.indexOf(u8, p, "DuckScan") != null, "compat tables not read in DuckDB: {s}\n{s}", .{ sql, p });
+    try cl.expect(noPgScan(p), "a compat table read in Postgres: {s}\n{s}", .{ sql, p });
+    const want = try withQuery(c, false, sql);
+    const got = try withQuery(c, true, sql);
+    try cl.expect(std.mem.eql(u8, want, got), "{s}\n--- Postgres\n{s}\n--- DuckScan\n{s}", .{ sql, want, got });
+}
+
+test "queries DuckDB cannot run whole still read compat tables from DuckDB (DuckScan)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try cl.Cluster.init(a, std.testing.io, "compat_scan");
+    var failed = true;
+    defer c.deinit(failed);
+    try c.linkCompat();
+    try c.init_db(try h.compatConf(a, "*"));
+    try c.start();
+    try setup(&c);
+    _ = try c.psql(db,
+        \\CREATE TABLE misc(id int PRIMARY KEY, b bytea, ia int[], ta text[], j jsonb, iv interval, u uuid,
+        \\  tz timestamptz, t time, v5 varchar(5), n51 numeric(5,1), dropped int, f4 real)
+    );
+    _ = try c.psql(db, "ALTER TABLE misc DROP COLUMN dropped");
+    // The values in each database's own syntax.
+    _ = try c.psql(db,
+        \\INSERT INTO misc VALUES (1, '\x00ff', '{1,NULL,3}', '{"a b","x,y",NULL}', '{"b": 1, "a": [true]}', '1 year 2 mons 3 days 04:05:06.5',
+        \\ 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-01-05 10:00:00+00', '23:59:59.25', 'abc', 12.5, 1.25),
+        \\(2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+    );
+    try h.duckOk(&c, db, try std.fmt.allocPrint(a,
+        \\INSERT INTO r{s} VALUES (1, '\x00\xff'::BLOB, [1, NULL, 3], ['a b', 'x,y', NULL], '{{"b": 1, "a": [true]}}', INTERVAL '1 year 2 months 3 days 04:05:06.5',
+        \\ 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-01-05 10:00:00+00', '23:59:59.25', 'abc', 12.5, 1.25),
+        \\(2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+    , .{try tableOid(&c, "misc")}));
+
+    // Functions with no DuckDB translation: Postgres computes them over rows read from DuckDB.
+    try scansDuck(&c, "SELECT id, md5(name) FROM partner ORDER BY id");
+    try scansDuck(&c, "SELECT * FROM partner WHERE md5(name) <> '' ORDER BY id");
+    try scansDuck(&c, "SELECT id, md5(b), ia, ta, j, iv, u, tz, t, v5, n51, f4 FROM misc ORDER BY id");
+    try scansDuck(&c, "SELECT m.*, md5(m.v5) FROM misc m ORDER BY id");
+    // Tables of Postgres's catalog and compat tables in one query.
+    try scansDuck(&c, "SELECT p.id, k.relkind FROM partner p JOIN pg_class k ON k.relname = 'partner' ORDER BY 1");
+    // A numeric division used inside another expression stays with Postgres.
+    try scansDuck(&c, "SELECT id, price / qty + 1 FROM partner WHERE qty <> 0 ORDER BY id");
+    // Subqueries, correlated or not, and a CTE.
+    try scansDuck(&c, "SELECT id, (SELECT md5(c.name) FROM company c WHERE c.id = p.company_id) FROM partner p ORDER BY id");
+    try scansDuck(&c, "WITH t AS MATERIALIZED (SELECT id, md5(name) AS h FROM partner) SELECT t.id, t.h, c.name FROM t LEFT JOIN company c ON c.id = t.id ORDER BY 1");
+    try scansDuck(&c, "SELECT id FROM partner WHERE company_id IN (SELECT id FROM company WHERE md5(name) <> '') ORDER BY id");
+    // Parameters.
+    const prep = "PREPARE q(text) AS SELECT id, md5(name) FROM partner WHERE name = $1; EXECUTE q('Beta')";
+    try cl.expect(std.mem.eql(u8, try withQuery(&c, true, prep), try withQuery(&c, false, prep)), "a prepared statement read through DuckScan differs", .{});
+
+    // A row that exists only in DuckDB shows that DuckDB answered.
+    try h.duckOk(&c, db, try std.fmt.allocPrint(a, "INSERT INTO r{s}(a1, a2) VALUES (99, 'only in duckdb')", .{try tableOid(&c, "partner")}));
+    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, true, "SELECT count(md5(name)) FROM partner"), "\n6"), "DuckScan did not read DuckDB", .{});
+    try cl.expect(std.mem.eql(u8, try withQuery(&c, true, "SELECT md5(name) FROM partner WHERE id = 99"), try withQuery(&c, true, "SELECT md5('only in duckdb')")), "DuckScan did not read the row of DuckDB", .{});
+    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, false, "SELECT count(md5(name)) FROM partner"), "\n5"), "duckpg.query = off read DuckDB", .{});
+
+    failed = false;
+}

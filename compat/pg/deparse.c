@@ -2110,6 +2110,24 @@ output_conversion(Oid t, const char *sql)
 	return (char *) sql;
 }
 
+/*
+ * SQL that gives the text of DuckDB column `col` (of a Postgres column of `type`/`typmod`)
+ * that Postgres's input function reads back as the stored value, for DuckScan (query.c).
+ */
+char *
+duckpg_scan_column(Oid type, int32 typmod, const char *col)
+{
+	Oid			base = getBaseTypeAndTypmod(type, &typmod);
+	char	   *sql;
+
+	/* numeric without a typmod is DECIMAL(38,18): drop the zeros DuckDB pads it with. */
+	if (base == NUMERICOID && typmod_scale(typmod) < 0)
+		return psprintf("regexp_replace(regexp_replace(CAST(%s AS VARCHAR), '0+$', ''), '\\.$', '')", col);
+	sql = output_conversion(base, col);
+	/* The worker reads values as text, which DuckDB gives only for some types (not interval or uuid). */
+	return sql == col ? psprintf("CAST(%s AS VARCHAR)", col) : sql;
+}
+
 /* Converts `e` of type `from` to the set operation column type `to`. */
 static DExpr
 coerce_to(Ctx *ctx, DExpr e, Oid from, Oid to)
