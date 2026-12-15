@@ -257,6 +257,14 @@ test "numeric division, avg, jsonb, to_char, COLLATE and time zones run in DuckD
     try same(&c, "SELECT company_id, avg(qty), avg(price) FROM partner GROUP BY company_id ORDER BY 1");
     try same(&c, "SELECT id, 1 / 3.0, 0.001 / 3, 3::numeric / 3, 12345678901234567890.5 / price FROM product WHERE price > 0 ORDER BY id");
 
+    // A product of numerics whose scale comes from each value is exact, with the sum of the
+    // scales (a cast to DECIMAL(38,9) cut it to 9 decimals).
+    _ = try c.psql(db, "CREATE TABLE measure(id int PRIMARY KEY, a numeric, b numeric)");
+    try insertBoth(&c, "measure", "(1, 12.34567890123, 7.4333), (2, 0.0000000001, 3), (3, 1.50, -2.500), (4, NULL, 1)");
+    try same(&c, "SELECT id, a * b, a * 2, b * 1.5, round(a * b, 12) FROM measure ORDER BY id");
+    const prod_sum = "SELECT sum(a * b), max(a * b) FROM measure";
+    try cl.expect(std.mem.eql(u8, try withQuery(&c, true, prod_sum), try withQuery(&c, false, prod_sum)), "a sum of numeric products differs", .{});
+
     // jsonb, the way Odoo reads translated fields.
     try same(&c, "SELECT id, name, name->>'vi_VN', name->'en_US', coalesce(name->>'vi_VN', name->>'en_US'), info, info->'a', info->'aa', info->>'aa' FROM product ORDER BY id");
     try same(&c, "SELECT id FROM product WHERE name ? 'vi_VN' OR name->>'en_US' = 'Chair' ORDER BY id");

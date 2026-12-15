@@ -717,9 +717,24 @@ binop(Ctx *ctx, const char *op, Oid lt, DExpr L, Oid rt, DExpr R, Oid collid, Oi
 									  R.sql, L.sql, R.sql), scale_max(L.scale, R.scale));
 			if (o == '*')
 			{
-				int			ka = const_scale(L.scale) ? atoi(L.scale) : 9;
-				int			kb = const_scale(R.scale) ? atoi(R.scale) : 9;
+				int			ka;
+				int			kb;
 
+				/*
+				 * A scale that differs from row to row has no DECIMAL type that holds every
+				 * value exactly: the exact product is computed on the text (a numtext DExpr).
+				 */
+				if (!const_scale(L.scale) || !const_scale(R.scale))
+				{
+					DExpr		q = dexpr(psprintf("duckpg_numeric_mul(CAST(%s AS VARCHAR), %s, CAST(%s AS VARCHAR), %s)",
+												   L.sql, L.scale, R.sql, R.scale), NULL);
+
+					q.scale = scale_of_text(q.sql);
+					q.numtext = true;
+					return q;
+				}
+				ka = atoi(L.scale);
+				kb = atoi(R.scale);
 				if (ka + kb > 36)
 					fail(ctx, "numeric product with scale %d", ka + kb);
 				return dexpr(psprintf("(CAST(%s AS DECIMAL(38,%d)) * CAST(%s AS DECIMAL(38,%d)))",
@@ -1682,8 +1697,9 @@ scales_case(List *conds, List *scales, char *else_scale)
 }
 
 /*
- * Translates `node`. Numeric division gives Postgres's exact result only as text (a
- * "numtext" DExpr, from duckpg_numeric_div), so only callers that read it as text take one
+ * Translates `node`. Numeric division, and multiplication of values whose scale differs from row
+ * to row, give Postgres's exact result only as text (a "numtext" DExpr, from duckpg_numeric_div
+ * or duckpg_numeric_mul), so only callers that read it as text take one
  * (expr_numtext): the output columns and round(). Anywhere else the query stays with Postgres.
  */
 static DExpr expr_inner(Ctx *ctx, Node *node);
@@ -1698,7 +1714,7 @@ expr(Ctx *ctx, Node *node)
 	e = expr_inner(ctx, node);
 	ctx->numtext_ok = ok;
 	if (e.numtext && !ok)
-		fail(ctx, "a numeric division whose result is used in another expression");
+		fail(ctx, "a numeric division or product whose result is used in another expression");
 	return e;
 }
 

@@ -2,6 +2,7 @@
 //! compat database so translated queries give Postgres's results (compat/pg/deparse.c):
 //!
 //! - duckpg_numeric_div(a, a_scale, b, b_scale): numeric division with Postgres's result scale.
+//! - duckpg_numeric_mul(a, a_scale, b, b_scale): exact numeric product with Postgres's result scale.
 //! - duckpg_numeric_text(a, scale): a numeric value written with `scale` decimals.
 //! - duckpg_jsonb_norm(j): jsonb as Postgres prints it (keys sorted, duplicates dropped).
 //! - duckpg_jsonb_get(j, key | index), duckpg_jsonb_get_text(j, key | index): -> and ->>.
@@ -147,6 +148,39 @@ pub fn numericDiv(a: Allocator, x_text: []const u8, x_scale: i64, y_text: []cons
         if (carry) try q.insert(a, 0, '1');
     }
     return formatDec(a, x.neg != y.neg, q.items, rs);
+}
+
+/// Postgres's numeric multiplication (numeric_mul): the exact product, written with the sum of
+/// the operands' scales as its scale.
+pub fn numericMul(a: Allocator, x_text: []const u8, x_scale: i64, y_text: []const u8, y_scale: i64) Error![]u8 {
+    const x = try parseDec(a, x_text);
+    const y = try parseDec(a, y_text);
+    const prod = try a.alloc(u32, x.digits.len + y.digits.len);
+    @memset(prod, 0);
+    // Schoolbook: digit i of x times digit j of y lands at i + j + 1 (most significant first).
+    var i = x.digits.len;
+    while (i > 0) {
+        i -= 1;
+        var j = y.digits.len;
+        while (j > 0) {
+            j -= 1;
+            prod[i + j + 1] += @as(u32, x.digits[i] - '0') * @as(u32, y.digits[j] - '0');
+        }
+    }
+    var k = prod.len;
+    var carry: u32 = 0;
+    while (k > 0) {
+        k -= 1;
+        const v = prod[k] + carry;
+        prod[k] = v % 10;
+        carry = v / 10;
+    }
+    const digits = try a.alloc(u8, prod.len);
+    for (prod, 0..) |d, n| digits[n] = '0' + @as(u8, @intCast(d));
+    const neg = x.neg != y.neg;
+    var exact: std.ArrayList(u8) = .empty;
+    try exact.appendSlice(a, try formatDec(a, neg, digits, x.frac + y.frac));
+    return numericText(a, exact.items, @max(x_scale, 0) + @max(y_scale, 0));
 }
 
 /// `text` (an exact decimal) written with exactly `scale` decimals; digits past the scale are
@@ -604,6 +638,9 @@ fn run(comptime impl: Impl, comptime ints: []const bool, comptime _: bool) c.duc
 fn divImpl(a: Allocator, args: []const Arg) Error!Result {
     return .{ .str = try numericDiv(a, args[0].str, args[1].int, args[2].str, args[3].int) };
 }
+fn mulImpl(a: Allocator, args: []const Arg) Error!Result {
+    return .{ .str = try numericMul(a, args[0].str, args[1].int, args[2].str, args[3].int) };
+}
 fn textImpl(a: Allocator, args: []const Arg) Error!Result {
     return .{ .str = try numericText(a, args[0].str, args[1].int) };
 }
@@ -659,6 +696,7 @@ const I = true;
 pub fn registerAll(conn: c.duckdb_connection) bool {
     const V = c.DUCKDB_TYPE_VARCHAR;
     return register(conn, "duckpg_numeric_div", &.{ S, I, S, I }, V, run(divImpl, &.{ S, I, S, I }, false)) and
+        register(conn, "duckpg_numeric_mul", &.{ S, I, S, I }, V, run(mulImpl, &.{ S, I, S, I }, false)) and
         register(conn, "duckpg_numeric_text", &.{ S, I }, V, run(textImpl, &.{ S, I }, false)) and
         register(conn, "duckpg_jsonb_norm", &.{S}, V, run(normImpl, &.{S}, false)) and
         register(conn, "duckpg_jsonb_get", &.{ S, S }, V, run(getImpl, &.{ S, S }, false)) and
@@ -671,6 +709,21 @@ pub fn registerAll(conn: c.duckdb_connection) bool {
 }
 
 // ---------------------------------------------------------------- tests
+
+fn expectMul(x: []const u8, xs: i64, y: []const u8, ys: i64, want: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings(want, try numericMul(arena.allocator(), x, xs, y, ys));
+}
+
+test "numericMul is exact and has the sum of the scales" {
+    try expectMul("12.34567890123", 11, "7.4333", 4, "91.769134976512959");
+    try expectMul("1.50", 2, "2.5", 1, "3.750");
+    try expectMul("-0.001", 3, "0.001", 3, "-0.000001");
+    try expectMul("0", 0, "-5.5", 1, "0.0");
+    try expectMul("99999999999999999999.99", 2, "99999999999999999999.99", 2, "9999999999999999999998000000000000000000.0001");
+    try expectMul("1.5", 1, "2", 0, "3.0");
+}
 
 fn expectDiv(x: []const u8, xs: i64, y: []const u8, ys: i64, want: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
