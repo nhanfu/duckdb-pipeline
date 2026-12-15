@@ -1472,3 +1472,87 @@ test "a client that stays idle is disconnected after duck.read_idle_timeout_s" {
     } else |_| {}
     thread.join();
 }
+
+test "repro: a startup packet with a huge length is refused before its body is read" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    var node: TestNode = undefined;
+    try node.setup("endpoint-repro-startup.duckdb", aa);
+    defer node.teardown();
+    node.shared.idle_ms = 300;
+
+    var server = try tcpServer(io);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &node.shared, @as(?tls.Server, null), @as(?usize, 1) });
+
+    var stream = try tcpClient(io, port);
+    defer stream.close(io);
+    const link = tls.Link{ .fd = stream.socket.handle };
+    try link.writeAll(&.{ 0x40, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00 });
+    const reply = try readMsg(link, aa);
+    try std.testing.expectEqual(@as(u8, 'E'), reply.tag);
+
+    thread.join();
+}
+
+test "repro: a message after login with a huge length is refused before its body is read" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    var node: TestNode = undefined;
+    try node.setup("endpoint-repro-message.duckdb", aa);
+    defer node.teardown();
+    node.shared.idle_ms = 300;
+
+    var server = try tcpServer(io);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &node.shared, @as(?tls.Server, null), @as(?usize, 1) });
+
+    var stream = try tcpClient(io, port);
+    defer stream.close(io);
+    const link = tls.Link{ .fd = stream.socket.handle };
+    _ = try login(link, aa, "user\x00reader\x00\x00", test_token);
+    try link.writeAll(&.{ 'Q', 0x40, 0x00, 0x00, 0x00 });
+    const reply = try readMsg(link, aa);
+    try std.testing.expectEqual(@as(u8, 'E'), reply.tag);
+
+    thread.join();
+}
+
+test "repro: SELECT nextval, which changes sequence state, is refused on the read endpoint" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    var node: TestNode = undefined;
+    try node.setup("endpoint-repro-nextval.duckdb", aa);
+    defer node.teardown();
+
+    var conn: c.duckdb_connection = undefined;
+    try std.testing.expect(c.duckdb_connect(node.db, &conn) == c.DuckDBSuccess);
+    defer c.duckdb_disconnect(&conn);
+    try std.testing.expect(exec(conn, "USE duckfile; CREATE SEQUENCE IF NOT EXISTS seq_repro"));
+
+    var server = try tcpServer(io);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &node.shared, @as(?tls.Server, null), @as(?usize, 1) });
+
+    var stream = try tcpClient(io, port);
+    defer stream.close(io);
+    const link = tls.Link{ .fd = stream.socket.handle };
+    _ = try login(link, aa, "user\x00reader\x00\x00", test_token);
+    const got = try simple(link, aa, "SELECT nextval('seq_repro')");
+    try std.testing.expect(got.err.len > 0);
+
+    try link.writeAll(try frame(aa, 'X', ""));
+    thread.join();
+}
