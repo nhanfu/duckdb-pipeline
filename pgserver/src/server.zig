@@ -240,6 +240,13 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), conn: c.duckdb_con
         return txn;
     }
     const tag = txnTag(t);
+    if (txn == 'E' and tag == .end) {
+        var res: c.duckdb_result = undefined;
+        _ = c.duckdb_query(conn, "ROLLBACK", &res);
+        c.duckdb_destroy_result(&res);
+        try wire.commandComplete(out, gpa, "ROLLBACK");
+        return 'I';
+    }
     if (txn == 'E' and tag != .rollback) {
         try wire.errorResponse(out, gpa, "25P02", "current transaction is aborted, commands ignored until end of transaction block");
         return 'E';
@@ -425,6 +432,37 @@ fn runSimple(link: tls.Link, a: std.mem.Allocator, sql: []const u8) ![]Msg {
 fn hasTag(msgs: []const Msg, tag: u8) bool {
     for (msgs) |m| if (m.tag == tag) return true;
     return false;
+}
+
+test "COMMIT after a failed statement ends the block as a rollback, without an error" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    var shared = Shared{ .db = try openDatabase(":memory:"), .password = "secret" };
+    defer c.duckdb_close(&shared.db);
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "BEGIN");
+    const failed_msgs = try runSimple(link, aa, "SELECT * FROM no_such_table");
+    try std.testing.expect(hasTag(failed_msgs, 'E'));
+    const commit_msgs = try runSimple(link, aa, "COMMIT");
+    try std.testing.expect(!hasTag(commit_msgs, 'E'));
+    var rolled_back = false;
+    for (commit_msgs) |m| {
+        if (m.tag == 'C' and std.mem.indexOf(u8, m.body, "ROLLBACK") != null) rolled_back = true;
+    }
+    try std.testing.expect(rolled_back);
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
 }
 
 test "the server refuses a wrong password, and serves DDL, writes and reads over TCP" {
