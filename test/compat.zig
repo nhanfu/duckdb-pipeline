@@ -8,4 +8,5 @@ test {
     _ = @import("compat/constraint.zig");
     _ = @import("compat/dump.zig");
     _ = @import("compat/replica.zig");
+    _ = @import("compat/concurrent_ddl.zig");
 }

@@ -1646,6 +1646,21 @@ ri_restrict(RiInfo *ri, Relation fk, Relation pk, Event *e, bool no_action)
 		fk_referenced_error(ri, fk, pk, e->vals, e->nulls);
 }
 
+/*
+ * After an ON DELETE/UPDATE action: a referencing row that another transaction committed after
+ * this one's snapshot was not reached by the action, which reads that snapshot. Postgres would
+ * act on it (READ COMMITTED) or fail with 40001 (REPEATABLE READ); compat cannot read it in
+ * the middle of the statement, so it fails with 40001 and leaves no referencing row behind.
+ */
+static void
+ri_action_missed(RiInfo *ri, Relation fk, Relation pk, Event *e)
+{
+	if (referenced_since(ri, fk, pk, e->vals))
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("could not serialize access due to concurrent update")));
+}
+
 /* ---------------------------------------------------------------- firing events */
 
 static void
@@ -1740,14 +1755,17 @@ fire_fk(Event *e, bool deferred_check)
 				(void) ri_run(ri, PLAN_CASCADE_DEL, fk, pk, e->vals, e->nulls, NULL, NULL);
 			else
 				(void) ri_run(ri, PLAN_CASCADE_UPD, fk, pk, e->newvals, e->newnulls, e->vals, e->nulls);
+			ri_action_missed(ri, fk, pk, e);
 			break;
 		case FKCONSTR_ACTION_SETNULL:
 			(void) ri_run(ri, e->kind == EV_FK_DEL ? PLAN_SETNULL_DEL : PLAN_SETNULL_UPD, fk, pk,
 						  e->vals, e->nulls, NULL, NULL);
+			ri_action_missed(ri, fk, pk, e);
 			break;
 		case FKCONSTR_ACTION_SETDEFAULT:
 			(void) ri_run(ri, e->kind == EV_FK_DEL ? PLAN_SETDEFAULT_DEL : PLAN_SETDEFAULT_UPD, fk, pk,
 						  e->vals, e->nulls, NULL, NULL);
+			ri_action_missed(ri, fk, pk, e);
 			/* A referencing row whose default is the old key still references it. */
 			ri_restrict(ri, fk, pk, e, true);
 			break;

@@ -750,7 +750,7 @@ row_own(DuckModifyState *s, TupleTableSlot *slot, int64 rowid)
  * Locks the row an UPDATE changes: FOR UPDATE when a column that a foreign key may point to
  * gets another value, FOR NO KEY UPDATE otherwise (as heap_update decides).
  */
-static void
+static int
 lock_updated_row(DuckModifyState *s, char **raw, int64 rowid)
 {
 	TupleDesc	desc = RelationGetDescr(s->rel);
@@ -773,6 +773,17 @@ lock_updated_row(DuckModifyState *s, char **raw, int64 rowid)
 	}
 	duckpg_lock_changed_row(s->rel, mode, duckpg_target_reader(s->target), raw, s->old_slot->tts_values,
 							s->old_slot->tts_isnull, rowid);
+	return mode;
+}
+
+/*
+ * After its unique checks, an UPDATE that changed the key marks the row's new key as written by
+ * this transaction. Not before: the checks would take a row another transaction committed with
+ * that key for this transaction's own row and let the duplicate through.
+ */
+static void
+note_new_key(DuckModifyState *s, int mode, int64 rowid)
+{
 	if (mode == LockTupleExclusive)
 		duckpg_note_row_written(RelationGetRelid(s->rel),
 								duckpg_row_key(s->rel, s->new_slot->tts_values, s->new_slot->tts_isnull, rowid));
@@ -952,9 +963,11 @@ dmod_exec(CustomScanState *node)
 					complete_and_check(s, estate, s->new_slot, CMD_UPDATE);
 					bool		own = row_own(s, s->old_slot, rowid);
 
-					lock_updated_row(s, raw, rowid);
+					int			mode = lock_updated_row(s, raw, rowid);
+
 					duckpg_checks_old_row(s->checks, s->old_slot, s->new_slot, false);
 					duckpg_checks_new_row(s->checks, s->new_slot, s->old_slot, rowid, own, false);
+					note_new_key(s, mode, rowid);
 					update_row(s, rowid, s->update_cols, s->old_slot, duckpg_target_reader(s->target), raw);
 					ret_row = s->new_slot;
 				}
@@ -1339,6 +1352,9 @@ duckpg_truncate(List *relids)
 {
 	ListCell   *lc;
 
+	/* TRUNCATE empties the rows committed before it got its lock, newer than the snapshot too. */
+	if (relids != NIL)
+		duckpg_fresh_snapshot();
 	foreach(lc, relids)
 	{
 		(void) duckpg_conn_exec(duckpg_session(), psprintf("DELETE FROM \"r%u\"", lfirst_oid(lc)));

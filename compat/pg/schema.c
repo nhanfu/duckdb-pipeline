@@ -580,6 +580,24 @@ ensure_duck_txn(void)
 }
 
 /*
+ * Starts the DuckDB transaction over on what is committed now, running this transaction's
+ * writes again in it. For a statement that holds ACCESS EXCLUSIVE on what it changes (ALTER
+ * TABLE, TRUNCATE): Postgres works on every row committed before it got that lock, which an
+ * older DuckDB snapshot may not see.
+ */
+void
+duckpg_fresh_snapshot(void)
+{
+	if (!in_duck_txn)
+	{
+		ensure_duck_txn();
+		return;
+	}
+	replay_needed = true;
+	ensure_duck_txn();
+}
+
+/*
  * The connection to the worker of this database, inside the DuckDB transaction of the
  * current Postgres transaction (opened here when needed). Reads use it, so they see what
  * this transaction changed and keep one snapshot until commit.
@@ -756,6 +774,13 @@ alter_table(Oid relid, Relation rel, List *meta, bool marker)
 	}
 	if (!changed)
 		return;
+
+	/*
+	 * Postgres changes the table holding ACCESS EXCLUSIVE, so it changes every row committed
+	 * before it got the lock. The DuckDB transaction may have started before some of them
+	 * committed: start it again on what is committed now, so they are changed (and kept) too.
+	 */
+	duckpg_fresh_snapshot();
 
 	/*
 	 * DuckDB fills a new column's default by writing every row, unless the default is a plain

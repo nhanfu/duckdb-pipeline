@@ -67,6 +67,7 @@ extern char *duckpg_conn_call(DuckpgConn *conn, char kind, const char *data, siz
 
 /* schema.c */
 extern DuckpgConn *duckpg_session(void);
+extern void duckpg_fresh_snapshot(void);
 /* Runs a write in the DuckDB transaction; `forms` (pairs of SQL and tag) replace it on replicas. */
 extern DuckpgResult *duckpg_exec_with_forms(const char *sql, List *forms);
 /* The DuckDB type of a compat table column of this Postgres type. */
