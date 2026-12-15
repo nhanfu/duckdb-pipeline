@@ -323,6 +323,13 @@ duckpg_conn_exec_kind(DuckpgConn *conn, char kind, const char *data, size_t dlen
 {
 	DuckpgResult *res = request(conn, kind, data, dlen, sql, true);
 
+	duckpg_raise_result_error(sql, res);
+	return res;
+}
+
+void
+duckpg_raise_result_error(const char *sql, DuckpgResult *res)
+{
 	if (res->error != NULL && strstr(res->error, "Conflict on") != NULL)
 		/* DuckDB's own check that two transactions changed the same row. */
 		ereport(ERROR,
@@ -331,7 +338,6 @@ duckpg_conn_exec_kind(DuckpgConn *conn, char kind, const char *data, size_t dlen
 				 errdetail("DuckDB refused \"%s\": %s", sql, res->error)));
 	if (res->error != NULL)
 		ereport(ERROR, (errmsg("duckpg: DuckDB refused \"%s\": %s", sql, res->error)));
-	return res;
 }
 
 bool

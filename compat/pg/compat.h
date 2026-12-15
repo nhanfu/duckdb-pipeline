@@ -55,6 +55,8 @@ extern bool duckpg_conn_open(DuckpgConn *conn, Oid dboid, int wait_ms);
 extern DuckpgResult *duckpg_conn_query(DuckpgConn *conn, const char *sql);
 /* Runs one statement; raises its DuckDB error as a Postgres error. */
 extern DuckpgResult *duckpg_conn_exec(DuckpgConn *conn, const char *sql);
+/* Raises `res`'s DuckDB error, if it has one, as duckpg_conn_exec does. */
+extern void duckpg_raise_result_error(const char *sql, DuckpgResult *res);
 /* Runs one statement without raising errors (for abort paths); false when it failed. */
 extern bool duckpg_conn_try(DuckpgConn *conn, const char *sql);
 extern void duckpg_conn_close(DuckpgConn *conn);
@@ -69,6 +71,8 @@ extern char *duckpg_conn_call(DuckpgConn *conn, char kind, const char *data, siz
 
 /* schema.c */
 extern DuckpgConn *duckpg_session(void);
+/* A statement failed in DuckDB and the caller goes on without it. */
+extern void duckpg_duck_error_handled(void);
 extern void duckpg_fresh_snapshot(void);
 /* Runs a write in the DuckDB transaction; `forms` (pairs of SQL and tag) replace it on replicas. */
 extern DuckpgResult *duckpg_exec_with_forms(const char *sql, List *forms);

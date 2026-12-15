@@ -449,6 +449,18 @@ duck_begin(void)
 	}
 }
 
+/*
+ * A statement failed in DuckDB and the caller goes on without it (query.c lets Postgres run
+ * the query): DuckDB's transaction is spoilt, so it starts over and runs the redo log before
+ * DuckDB is used again.
+ */
+void
+duckpg_duck_error_handled(void)
+{
+	if (in_duck_txn && duck_broken)
+		replay_needed = true;
+}
+
 /* Starts the DuckDB transaction over and runs the redo log in it. */
 static void
 replay(void)

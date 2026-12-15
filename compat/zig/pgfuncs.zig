@@ -17,7 +17,7 @@ const c = @import("c");
 
 const Allocator = std.mem.Allocator;
 
-pub const Error = error{ Invalid, DivisionByZero, OutOfMemory, TooLarge };
+pub const Error = error{ Invalid, DivisionByZero, OutOfMemory, TooLarge, NoFit };
 
 // ---------------------------------------------------------------- numeric
 
@@ -211,6 +211,47 @@ pub fn numericText(a: Allocator, text: []const u8, scale: i64) Error![]u8 {
         }
     }
     return formatDec(a, d.neg, q.items, s);
+}
+
+/// Postgres's numeric text of a float as printf's %g writes it (float8_numeric reads that text
+/// with numeric_in): no exponent, and a scale of the mantissa's decimals less the exponent,
+/// "1.5e-05" is 0.000015.
+pub fn numericFromG(a: Allocator, text: []const u8) Error![]u8 {
+    const t = std.mem.trim(u8, text, " ");
+    if (std.ascii.eqlIgnoreCase(t, "nan") or std.ascii.eqlIgnoreCase(t, "-nan")) return a.dupe(u8, "NaN");
+    if (std.ascii.eqlIgnoreCase(t, "inf") or std.ascii.eqlIgnoreCase(t, "+inf") or std.ascii.eqlIgnoreCase(t, "infinity")) return a.dupe(u8, "Infinity");
+    if (std.ascii.eqlIgnoreCase(t, "-inf") or std.ascii.eqlIgnoreCase(t, "-infinity")) return a.dupe(u8, "-Infinity");
+    const e_at = std.mem.indexOfAny(u8, t, "eE");
+    const mant = if (e_at) |i| t[0..i] else t;
+    const exp: i64 = if (e_at) |i| std.fmt.parseInt(i64, t[i + 1 ..], 10) catch return error.Invalid else 0;
+    if (exp > 1000 or exp < -1000) return error.Invalid;
+    const d = try parseDec(a, mant);
+    const scale: i64 = @as(i64, @intCast(d.frac)) - exp;
+    if (scale >= 0) return formatDec(a, d.neg, d.digits, @intCast(scale));
+    var q: std.ArrayList(u8) = .empty;
+    try q.appendSlice(a, d.digits);
+    try q.appendNTimes(a, '0', @intCast(-scale));
+    return formatDec(a, d.neg, q.items, 0);
+}
+
+/// Whether numeric text fits DECIMAL(38,18) without losing a digit: at most 20 digits before
+/// the point and no digit but 0 past the 18th decimal. NaN and infinities do not fit.
+pub fn numericFits(text: []const u8) bool {
+    var s = std.mem.trim(u8, text, " ");
+    if (s.len > 0 and (s[0] == '-' or s[0] == '+')) s = s[1..];
+    if (s.len == 0) return false;
+    const point = std.mem.indexOfScalar(u8, s, '.') orelse s.len;
+    var int = s[0..point];
+    while (int.len > 0 and int[0] == '0') int = int[1..];
+    if (int.len > 20) return false;
+    for (s[0..point]) |ch| if (ch < '0' or ch > '9') return false;
+    if (point == s.len) return point > 0;
+    const frac = s[point + 1 ..];
+    for (frac, 0..) |ch, i| {
+        if (ch < '0' or ch > '9') return false;
+        if (i >= 18 and ch != '0') return false;
+    }
+    return point > 0 or frac.len > 0;
 }
 
 // ---------------------------------------------------------------- jsonb
@@ -598,6 +639,7 @@ fn errorText(e: Error) [:0]const u8 {
         error.Invalid => "invalid input syntax for type json or numeric",
         error.TooLarge => "value out of range",
         error.OutOfMemory => "out of memory",
+        error.NoFit => "duckpg: numeric value does not fit DECIMAL(38,18)",
     };
 }
 
@@ -643,6 +685,13 @@ fn mulImpl(a: Allocator, args: []const Arg) Error!Result {
 }
 fn textImpl(a: Allocator, args: []const Arg) Error!Result {
     return .{ .str = try numericText(a, args[0].str, args[1].int) };
+}
+fn fromGImpl(a: Allocator, args: []const Arg) Error!Result {
+    return .{ .str = try numericFromG(a, args[0].str) };
+}
+fn fitImpl(_: Allocator, args: []const Arg) Error!Result {
+    if (!numericFits(args[0].str)) return error.NoFit;
+    return .{ .str = args[0].str };
 }
 fn normImpl(a: Allocator, args: []const Arg) Error!Result {
     return .{ .str = try jsonbNorm(a, args[0].str) };
@@ -698,6 +747,8 @@ pub fn registerAll(conn: c.duckdb_connection) bool {
     return register(conn, "duckpg_numeric_div", &.{ S, I, S, I }, V, run(divImpl, &.{ S, I, S, I }, false)) and
         register(conn, "duckpg_numeric_mul", &.{ S, I, S, I }, V, run(mulImpl, &.{ S, I, S, I }, false)) and
         register(conn, "duckpg_numeric_text", &.{ S, I }, V, run(textImpl, &.{ S, I }, false)) and
+        register(conn, "duckpg_numeric_from_g", &.{S}, V, run(fromGImpl, &.{S}, false)) and
+        register(conn, "duckpg_numeric_fit", &.{S}, V, run(fitImpl, &.{S}, false)) and
         register(conn, "duckpg_jsonb_norm", &.{S}, V, run(normImpl, &.{S}, false)) and
         register(conn, "duckpg_jsonb_get", &.{ S, S }, V, run(getImpl, &.{ S, S }, false)) and
         register(conn, "duckpg_jsonb_get_idx", &.{ S, I }, V, run(getIdxImpl, &.{ S, I }, false)) and
@@ -709,6 +760,37 @@ pub fn registerAll(conn: c.duckdb_connection) bool {
 }
 
 // ---------------------------------------------------------------- tests
+
+fn expectFromG(x: []const u8, want: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings(want, try numericFromG(arena.allocator(), x));
+}
+
+test "numericFromG gives float8_numeric's text" {
+    try expectFromG("1e-05", "0.00001");
+    try expectFromG("1.5e-05", "0.000015");
+    try expectFromG("-2.5e+20", "-250000000000000000000");
+    try expectFromG("1e+20", "100000000000000000000");
+    try expectFromG("123.456", "123.456");
+    try expectFromG("0.3", "0.3");
+    try expectFromG("-0", "0");
+    try expectFromG("0", "0");
+    try expectFromG("nan", "NaN");
+    try expectFromG("-inf", "-Infinity");
+}
+
+test "numericFits says what DECIMAL(38,18) holds exactly" {
+    try std.testing.expect(numericFits("0.123456789012345678"));
+    try std.testing.expect(numericFits("0.1234567890123456780000"));
+    try std.testing.expect(!numericFits("0.1234567890123456789"));
+    try std.testing.expect(numericFits("-12345678901234567890.5"));
+    try std.testing.expect(!numericFits("123456789012345678901"));
+    try std.testing.expect(numericFits("000123"));
+    try std.testing.expect(!numericFits("NaN"));
+    try std.testing.expect(!numericFits("Infinity"));
+    try std.testing.expect(numericFits("5"));
+}
 
 fn expectMul(x: []const u8, xs: i64, y: []const u8, ys: i64, want: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

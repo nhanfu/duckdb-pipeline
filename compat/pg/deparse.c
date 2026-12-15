@@ -52,6 +52,7 @@
 #include "utils/date.h"
 #include "utils/formatting.h"
 #include "utils/datetime.h"
+#include "utils/float.h"
 #include "utils/lsyscache.h"
 #include "utils/numeric.h"
 #include "utils/pg_locale.h"
@@ -398,11 +399,20 @@ scalar_literal(Oid type, int32 typmod, Datum value)
 		case INT8OID:
 			return psprintf("CAST(" INT64_FORMAT " AS BIGINT)", DatumGetInt64(value));
 		case FLOAT4OID:
-			return psprintf("CAST('%s' AS FLOAT)",
-							DatumGetCString(DirectFunctionCall1(float4out, value)));
 		case FLOAT8OID:
-			return psprintf("CAST('%s' AS DOUBLE)",
-							DatumGetCString(DirectFunctionCall1(float8out, value)));
+			{
+				/*
+				 * The shortest text that reads back as the same value, whatever the session's
+				 * extra_float_digits: with 0 or less, float8out rounds to 15 digits.
+				 */
+				int			saved = extra_float_digits;
+				char	   *s;
+
+				extra_float_digits = 1;
+				s = DatumGetCString(DirectFunctionCall1(type == FLOAT4OID ? float4out : float8out, value));
+				extra_float_digits = saved;
+				return psprintf("CAST('%s' AS %s)", s, type == FLOAT4OID ? "FLOAT" : "DOUBLE");
+			}
 		case NUMERICOID:
 			{
 				char	   *s = DatumGetCString(DirectFunctionCall1(numeric_out, value));
@@ -951,10 +961,14 @@ func_expr(Ctx *ctx, FuncExpr *f)
 			return dexpr(psprintf("CAST(%s AS DECIMAL(%d,0))", A.sql, t0 == INT2OID ? 5 : t0 == INT4OID ? 10 : 19), "0");
 		if (nargs == 1 && is_float(t0))
 		{
-			char	   *s = psprintf("printf('%%.%dg', %s)", t0 == FLOAT8OID ? DBL_DIG : FLT_DIG, A.sql);
+			/*
+			 * float8_numeric: the %g text read by numeric_in, so 1e-05 is 0.00001 with scale 5.
+			 * A value DECIMAL(38,18) cannot hold exactly (NaN, 1e-20) makes Postgres run the
+			 * query (duckpg_numeric_fit, see query.c).
+			 */
+			char	   *s = psprintf("duckpg_numeric_from_g(printf('%%.%dg', %s))", t0 == FLOAT8OID ? DBL_DIG : FLT_DIG, A.sql);
 
-			return dexpr(psprintf("CAST(%s AS DECIMAL(38,18))", s),
-						 psprintf("length(regexp_extract(%s, '\\.([0-9]*)', 1))", s));
+			return dexpr(psprintf("CAST(duckpg_numeric_fit(%s) AS DECIMAL(38,18))", s), scale_of_text(s));
 		}
 		if (nargs == 2 && is_num(t0) && (n = const_int(a1, &ok), ok))
 		{
@@ -1096,6 +1110,19 @@ func_expr(Ctx *ctx, FuncExpr *f)
 		static const char *const fields[] = {"millennium", "century", "decade", "year", "quarter", "month",
 		"week", "day", "hour", "minute", "second", "milliseconds", "microseconds", NULL};
 
+		if (strcmp(field, "century") == 0 || strcmp(field, "millennium") == 0)
+		{
+			/*
+			 * Postgres's centuries and millennia start at year 1 (2001-01-01), DuckDB's at 2000;
+			 * the years are astronomical in both (0 is 1 BC). As timestamp_trunc computes them.
+			 */
+			int			n = field[0] == 'c' ? 100 : 1000;
+			char	   *y = psprintf("year(%s)", expr(ctx, a1).sql);
+
+			return dexpr(psprintf("make_timestamp(CASE WHEN %s > 0 THEN ((%s + %d) // %d) * %d - %d "
+								  "ELSE -((%d - (%s - 1)) // %d) * %d + 1 END, 1, 1, 0, 0, 0)",
+								  y, y, n - 1, n, n, n - 1, n - 1, y, n, n), NULL);
+		}
 		for (int i = 0; fields[i]; i++)
 			if (strcmp(field, fields[i]) == 0)
 				return dexpr(psprintf("date_trunc('%s', %s)", field, expr(ctx, a1).sql), NULL);
@@ -1452,8 +1479,12 @@ var_expr(Ctx *ctx, Var *v)
 						fail(ctx, "numeric with more than 38 digits");
 					if (s >= 0)
 						return dexpr(sql, psprintf("%d", s));
-					/* No typmod: DuckDB keeps the text, whose scale is the value's own. */
-					return dexpr(psprintf("CAST(%s AS DECIMAL(38,18))", sql), scale_of_text(sql));
+					/*
+					 * No typmod: DuckDB keeps the text, whose scale is the value's own. A value
+					 * that DECIMAL(38,18) cannot hold exactly makes Postgres run the query
+					 * (duckpg_numeric_fit, see query.c).
+					 */
+					return dexpr(psprintf("CAST(duckpg_numeric_fit(%s) AS DECIMAL(38,18))", sql), scale_of_text(sql));
 				}
 				return dexpr(sql, NULL);
 			}
@@ -1579,8 +1610,13 @@ scalar_array_expr(Ctx *ctx, ScalarArrayOpExpr *s)
 		if (!(eq || ne) || !pg_evaluable(arr) || lt == BPCHAROID || !array_elem_ok(et))
 			fail(ctx, "%s %s of an array expression", op.name, s->useOr ? "ANY" : "ALL");
 		check_comparison(ctx, "=", lt, et, s->inputcollid);
-		return dexpr(psprintf("(%s(%s IN (SELECT unnest(%s))))", ne ? "NOT " : "", L.sql,
-							  expr(ctx, arr).sql), NULL);
+		{
+			char	   *A = expr(ctx, arr).sql;
+
+			/* A NULL array gives NULL, as in Postgres (unnest of NULL would be no rows). */
+			return dexpr(psprintf("(CASE WHEN (%s) IS NULL THEN CAST(NULL AS BOOLEAN) ELSE (%s(%s IN (SELECT unnest(%s)))) END)",
+								  A, ne ? "NOT " : "", L.sql, A), NULL);
+		}
 	}
 	if (elems == NIL)
 		return dexpr(s->useOr ? "false" : "true", NULL);
@@ -1962,6 +1998,9 @@ expr_inner(Ctx *ctx, Node *node)
 					fail(ctx, "GREATEST / LEAST of %s", format_type_be(m->minmaxtype));
 				initStringInfo(&buf);
 				appendStringInfo(&buf, "%s(", m->op == IS_GREATEST ? "greatest" : "least");
+				List	   *vals = NIL,
+						   *scales = NIL;
+
 				foreach(lc, m->args)
 				{
 					DExpr		e = expr(ctx, lfirst(lc));
@@ -1970,11 +2009,26 @@ expr_inner(Ctx *ctx, Node *node)
 					if (first_scale == NULL)
 						first_scale = e.scale;
 					same_scale = same_scale && const_scale(e.scale) && strcmp(e.scale, first_scale) == 0;
+					vals = lappend(vals, e.sql);
+					scales = lappend(scales, e.scale);
 				}
 				appendStringInfoChar(&buf, ')');
 				if (!is_num(m->minmaxtype))
 					return dexpr(buf.data, NULL);
-				return dexpr(buf.data, same_scale ? first_scale : scale_of_value(buf.data));
+				if (same_scale)
+					return dexpr(buf.data, first_scale);
+				{
+					/*
+					 * Postgres returns the first argument equal to the result, with that
+					 * argument's own scale: greatest(1.00, 0) is 1.00.
+					 */
+					List	   *conds = NIL;
+					ListCell   *lv;
+
+					foreach(lv, vals)
+						conds = lappend(conds, psprintf("(%s) = %s", (char *) lfirst(lv), buf.data));
+					return dexpr(buf.data, scales_case(conds, scales, "0"));
+				}
 			}
 		case T_ScalarArrayOpExpr:
 			return scalar_array_expr(ctx, (ScalarArrayOpExpr *) node);
@@ -2215,9 +2269,12 @@ setop_sql(Ctx *ctx, Level *lv, Node *n, List *types, bool recursive)
 			{
 				int			i = foreach_current_index(lc) + 1;
 
-				num |= is_num(lfirst_oid(lc));
-				appendStringInfo(&vals, "%sc%d", i > 1 ? ", " : "", i);
-				appendStringInfo(&same, "%su%d_a.c%d IS NOT DISTINCT FROM u%d_b.c%d", i > 1 ? " AND " : "", id, i, id, i);
+				/* char(n) values equal but for trailing spaces are one row too. */
+				num |= is_num(lfirst_oid(lc)) || lfirst_oid(lc) == BPCHAROID;
+				appendStringInfo(&vals, "%s%s", i > 1 ? ", " : "", rtrim_if_bpchar(lfirst_oid(lc), psprintf("c%d", i)));
+				appendStringInfo(&same, "%s%s IS NOT DISTINCT FROM %s", i > 1 ? " AND " : "",
+								 rtrim_if_bpchar(lfirst_oid(lc), psprintf("u%d_a.c%d", id, i)),
+								 rtrim_if_bpchar(lfirst_oid(lc), psprintf("u%d_b.c%d", id, i)));
 			}
 			if (num && s->op == SETOP_UNION)
 				return psprintf("(SELECT DISTINCT ON (%s) * FROM (%s UNION ALL %s) AS u%d_a)", vals.data, l, r, id);
@@ -2331,6 +2388,7 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 	ListCell   *lc;
 	int			nout = 0;
 	int			distinct_at = -1;
+	bool		has_bpchar = false;
 	OutInfo    *out;
 	int			k;
 
@@ -2472,6 +2530,7 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 		}
 		appendStringInfo(&buf, "%s%s AS c%d", k ? ", " : "", top ? output_conversion(t, e.sql) : e.sql, k + 1);
 		appendStringInfo(&dvals, "%s%s", k ? ", " : "", rtrim_if_bpchar(t, e.sql));
+		has_bpchar |= t == BPCHAROID;
 		k++;
 	}
 	if (distinct_at >= 0)
@@ -2480,7 +2539,7 @@ deparse_query(Ctx *ctx, Query *q, List *force_types, bool scale_cols, bool top, 
 		 * Scale columns are not part of the value: 1.0 and 1.00 are one row to DISTINCT.
 		 * DISTINCT ON the values keeps one of them.
 		 */
-		char	   *sel = scales.len ? psprintf("DISTINCT ON (%s) ", dvals.data) : "DISTINCT ";
+		char	   *sel = scales.len || has_bpchar ? psprintf("DISTINCT ON (%s) ", dvals.data) : "DISTINCT ";
 		char	   *all = psprintf("%.*s%s%s", distinct_at, buf.data, sel, buf.data + distinct_at);
 
 		resetStringInfo(&buf);

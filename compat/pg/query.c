@@ -67,6 +67,9 @@ typedef struct DuckScanState
 	DuckpgResult *result;
 	ListCell   *next;
 	bool		fetched;
+	int			eflags;
+	PlanState  *pg_ps;			/* Postgres's own plan, when DuckDB could not give the rows */
+	int		   *pg_cols;		/* its column of each output column */
 } DuckScanState;
 
 static Node *duckq_create_state(CustomScan *cscan);
@@ -219,6 +222,7 @@ duckq_begin(CustomScanState *node, EState *estate, int eflags)
 	ListCell   *lc;
 	int			i;
 
+	s->eflags = eflags;
 	/* EXPLAIN without ANALYZE shows the Postgres plan too (its subplans stay in the statement). */
 	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
 		node->custom_ps = list_make1(ExecInitNode(linitial(((CustomScan *) node->ss.ps.plan)->custom_plans),
@@ -305,6 +309,64 @@ with_scale(const char *text, int scale)
 	return buf.data;
 }
 
+/*
+ * Whether DuckDB's error is one where Postgres gives an answer: a value that DuckDB's types
+ * cannot hold, such as a numeric without a typmod with more than 18 decimals or 20 integer
+ * digits (read as DECIMAL(38,18)), or a sum past DECIMAL's range. Postgres then runs its own
+ * plan of the query, which reads the stored values as they are.
+ */
+static bool
+pg_answers(const char *error)
+{
+	return strstr(error, "duckpg: numeric value does not fit") != NULL ||
+		strncmp(error, "Conversion Error", 16) == 0 ||
+		strncmp(error, "Out of Range Error", 18) == 0;
+}
+
+/* Starts Postgres's own plan of the query (the one EXPLAIN shows under DuckQuery). */
+static void
+start_pg_plan(DuckScanState *s)
+{
+	CustomScan *cs = (CustomScan *) s->css.ss.ps.plan;
+	Plan	   *orig = linitial(cs->custom_plans);
+	EState	   *estate = s->css.ss.ps.state;
+	MemoryContext old = MemoryContextSwitchTo(estate->es_query_cxt);
+	ListCell   *lc;
+	int			i = 0;
+
+	s->pg_cols = palloc0(sizeof(int) * Max(s->nout, 1));
+	foreach(lc, orig->targetlist)
+	{
+		TargetEntry *te = lfirst(lc);
+
+		if (!te->resjunk && i < s->nout)
+			s->pg_cols[i++] = foreach_current_index(lc);
+	}
+	s->pg_ps = ExecInitNode(orig, estate, s->eflags & ~EXEC_FLAG_EXPLAIN_ONLY);
+	s->css.custom_ps = lappend(s->css.custom_ps, s->pg_ps);
+	MemoryContextSwitchTo(old);
+}
+
+static TupleTableSlot *
+pg_next(DuckScanState *s, TupleTableSlot *slot)
+{
+	TupleTableSlot *src = ExecProcNode(s->pg_ps);
+	int			i;
+
+	ExecClearTuple(slot);
+	if (TupIsNull(src))
+		return slot;
+	slot_getallattrs(src);
+	for (i = 0; i < s->nout; i++)
+	{
+		slot->tts_values[i] = src->tts_values[s->pg_cols[i]];
+		slot->tts_isnull[i] = src->tts_isnull[s->pg_cols[i]];
+	}
+	ExecStoreVirtualTuple(slot);
+	ExecMaterializeSlot(slot);
+	return slot;
+}
+
 static TupleTableSlot *
 duckq_next(ScanState *ss)
 {
@@ -316,12 +378,26 @@ duckq_next(ScanState *ss)
 	if (!s->fetched)
 	{
 		MemoryContext old = MemoryContextSwitchTo(s->css.ss.ps.state->es_query_cxt);
+		char	   *sql = bind_sql(s);
+		DuckpgResult *r = duckpg_conn_query(duckpg_session(), sql);
 
-		s->result = duckpg_conn_exec(duckpg_session(), bind_sql(s));
-		s->next = list_head(s->result->rows);
 		s->fetched = true;
 		MemoryContextSwitchTo(old);
+		if (r->error != NULL && pg_answers(r->error))
+		{
+			elog(DEBUG1, "duckpg: Postgres runs the query, DuckDB could not: %s", r->error);
+			duckpg_duck_error_handled();
+			start_pg_plan(s);
+		}
+		else
+		{
+			duckpg_raise_result_error(sql, r);
+			s->result = r;
+			s->next = list_head(r->rows);
+		}
 	}
+	if (s->pg_ps != NULL)
+		return pg_next(s, slot);
 	ExecClearTuple(slot);
 	if (s->next == NULL)
 		return slot;
@@ -377,6 +453,14 @@ duckq_rescan(CustomScanState *node)
 {
 	DuckScanState *s = (DuckScanState *) node;
 
+	if (s->pg_ps != NULL)
+	{
+		/* Once Postgres runs the query, it keeps running it. */
+		if (node->ss.ps.chgParam != NULL)
+			UpdateChangedParamSet(s->pg_ps, node->ss.ps.chgParam);
+		ExecReScan(s->pg_ps);
+		return;
+	}
 	s->fetched = false;
 	s->result = NULL;
 	s->next = NULL;

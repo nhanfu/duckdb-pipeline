@@ -265,6 +265,41 @@ test "numeric division, avg, jsonb, to_char, COLLATE and time zones run in DuckD
     const prod_sum = "SELECT sum(a * b), max(a * b) FROM measure";
     try cl.expect(std.mem.eql(u8, try withQuery(&c, true, prod_sum), try withQuery(&c, false, prod_sum)), "a sum of numeric products differs", .{});
 
+    // A numeric without a typmod is read as DECIMAL(38,18): a value that does not fit it
+    // (19 decimals, 24 integer digits, NaN), or a float whose numeric does not, makes Postgres
+    // run the query, which gives Postgres's answer (it was rounded to 18 decimals).
+    _ = try c.psql(db, "CREATE TABLE wide(id int PRIMARY KEY, n numeric, f float8, code char(3))");
+    try insertBoth(&c, "wide",
+        \\(1, 0.1234567890123456789, 0.00001, 'ab'), (2, 123456789012345678901234.5, 0.000015, 'cd '),
+        \\(3, 'NaN', 1e-20, NULL), (4, 1.00, 0.1, 'ab ')
+    );
+    try same(&c, "SELECT id, n FROM wide ORDER BY id");
+    try same(&c, "SELECT count(*) FROM wide WHERE n = 0.1234567890123456789");
+    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, true, "SELECT count(*) FROM wide WHERE n = 0.1234567890123456789"), "\n1"), "a numeric of 19 decimals was rounded", .{});
+    try same(&c, "SELECT id, n * 2, (SELECT max(w.n) FROM wide w WHERE w.id <= wide.id) FROM wide ORDER BY id");
+    // In a transaction that wrote, the query Postgres runs after DuckDB failed still sees the write.
+    const in_txn = "BEGIN; INSERT INTO wide VALUES (9, 9, 9, NULL); SELECT id, n FROM wide ORDER BY id; SELECT count(*) FROM wide; ROLLBACK";
+    try cl.expect(std.mem.eql(u8, try withQuery(&c, true, in_txn), try withQuery(&c, false, in_txn)), "a transaction that wrote lost its write when Postgres ran the query", .{});
+    // float8 to numeric is the %g text read as numeric: 1e-05 is 0.00001, with scale 5.
+    try same(&c, "SELECT id, f::numeric FROM wide WHERE id <> 3 ORDER BY id");
+    try same(&c, "SELECT id, f::numeric FROM wide ORDER BY id");
+    // greatest and least keep the scale of the argument they return: greatest(1.00, 0) is 1.00.
+    try same(&c, "SELECT id, greatest(price, 0), least(price, 1.5), greatest(qty, price), least(price, rate) FROM product ORDER BY id");
+    // ANY / ALL of a NULL array is NULL, as in Postgres (not true or false).
+    try same(&c, "SELECT count(*) FROM wide WHERE id <> ALL (NULL::int[])");
+    try same(&c, "SELECT id, id = ANY (NULL::int[]) IS NULL, id <> ALL (NULL::int[]) IS NULL FROM wide ORDER BY id");
+    const any_null = "PREPARE an(int[]) AS SELECT id, id = ANY ($1) FROM wide ORDER BY id; EXECUTE an(NULL); EXECUTE an('{1,NULL}')";
+    try cl.expect(std.mem.eql(u8, try withQuery(&c, true, any_null), try withQuery(&c, false, any_null)), "= ANY of a NULL array parameter differs", .{});
+    // char(n) values equal but for trailing spaces are one row to UNION, INTERSECT and DISTINCT.
+    try same(&c, "SELECT count(*) FROM (SELECT code FROM wide UNION SELECT 'ab'::bpchar) s");
+    try same(&c, "SELECT count(*) FROM (SELECT code FROM wide INTERSECT SELECT 'ab'::bpchar) s");
+    try same(&c, "SELECT count(*) FROM (SELECT DISTINCT c FROM (SELECT code AS c FROM wide UNION ALL SELECT 'ab'::bpchar) u) d");
+    // Postgres's centuries and millennia start at year 1: 2024 is in the century of 2001.
+    try same(&c, "SELECT id, date_trunc('century', created), date_trunc('millennium', created), date_trunc('decade', created) FROM product ORDER BY id");
+    // A float written while the session shows fewer digits (extra_float_digits = 0) keeps every bit.
+    _ = try c.psql(db, "SET extra_float_digits = 0; INSERT INTO wide VALUES (5, 1, 0.1::float8 + 0.2::float8, NULL)");
+    try cl.expect(std.mem.endsWith(u8, try withQuery(&c, false, "SELECT f FROM wide WHERE id = 5"), "0.30000000000000004"), "a float was written rounded", .{});
+
     // jsonb, the way Odoo reads translated fields.
     try same(&c, "SELECT id, name, name->>'vi_VN', name->'en_US', coalesce(name->>'vi_VN', name->>'en_US'), info, info->'a', info->'aa', info->>'aa' FROM product ORDER BY id");
     try same(&c, "SELECT id FROM product WHERE name ? 'vi_VN' OR name->>'en_US' = 'Chair' ORDER BY id");
