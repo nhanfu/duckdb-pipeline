@@ -721,9 +721,19 @@ binop(Ctx *ctx, const char *op, Oid lt, DExpr L, Oid rt, DExpr R, Oid collid, Oi
 				int			kb;
 
 				/*
-				 * A scale that differs from row to row has no DECIMAL type that holds every
-				 * value exactly: the exact product is computed on the text (a numtext DExpr).
+				 * A scale that differs from row to row: such a value is read as DECIMAL(38,18)
+				 * (duckpg_scan_column), so times a value of a known scale of at most 18 the
+				 * product is exact as DECIMAL(38, 18 + that scale). Two of them have no DECIMAL
+				 * type that holds every product: it is computed on the text (a numtext DExpr).
 				 */
+				if (const_scale(L.scale) != const_scale(R.scale) &&
+					atoi(const_scale(L.scale) ? L.scale : R.scale) <= 18)
+				{
+					ka = const_scale(L.scale) ? atoi(L.scale) : 18;
+					kb = const_scale(R.scale) ? atoi(R.scale) : 18;
+					return dexpr(psprintf("(CAST(%s AS DECIMAL(38,%d)) * CAST(%s AS DECIMAL(38,%d)))",
+										  L.sql, ka, R.sql, kb), scale_sum(L.scale, R.scale));
+				}
 				if (!const_scale(L.scale) || !const_scale(R.scale))
 				{
 					DExpr		q = dexpr(psprintf("duckpg_numeric_mul(CAST(%s AS VARCHAR), %s, CAST(%s AS VARCHAR), %s)",
