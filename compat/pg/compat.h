@@ -63,6 +63,8 @@ extern void duckpg_conn_send(DuckpgConn *conn, char kind, const char *data, size
 /* Like duckpg_conn_exec for a request of another kind; `sql` names it in errors. */
 extern DuckpgResult *duckpg_conn_exec_kind(DuckpgConn *conn, char kind, const char *data, size_t len, const char *sql);
 /* A replication request: the payload of the answer, or the worker's error raised. */
+/* Whether the last commit request sent the worker a cancel of its wait for standbys. */
+extern bool duckpg_commit_wait_canceled;
 extern char *duckpg_conn_call(DuckpgConn *conn, char kind, const char *data, size_t len, uint32 *out_len);
 
 /* schema.c */

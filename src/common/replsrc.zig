@@ -95,11 +95,17 @@ var g_last_timeout_log_ms: u64 = 0;
 /// With replog.settings.sync_strict it waits like Postgres: for `want` replicas, connected or
 /// not, re-reading `want` (replog.syncWant) so lowering duckpg.sync_replicas frees it; it
 /// returns false only when the server stops first (the commit is then not confirmed).
-pub fn waitReplicas(pos: u64, want_start: u32, timeout_ms: u32) bool {
+/// How a wait for synchronous replicas ended.
+pub const WaitEnd = enum { done, stopping, canceled };
+
+/// Waits until `want` replicas have the log up to `pos` on disk (or duck.sync_timeout). With
+/// `cancel_fd` (a backend's session, else -1), a cancel frame ('c') from it, or the session
+/// closing, ends the wait: the backend's user canceled the commit's wait or it is going away.
+pub fn waitReplicas(pos: u64, want_start: u32, timeout_ms: u32, cancel_fd: c_int) WaitEnd {
     const replog = @import("replog.zig");
     const strict = replog.settings.sync_strict;
     if (!g_rinit) {
-        if (!strict) return true;
+        if (!strict) return .done;
         init();
     }
     _ = c.pthread_mutex_lock(&g_rmu);
@@ -119,18 +125,44 @@ pub fn waitReplicas(pos: u64, want_start: u32, timeout_ms: u32) bool {
             if (is_live) live += 1;
             if (r.flushed >= pos and (strict or is_live)) have += 1;
         }
-        if (have >= if (strict) want else @min(want, live)) return true;
+        if (have >= if (strict) want else @min(want, live)) return .done;
         if (now >= deadline) {
             g_sync_timeouts += 1;
             if (now - g_last_timeout_log_ms > 10_000) {
                 g_last_timeout_log_ms = now;
                 std.debug.print("duck: WARNING: a commit answered after duck.sync_timeout ({d} ms) without {d} replica(s) confirming it ({d} of {d} live replicas had it)\n", .{ timeout_ms, want, have, live });
             }
-            return true;
+            return .done;
         }
-        if (strict and replog.stopping()) return false;
-        dlog.timedWait(&g_rcv, &g_rmu, @intCast(@min(deadline - now, 1000)));
+        if (replog.stopping()) return .stopping;
+        if (cancel_fd >= 0 and canceled(cancel_fd)) return .canceled;
+        dlog.timedWait(&g_rcv, &g_rmu, @intCast(@min(deadline - now, @as(u64, if (cancel_fd >= 0) 100 else 1000))));
     }
+}
+
+/// Wakes every wait for replicas, so that one whose worker is stopping answers now.
+pub fn wakeWaits() void {
+    if (!g_rinit) return;
+    _ = c.pthread_mutex_lock(&g_rmu);
+    defer _ = c.pthread_mutex_unlock(&g_rmu);
+    _ = c.pthread_cond_broadcast(&g_rcv);
+}
+
+/// Whether the backend on `fd` sent a cancel frame or closed its end. It sends nothing else
+/// while it waits for the answer to its commit.
+fn canceled(fd: c_int) bool {
+    if (comptime @import("builtin").os.tag == .windows) return false;
+    var p = [1]c.struct_pollfd{.{ .fd = fd, .events = c.POLLIN, .revents = 0 }};
+    if (c.poll(&p, 1, 0) <= 0) return false;
+    var hdr: [5]u8 = undefined;
+    var off: usize = 0;
+    while (off < hdr.len) {
+        const n = c.read(fd, &hdr[off], hdr.len - off);
+        if (n <= 0) return true;
+        off += @intCast(n);
+    }
+    // A cancel ('c', no payload); anything else would be a backend out of step: stop too.
+    return true;
 }
 
 /// Replicas seen in the last 10 minutes hold the log they still need, as long as that keeps it

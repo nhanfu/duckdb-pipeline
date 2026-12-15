@@ -62,6 +62,7 @@
 #include "commands/dbcommands.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "tcop/tcopprot.h"
 #include "nodes/parsenodes.h"
 #include "access/parallel.h"
 #include "storage/buffile.h"
@@ -1344,6 +1345,30 @@ duck_commit(void)
 	if (chunk.len > 0)
 		duckpg_conn_send(&conn, 'y', chunk.data, chunk.len);
 	(void) duckpg_conn_exec_kind(&conn, 'Y', "", 0, "COMMIT");
+
+	/*
+	 * A cancel or a termination that came while the worker waited for standbys ended the wait,
+	 * not the commit, which DuckDB already made: as SyncRepWaitForLSN does.
+	 */
+	if (duckpg_commit_wait_canceled)
+	{
+		duckpg_commit_wait_canceled = false;
+		if (ProcDiePending)
+		{
+			ereport(WARNING,
+					(errcode(ERRCODE_ADMIN_SHUTDOWN),
+					 errmsg("canceling the wait for synchronous replication and terminating connection due to administrator command"),
+					 errdetail("The transaction has already committed locally, but might not have been replicated to the standby.")));
+			whereToSendOutput = DestNone;
+		}
+		else if (QueryCancelPending)
+		{
+			QueryCancelPending = false;
+			ereport(WARNING,
+					(errmsg("canceling wait for synchronous replication due to user request"),
+					 errdetail("The transaction has already committed locally, but might not have been replicated to the standby.")));
+		}
+	}
 }
 
 static void

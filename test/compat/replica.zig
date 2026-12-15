@@ -322,3 +322,63 @@ test "a commit that answered survives a crash of the primary and a promotion of 
     try cl.expect(std.mem.eql(u8, got, "31|1|31"), "after the promotion f holds {s}", .{got});
     failed = false;
 }
+
+/// The backend pid of the session running `sql`, once it is there.
+fn waitingPid(p: *cl.Cluster, sql: []const u8) ![]const u8 {
+    const q = try std.fmt.allocPrint(p.gpa, "SELECT pid FROM pg_stat_activity WHERE query = '{s}'", .{sql});
+    for (0..40) |_| {
+        const pid = try p.psql("postgres", q);
+        if (pid.len > 0) return pid;
+        p.io.sleep(.fromMilliseconds(250), .awake) catch {};
+    }
+    return cl.fail("no session runs {s}", .{sql});
+}
+
+test "like Postgres, a commit waiting for standbys can be canceled or terminated, and stopping the server never reports a commit as failed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try cl.Cluster.init(a, std.testing.io, "compat_repl_cancel");
+    var failed = true;
+    defer p.deinit(failed);
+    try p.linkCompat();
+    try p.init_db(try primaryConf(a));
+    try p.start();
+    _ = try p.psql("postgres", "CREATE DATABASE " ++ db ++ " TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C.utf8'");
+    _ = try p.psql(db, "CREATE TABLE w(id int PRIMARY KEY)");
+    // No standby: every commit waits for one.
+    try setSyncReplicas(&p, 1);
+
+    // pg_cancel_backend ends the wait, not the commit: a warning, and the row stays.
+    const out1 = try p.path("c1.out");
+    try background(a, &p, "INSERT INTO w VALUES (1)", out1);
+    const pid1 = try waitingPid(&p, "INSERT INTO w VALUES (1)");
+    p.sleepSec(1);
+    try cl.expect(!(p.fileExists(out1) and try p.fileContains(out1, "rc=")), "a commit answered with no standby: {s}", .{try p.readFileAt(out1)});
+    _ = try p.psql("postgres", try std.fmt.allocPrint(a, "SELECT pg_cancel_backend({s})", .{pid1}));
+    try waitFile(&p, out1, "rc=", 15);
+    try cl.expect(try p.fileContains(out1, "rc=0") and try p.fileContains(out1, "canceling wait for synchronous replication due to user request"), "a canceled wait: {s}", .{try p.readFileAt(out1)});
+
+    // pg_terminate_backend ends the session once the commit is made.
+    const out2 = try p.path("c2.out");
+    try background(a, &p, "INSERT INTO w VALUES (2)", out2);
+    const pid2 = try waitingPid(&p, "INSERT INTO w VALUES (2)");
+    p.sleepSec(1);
+    _ = try p.psql("postgres", try std.fmt.allocPrint(a, "SELECT pg_terminate_backend({s})", .{pid2}));
+    try waitFile(&p, out2, "rc=", 15);
+    try cl.expect(!try p.fileContains(out2, "ERROR"), "a terminated wait reported an error: {s}", .{try p.readFileAt(out2)});
+
+    // A fast shutdown while a commit waits: never an error for a commit DuckDB made.
+    const out3 = try p.path("c3.out");
+    try background(a, &p, "INSERT INTO w VALUES (3)", out3);
+    _ = try waitingPid(&p, "INSERT INTO w VALUES (3)");
+    p.sleepSec(1);
+    p.stop();
+    try waitFile(&p, out3, "rc=", 15);
+    try cl.expect(!try p.fileContains(out3, "ERROR"), "a commit cut by a shutdown reported an error: {s}", .{try p.readFileAt(out3)});
+    try p.restart();
+    try setSyncReplicas(&p, 0);
+    const got = try p.psql(db, "SELECT string_agg(id::text, ',' ORDER BY id) FROM w");
+    try cl.expect(std.mem.eql(u8, got, "1,2,3"), "w holds {s}", .{got});
+    failed = false;
+}

@@ -148,6 +148,7 @@ pub export fn duckpg_worker_run(o: *const Options) c_int {
         };
     }
     while (!stopAsked()) os.sleepMs(100);
+    sqlendpoint.drainCommits(3000);
     checkpoint(db);
     return 0;
 }

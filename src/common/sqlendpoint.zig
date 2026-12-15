@@ -391,6 +391,8 @@ fn serve(fd: c_int, arena: *std.heap.ArenaAllocator, sess: *Session) !void {
             sess.backend = true;
             continue;
         }
+        // A backend's cancel of a commit's wait for the standbys that came after the answer.
+        if (req.kind == 'c') continue;
         const keep = if (isReplRequest(req.kind))
             replRequest(fd, sess, req.kind, req.payload, a)
         else if (g_readonly)
@@ -854,7 +856,7 @@ fn commitLogged(sess: *Session, payload: []const u8, a: std.mem.Allocator) ?Capt
         const want = replog.syncWant();
         if (want > 0) {
             log.sync() catch return null;
-            if (!replsrc.waitReplicas(end, want, replog.settings.sync_timeout_ms)) return null;
+            if (replsrc.waitReplicas(end, want, replog.settings.sync_timeout_ms, -1) == .stopping) return null;
         }
     }
     return cap;
@@ -1131,18 +1133,58 @@ fn commitForms(fd: c_int, sess: *Session, a: std.mem.Allocator) bool {
         return false;
     };
     const how: dlog.Kind = if (!cap.err) .commit else if (fatalCommitError(cap)) .in_doubt else .abort;
-    const end = logRecordAt(sess, how, 0, 0, "") orelse return false;
+    // From here on DuckDB has committed (unless cap.err): whatever goes wrong after, the
+    // backend is told so ('N', a notice) with the commit's answer, never a bare hang-up that
+    // it would take for a failed commit.
+    const end = logRecordAt(sess, how, 0, 0, "") orelse {
+        if (cap.err) return false;
+        _ = sendFrame(fd, 'N', "duck log: this transaction has already committed, but the end of its commit could not be logged");
+        _ = forward(fd, cap);
+        return false;
+    };
     locked = false;
     wlog.unlockWrites(sess.id);
     if (!cap.err) {
         wlog.noteCommit(end);
         const want = replog.syncWant();
         if (want > 0) {
-            log.sync() catch return false;
-            if (!replsrc.waitReplicas(end, want, replog.settings.sync_timeout_ms)) return false;
+            // A stopping worker waits for this answer before it exits (drainCommits).
+            _ = g_commit_waits.fetchAdd(1, .seq_cst);
+            defer _ = g_commit_waits.fetchSub(1, .seq_cst);
+            log.sync() catch {
+                _ = sendFrame(fd, 'N', "duck log: this transaction has already committed, but the log could not be synced, so it might not have reached the standbys");
+                _ = forward(fd, cap);
+                return false;
+            };
+            switch (replsrc.waitReplicas(end, want, replog.settings.sync_timeout_ms, fd)) {
+                .done => {},
+                .canceled => {
+                    if (!sendFrame(fd, 'N', "canceled the wait for the standbys: this transaction has already committed, but might not have reached them")) return false;
+                },
+                .stopping => {
+                    _ = sendFrame(fd, 'N', "the DuckDB worker is stopping: this transaction has already committed, but might not have reached the standbys");
+                    _ = forward(fd, cap);
+                    return false;
+                },
+            }
+            return forward(fd, cap);
         }
     }
     return forward(fd, cap);
+}
+
+/// Commits of backends that DuckDB made and whose answer waits for replicas.
+var g_commit_waits = std.atomic.Value(u32).init(0);
+
+/// Before a stopping worker exits: ends the waits for replicas (replog.stopping() is true by
+/// now) and lets their sessions answer that the commit was made, for up to `timeout_ms`.
+/// Exiting first would leave those backends to report a commit DuckDB made as failed.
+pub fn drainCommits(timeout_ms: u64) void {
+    var waited: u64 = 0;
+    while (g_commit_waits.load(.seq_cst) > 0 and waited < timeout_ms) : (waited += 10) {
+        replsrc.wakeWaits();
+        os.sleepMs(10);
+    }
 }
 
 /// The client went away: a logged transaction it left open is rolled back (the caller already

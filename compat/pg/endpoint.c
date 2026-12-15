@@ -141,6 +141,37 @@ duckpg_conn_close(DuckpgConn *conn)
 	conn->fd = -1;
 }
 
+/* Whether the last commit request ('Y') sent the worker a cancel of its wait for standbys. */
+bool		duckpg_commit_wait_canceled = false;
+
+/*
+ * Waits until the worker's answer to a commit can be read. The worker may be waiting for
+ * standbys (duckpg.sync_replicas) for a long time, so a cancel or a termination of this
+ * backend is passed on to it once ('c'), and the wait goes on until it answers: the
+ * transaction may have committed in DuckDB already, as with Postgres's synchronous commit.
+ */
+static void
+wait_commit_answer(int fd)
+{
+	for (;;)
+	{
+		int			rc = WaitLatchOrSocket(MyLatch, WL_LATCH_SET | WL_SOCKET_READABLE | WL_EXIT_ON_PM_DEATH,
+										   fd, -1L, PG_WAIT_EXTENSION);
+
+		if (rc & WL_LATCH_SET)
+		{
+			ResetLatch(MyLatch);
+			if (!duckpg_commit_wait_canceled && (QueryCancelPending || ProcDiePending))
+			{
+				duckpg_commit_wait_canceled = true;
+				(void) send_frame_n(fd, 'c', "", 0);
+			}
+		}
+		if (rc & WL_SOCKET_READABLE)
+			return;
+	}
+}
+
 /*
  * Sends a request of `kind` with `data` and reads its answer. `sql` names the request for
  * the after callback ('Q': the statement itself).
@@ -153,14 +184,23 @@ request(DuckpgConn *conn, char req, const char *data, size_t dlen, const char *s
 	char	   *payload;
 	uint32		len;
 
+	if (req == 'Y')
+		duckpg_commit_wait_canceled = false;
 	if (conn->fd < 0 || !send_frame_n(conn->fd, req, data, dlen))
 		goto broken;
 	for (;;)
 	{
+		if (req == 'Y')
+			wait_commit_answer(conn->fd);
 		if (!recv_frame(conn->fd, &kind, &payload, &len))
 			goto broken;
 		switch (kind)
 		{
+			case 'N':
+				/* The commit's notice: it committed, but not all went well after. */
+				if (!duckpg_commit_wait_canceled)
+					ereport(WARNING, (errmsg("duckpg: %s", payload)));
+				break;
 			case 'C':
 				res->tag = payload;
 				if (conn->after)
@@ -214,6 +254,10 @@ broken:
 	res->error = "lost the connection to the DuckDB worker";
 	if (conn->after)
 		conn->after(conn, sql, res);
+	if (raise && req == 'Y')
+		ereport(ERROR,
+				(errmsg("duckpg: lost the connection to the DuckDB worker of database %u while committing", conn->dboid),
+				 errdetail("The transaction might have committed in DuckDB.")));
 	if (raise)
 		ereport(ERROR, (errmsg("duckpg: lost the connection to the DuckDB worker of database %u", conn->dboid)));
 	return res;
