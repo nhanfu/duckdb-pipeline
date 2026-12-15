@@ -49,15 +49,6 @@ pub const Cluster = struct {
         };
     }
 
-    /// Makes duck_compat loadable by this cluster (zig-out/lib/libduck_compat), for tests that
-    /// put it in shared_preload_libraries.
-    pub fn linkCompat(self: *Cluster) !void {
-        const root = try Dir.cwd().realPathFileAlloc(self.io, projectRoot(), self.gpa);
-        const lib = try std.fmt.allocPrint(self.gpa, "{s}/zig-out/lib/libduck_compat" ++ dl_suffix, .{root});
-        try Dir.cwd().access(self.io, lib, .{});
-        try Dir.cwd().symLink(self.io, lib, try std.fmt.allocPrint(self.gpa, "{s}/duck_compat" ++ dl_suffix, .{self.extlib}), .{});
-    }
-
     /// Stops the server and removes the work directory unless KEEP_WORK is set or the test failed.
     pub fn deinit(self: *Cluster, failed: bool) void {
         self.stop();
