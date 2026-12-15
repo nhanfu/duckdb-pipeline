@@ -351,7 +351,8 @@ fn handle(fd: c_int, shared: *Shared) !void {
         return error.OpenFailed;
     }
     defer c.duckdb_disconnect(&conn);
-    var sess = Session{ .shared = shared, .conn = conn, .params = Params.init(), .txid = shared.locks.begin() };
+    var sess = Session{ .shared = shared, .conn = conn, .params = Params.init(), .txid = shared.locks.begin(), .ext = Ext.init() };
+    defer sess.ext.deinit();
     defer shared.locks.releaseAll(gpa, sess.txid);
 
     var txn: u8 = 'I';
@@ -370,9 +371,30 @@ fn handle(fd: c_int, shared: *Shared) !void {
                 try wire.readyForQuery(&out, gpa, txn);
                 try link.writeAll(out.items);
             },
+            'S' => {
+                out.clearRetainingCapacity();
+                sess.ext.skip = false;
+                if (txn == 'I') shared.locks.releaseAll(gpa, sess.txid);
+                try wire.readyForQuery(&out, gpa, txn);
+                try link.writeAll(out.items);
+            },
+            'P', 'B', 'D', 'E', 'C', 'H' => {
+                out.clearRetainingCapacity();
+                if (!sess.ext.skip) {
+                    txn = switch (mtag) {
+                        'P' => try extParse(&sess, &out, txn, body),
+                        'B' => try extBind(&sess, &out, txn, body),
+                        'D' => try extDescribe(a, &sess, &out, txn, body),
+                        'E' => try extExecute(a, &sess, &out, txn, body),
+                        'C' => try extClose(&sess, &out, txn, body),
+                        else => txn,
+                    };
+                }
+                try link.writeAll(out.items);
+            },
             else => {
                 out.clearRetainingCapacity();
-                try wire.errorResponse(&out, gpa, "0A000", "only the simple query protocol is implemented");
+                try wire.errorResponse(&out, gpa, "0A000", "unknown message type");
                 try wire.readyForQuery(&out, gpa, txn);
                 try link.writeAll(out.items);
             },
@@ -500,6 +522,283 @@ fn sessionCommand(a: std.mem.Allocator, out: *std.ArrayList(u8), params: *Params
     return false;
 }
 
+
+const Reader = struct {
+    b: []const u8,
+    pos: usize = 0,
+
+    fn byte(self: *Reader) ?u8 {
+        if (self.pos >= self.b.len) return null;
+        self.pos += 1;
+        return self.b[self.pos - 1];
+    }
+
+    fn u16v(self: *Reader) ?u16 {
+        if (self.pos + 2 > self.b.len) return null;
+        const v = std.mem.readInt(u16, self.b[self.pos..][0..2], .big);
+        self.pos += 2;
+        return v;
+    }
+
+    fn i32v(self: *Reader) ?i32 {
+        if (self.pos + 4 > self.b.len) return null;
+        const v = std.mem.readInt(i32, self.b[self.pos..][0..4], .big);
+        self.pos += 4;
+        return v;
+    }
+
+    fn str(self: *Reader) ?[]const u8 {
+        const end = std.mem.indexOfScalarPos(u8, self.b, self.pos, 0) orelse return null;
+        const v = self.b[self.pos..end];
+        self.pos = end + 1;
+        return v;
+    }
+
+    fn bytes(self: *Reader, n: usize) ?[]const u8 {
+        if (self.pos + n > self.b.len) return null;
+        const v = self.b[self.pos .. self.pos + n];
+        self.pos += n;
+        return v;
+    }
+};
+
+const Stmt = struct { sql: []const u8, oids: []const u32 };
+const Portal = struct { sql: []const u8, oids: []const u32, params: []const ?[]const u8 };
+
+const Ext = struct {
+    arena: std.heap.ArenaAllocator,
+    stmts: std.StringHashMapUnmanaged(Stmt) = .empty,
+    portals: std.StringHashMapUnmanaged(Portal) = .empty,
+    skip: bool = false,
+
+    fn init() Ext {
+        return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    }
+
+    fn deinit(self: *Ext) void {
+        self.arena.deinit();
+    }
+
+    fn alloc(self: *Ext) std.mem.Allocator {
+        return self.arena.allocator();
+    }
+};
+
+fn emptyMsg(out: *std.ArrayList(u8), tag: u8) !void {
+    try out.append(gpa, tag);
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, 4, .big);
+    try out.appendSlice(gpa, &b);
+}
+
+fn extFail(sess: *Session, out: *std.ArrayList(u8), txn: u8, code: []const u8, msg: []const u8) !u8 {
+    try wire.errorResponse(out, gpa, code, msg);
+    sess.ext.skip = true;
+    return failed(txn);
+}
+
+fn extParse(sess: *Session, out: *std.ArrayList(u8), txn: u8, body: []const u8) !u8 {
+    var r = Reader{ .b = body };
+    const name = r.str() orelse return extFail(sess, out, txn, "08P01", "bad Parse message");
+    const sql = r.str() orelse return extFail(sess, out, txn, "08P01", "bad Parse message");
+    const n = r.u16v() orelse return extFail(sess, out, txn, "08P01", "bad Parse message");
+    const al = sess.ext.alloc();
+    const oids = try al.alloc(u32, n);
+    for (oids) |*o| {
+        const v = r.i32v() orelse return extFail(sess, out, txn, "08P01", "bad Parse message");
+        o.* = @bitCast(v);
+    }
+    if (name.len > 0 and sess.ext.stmts.contains(name)) {
+        const msg = try std.fmt.allocPrint(gpa, "prepared statement \"{s}\" already exists", .{name});
+        defer gpa.free(msg);
+        return extFail(sess, out, txn, "42P05", msg);
+    }
+    var check: c.duckdb_prepared_statement = null;
+    defer c.duckdb_destroy_prepare(&check);
+    const perr = try prepareText(al, sess.conn, sql, &check);
+    if (perr.len > 0) return extFail(sess, out, txn, "42601", perr);
+    try sess.ext.stmts.put(al, try al.dupe(u8, name), .{ .sql = try al.dupe(u8, sql), .oids = oids });
+    try emptyMsg(out, '1');
+    return txn;
+}
+
+fn extBind(sess: *Session, out: *std.ArrayList(u8), txn: u8, body: []const u8) !u8 {
+    var r = Reader{ .b = body };
+    const portal = r.str() orelse return extFail(sess, out, txn, "08P01", "bad Bind message");
+    const stmt_name = r.str() orelse return extFail(sess, out, txn, "08P01", "bad Bind message");
+    const nfmt = r.u16v() orelse return extFail(sess, out, txn, "08P01", "bad Bind message");
+    var binary = false;
+    var i: usize = 0;
+    while (i < nfmt) : (i += 1) {
+        if ((r.u16v() orelse return extFail(sess, out, txn, "08P01", "bad Bind message")) != 0) binary = true;
+    }
+    const nparams = r.u16v() orelse return extFail(sess, out, txn, "08P01", "bad Bind message");
+    const al = sess.ext.alloc();
+    const values = try al.alloc(?[]const u8, nparams);
+    for (values) |*v| {
+        const len = r.i32v() orelse return extFail(sess, out, txn, "08P01", "bad Bind message");
+        if (len < 0) {
+            v.* = null;
+        } else {
+            const raw = r.bytes(@intCast(len)) orelse return extFail(sess, out, txn, "08P01", "bad Bind message");
+            v.* = try al.dupe(u8, raw);
+        }
+    }
+    const nres = r.u16v() orelse return extFail(sess, out, txn, "08P01", "bad Bind message");
+    i = 0;
+    while (i < nres) : (i += 1) {
+        if ((r.u16v() orelse return extFail(sess, out, txn, "08P01", "bad Bind message")) != 0) binary = true;
+    }
+    if (binary) return extFail(sess, out, txn, "0A000", "binary parameters and results are not implemented yet");
+    const st = sess.ext.stmts.get(stmt_name) orelse {
+        const msg = try std.fmt.allocPrint(gpa, "prepared statement \"{s}\" does not exist", .{stmt_name});
+        defer gpa.free(msg);
+        return extFail(sess, out, txn, "26000", msg);
+    };
+    try sess.ext.portals.put(al, try al.dupe(u8, portal), .{ .sql = st.sql, .oids = st.oids, .params = values });
+    try emptyMsg(out, '2');
+    return txn;
+}
+
+fn prepareText(a: std.mem.Allocator, conn: c.duckdb_connection, sql: []const u8, stmt: *c.duckdb_prepared_statement) ![]const u8 {
+    const z = try a.allocSentinel(u8, sql.len, 0);
+    @memcpy(z[0..sql.len], sql);
+    if (c.duckdb_prepare(conn, z.ptr, stmt) != c.DuckDBSuccess) {
+        return a.dupe(u8, std.mem.span(c.duckdb_prepare_error(stmt.*)));
+    }
+    return "";
+}
+
+fn oidOfParam(t: c.duckdb_type) u32 {
+    return switch (t) {
+        c.DUCKDB_TYPE_BIGINT => 20,
+        c.DUCKDB_TYPE_INTEGER => 23,
+        c.DUCKDB_TYPE_SMALLINT => 21,
+        c.DUCKDB_TYPE_BOOLEAN => 16,
+        c.DUCKDB_TYPE_DOUBLE => 701,
+        c.DUCKDB_TYPE_FLOAT => 700,
+        else => 25,
+    };
+}
+
+fn extDescribe(a: std.mem.Allocator, sess: *Session, out: *std.ArrayList(u8), txn: u8, body: []const u8) !u8 {
+    var r = Reader{ .b = body };
+    const kind = r.byte() orelse return extFail(sess, out, txn, "08P01", "bad Describe message");
+    const name = r.str() orelse return extFail(sess, out, txn, "08P01", "bad Describe message");
+    const sql = switch (kind) {
+        'S' => (sess.ext.stmts.get(name) orelse return extFail(sess, out, txn, "26000", "prepared statement does not exist")).sql,
+        'P' => (sess.ext.portals.get(name) orelse return extFail(sess, out, txn, "34000", "portal does not exist")).sql,
+        else => return extFail(sess, out, txn, "08P01", "bad Describe message"),
+    };
+    var stmt: c.duckdb_prepared_statement = null;
+    defer c.duckdb_destroy_prepare(&stmt);
+    const perr = try prepareText(a, sess.conn, sql, &stmt);
+    if (perr.len > 0) return extFail(sess, out, txn, "42000", perr);
+
+    if (kind == 'S') {
+        const n: usize = @intCast(c.duckdb_nparams(stmt));
+        const declared = sess.ext.stmts.get(name).?.oids;
+        try wire.writeInt16(out, gpa, @intCast(n));
+        for (0..n) |i| {
+            const oid: u32 = if (i < declared.len and declared[i] != 0) declared[i] else oidOfParam(c.duckdb_param_type(stmt, @intCast(i + 1)));
+            try wire.writeInt32(out, gpa, oid);
+        }
+    }
+    if (c.duckdb_prepared_statement_type(stmt) != c.DUCKDB_STATEMENT_TYPE_SELECT) {
+        try emptyMsg(out, 'n');
+        return txn;
+    }
+    const ncols: usize = @intCast(c.duckdb_prepared_statement_column_count(stmt));
+    const cols = try a.alloc(wire.Column, ncols);
+    for (cols, 0..) |*col, i| col.* = .{
+        .name = std.mem.span(c.duckdb_prepared_statement_column_name(stmt, @intCast(i))),
+        .oid = oidOf(c.duckdb_prepared_statement_column_type(stmt, @intCast(i))),
+    };
+    try wire.rowDescription(out, gpa, cols);
+    return txn;
+}
+
+fn extExecute(a: std.mem.Allocator, sess: *Session, out: *std.ArrayList(u8), txn_in: u8, body: []const u8) !u8 {
+    var txn = txn_in;
+    var r = Reader{ .b = body };
+    const name = r.str() orelse return extFail(sess, out, txn, "08P01", "bad Execute message");
+    _ = r.i32v() orelse return extFail(sess, out, txn, "08P01", "bad Execute message");
+    const portal = sess.ext.portals.get(name) orelse return extFail(sess, out, txn, "34000", "portal does not exist");
+    const tag = txnTag(portal.sql);
+    if (txn == 'E' and tag != .rollback and tag != .end) return extFail(sess, out, txn, "25P02", "current transaction is aborted, commands ignored until end of transaction block");
+
+    var stmt: c.duckdb_prepared_statement = null;
+    defer c.duckdb_destroy_prepare(&stmt);
+    const perr = try prepareText(a, sess.conn, portal.sql, &stmt);
+    if (perr.len > 0) return extFail(sess, out, txn, "42000", perr);
+
+    const n: usize = @intCast(c.duckdb_nparams(stmt));
+    if (n != portal.params.len) return extFail(sess, out, txn, "08P01", "wrong number of parameters");
+    for (0..n) |i| {
+        const idx: c.idx_t = @intCast(i + 1);
+        const v = portal.params[i] orelse {
+            _ = c.duckdb_bind_null(stmt, idx);
+            continue;
+        };
+        const oid: u32 = if (i < portal.oids.len) portal.oids[i] else 0;
+        switch (oid) {
+            20, 21, 23 => {
+                const x = std.fmt.parseInt(i64, v, 10) catch return extFail(sess, out, txn, "22P02", "invalid input syntax for an integer");
+                _ = c.duckdb_bind_int64(stmt, idx, x);
+            },
+            700, 701 => {
+                const x = std.fmt.parseFloat(f64, v) catch return extFail(sess, out, txn, "22P02", "invalid input syntax for a float");
+                _ = c.duckdb_bind_double(stmt, idx, x);
+            },
+            16 => {
+                const b = if (std.ascii.eqlIgnoreCase(v, "t") or std.ascii.eqlIgnoreCase(v, "true")) true else if (std.ascii.eqlIgnoreCase(v, "f") or std.ascii.eqlIgnoreCase(v, "false")) false else return extFail(sess, out, txn, "22P02", "invalid input syntax for type boolean");
+                _ = c.duckdb_bind_boolean(stmt, idx, b);
+            },
+            else => _ = c.duckdb_bind_varchar_length(stmt, idx, v.ptr, v.len),
+        }
+    }
+
+    if (txn == 'E' and tag == .end) {
+        var res: c.duckdb_result = undefined;
+        _ = c.duckdb_query(sess.conn, "ROLLBACK", &res);
+        c.duckdb_destroy_result(&res);
+        try wire.commandComplete(out, gpa, "ROLLBACK");
+        return 'I';
+    }
+    try lockWrites(a, out, sess, portal.sql);
+    const kind = c.duckdb_prepared_statement_type(stmt);
+    var res: c.duckdb_result = undefined;
+    if (c.duckdb_execute_prepared(stmt, &res) != c.DuckDBSuccess) {
+        const msg = try a.dupe(u8, std.mem.span(c.duckdb_result_error(&res)));
+        c.duckdb_destroy_result(&res);
+        if (std.mem.indexOf(u8, msg, "Conflict on") != null) {
+            return extFail(sess, out, txn, "40001", "could not serialize access due to concurrent update");
+        }
+        return extFail(sess, out, txn, "42000", msg);
+    }
+    defer c.duckdb_destroy_result(&res);
+    try writeResult(a, out, &res, kind, portal.sql, false);
+    switch (tag) {
+        .begin => txn = 'T',
+        .end, .rollback => txn = 'I',
+        .other => {},
+    }
+    return txn;
+}
+
+fn extClose(sess: *Session, out: *std.ArrayList(u8), txn: u8, body: []const u8) !u8 {
+    var r = Reader{ .b = body };
+    const kind = r.byte() orelse return extFail(sess, out, txn, "08P01", "bad Close message");
+    const name = r.str() orelse return extFail(sess, out, txn, "08P01", "bad Close message");
+    switch (kind) {
+        'S' => _ = sess.ext.stmts.remove(name),
+        'P' => _ = sess.ext.portals.remove(name),
+        else => return extFail(sess, out, txn, "08P01", "bad Close message"),
+    }
+    try emptyMsg(out, '3');
+    return txn;
+}
+
 fn failed(txn: u8) u8 {
     return if (txn == 'I') 'I' else 'E';
 }
@@ -518,6 +817,7 @@ const Session = struct {
     conn: c.duckdb_connection,
     params: Params,
     txid: u64,
+    ext: Ext,
 };
 
 fn whereOf(t: []const u8) []const u8 {
@@ -548,6 +848,7 @@ fn primaryKey(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8
 }
 
 fn lockWrites(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, t: []const u8) !void {
+    if (std.mem.indexOfScalar(u8, t, '$') != null) return;
     var words = std.mem.tokenizeAny(u8, t, " \t\r\n(");
     const w1 = words.next() orelse return;
     const table = if (std.ascii.eqlIgnoreCase(w1, "UPDATE"))
@@ -645,7 +946,7 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sq
             return failed(txn);
         }
         defer c.duckdb_destroy_result(&res);
-        try writeResult(a, out, &res, kind, t);
+        try writeResult(a, out, &res, kind, t, true);
         if (count == 1) switch (tag) {
             .begin => txn = 'T',
             .end, .rollback => txn = 'I',
@@ -674,7 +975,7 @@ fn oidOf(t: anytype) u32 {
     };
 }
 
-fn writeResult(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_result, kind: anytype, sql: []const u8) !void {
+fn writeResult(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_result, kind: anytype, sql: []const u8, describe: bool) !void {
     const ncols: usize = @intCast(c.duckdb_column_count(res));
     const nrows: usize = @intCast(c.duckdb_row_count(res));
     if (kind != c.DUCKDB_STATEMENT_TYPE_SELECT or ncols == 0) {
@@ -688,12 +989,14 @@ fn writeResult(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_res
         };
         return wire.commandComplete(out, gpa, tag);
     }
-    const cols = try a.alloc(wire.Column, ncols);
-    for (cols, 0..) |*col, i| col.* = .{
-        .name = std.mem.span(c.duckdb_column_name(res, @intCast(i))),
-        .oid = oidOf(c.duckdb_column_type(res, @intCast(i))),
-    };
-    try wire.rowDescription(out, gpa, cols);
+    if (describe) {
+        const cols = try a.alloc(wire.Column, ncols);
+        for (cols, 0..) |*col, i| col.* = .{
+            .name = std.mem.span(c.duckdb_column_name(res, @intCast(i))),
+            .oid = oidOf(c.duckdb_column_type(res, @intCast(i))),
+        };
+        try wire.rowDescription(out, gpa, cols);
+    }
     const vals = try a.alloc(?[]const u8, ncols);
     for (0..nrows) |row| {
         for (0..ncols) |col| {
@@ -944,6 +1247,141 @@ test "an UPDATE waits for the transaction that holds its row, then fails with 40
 
     try holder.writeAll(try Client.frame(aa, 'X', ""));
     try admin.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+fn cstr(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    try out.appendSlice(a, text);
+    try out.append(a, 0);
+}
+
+fn be16(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u16) !void {
+    var b: [2]u8 = undefined;
+    std.mem.writeInt(u16, &b, v, .big);
+    try out.appendSlice(a, &b);
+}
+
+fn be32(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u32) !void {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, v, .big);
+    try out.appendSlice(a, &b);
+}
+
+fn sendMsg(link: tls.Link, a: std.mem.Allocator, tag: u8, body: []const u8) !void {
+    try link.writeAll(try Client.frame(a, tag, body));
+}
+
+fn tagsUntilReady(link: tls.Link, a: std.mem.Allocator) ![]Msg {
+    var msgs: std.ArrayList(Msg) = .empty;
+    while (true) {
+        const m = try readMsg(link, a);
+        try msgs.append(a, m);
+        if (m.tag == 'Z') break;
+    }
+    return msgs.toOwnedSlice(a);
+}
+
+fn tagSeq(msgs: []const Msg, a: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (msgs) |m| try out.append(a, m.tag);
+    return out.toOwnedSlice(a);
+}
+
+test "extended query: Parse, Bind, Describe, Execute and Sync run a statement with a parameter" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-extended";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE kv(k bigint, v varchar)");
+
+    var body: std.ArrayList(u8) = .empty;
+    try cstr(aa, &body, "");
+    try cstr(aa, &body, "INSERT INTO kv VALUES ($1, $2)");
+    try be16(aa, &body, 2);
+    try be32(aa, &body, 20);
+    try be32(aa, &body, 25);
+    try sendMsg(link, aa, 'P', body.items);
+
+    body.clearRetainingCapacity();
+    try cstr(aa, &body, "");
+    try cstr(aa, &body, "");
+    try be16(aa, &body, 0);
+    try be16(aa, &body, 2);
+    try be32(aa, &body, 1);
+    try body.appendSlice(aa, "7");
+    try be32(aa, &body, 3);
+    try body.appendSlice(aa, "one");
+    try be16(aa, &body, 0);
+    try sendMsg(link, aa, 'B', body.items);
+
+    body.clearRetainingCapacity();
+    try body.append(aa, 'P');
+    try cstr(aa, &body, "");
+    try sendMsg(link, aa, 'D', body.items);
+
+    body.clearRetainingCapacity();
+    try cstr(aa, &body, "");
+    try be32(aa, &body, 0);
+    try sendMsg(link, aa, 'E', body.items);
+    try sendMsg(link, aa, 'S', "");
+
+    const msgs = try tagsUntilReady(link, aa);
+    try std.testing.expectEqualStrings("12nCZ", try tagSeq(msgs, aa));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT v FROM kv WHERE k = 7"), "one"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "extended query: after an error, the messages are skipped until Sync" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-extended-error";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+
+    var body: std.ArrayList(u8) = .empty;
+    try cstr(aa, &body, "bad");
+    try cstr(aa, &body, "SELEKT 1");
+    try be16(aa, &body, 0);
+    try sendMsg(link, aa, 'P', body.items);
+    body.clearRetainingCapacity();
+    try cstr(aa, &body, "");
+    try cstr(aa, &body, "bad");
+    try be16(aa, &body, 0);
+    try be16(aa, &body, 0);
+    try be16(aa, &body, 0);
+    try sendMsg(link, aa, 'B', body.items);
+    try sendMsg(link, aa, 'S', "");
+
+    const msgs = try tagsUntilReady(link, aa);
+    try std.testing.expectEqualStrings("EZ", try tagSeq(msgs, aa));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT 5"), "5"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
     thread.join();
 }
 
