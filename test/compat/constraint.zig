@@ -325,6 +325,39 @@ const script =
     \\INSERT INTO booking VALUES (6, 1, '[2024-01-01 10:30, 2024-01-01 11:30)');
     \\\echo :LAST_ERROR_SQLSTATE
     \\
+    \\\echo == ADD CONSTRAINT inside a DO block with an exception handler
+    \\CREATE TABLE t6(id int, k int);
+    \\INSERT INTO t6 VALUES (1, 1), (2, 1);
+    \\DO $$ BEGIN ALTER TABLE t6 ADD CONSTRAINT u6 UNIQUE (k); BEGIN PERFORM 1/0; EXCEPTION WHEN others THEN NULL; END; END $$;
+    \\\echo :LAST_ERROR_SQLSTATE
+    \\DO $$ BEGIN ALTER TABLE t6 ADD CONSTRAINT u6 UNIQUE (k); EXCEPTION WHEN unique_violation THEN RAISE NOTICE 'caught'; END $$;
+    \\DO $$ BEGIN BEGIN PERFORM 1/0; EXCEPTION WHEN others THEN NULL; END; ALTER TABLE t6 ADD CONSTRAINT c6 CHECK (k > 1); END $$;
+    \\\echo :LAST_ERROR_SQLSTATE
+    \\DELETE FROM t6 WHERE id = 2;
+    \\DO $$ BEGIN ALTER TABLE t6 ADD CONSTRAINT u6 UNIQUE (k); BEGIN PERFORM 1/0; EXCEPTION WHEN others THEN NULL; END; END $$;
+    \\SELECT conname FROM pg_constraint WHERE conrelid = 't6'::regclass ORDER BY 1;
+    \\
+    \\\echo == SET CONSTRAINTS IMMEDIATE inside a savepoint that is rolled back
+    \\CREATE TABLE p5(id int PRIMARY KEY);
+    \\CREATE TABLE c5(id int, pid int REFERENCES p5 DEFERRABLE INITIALLY DEFERRED);
+    \\BEGIN;
+    \\INSERT INTO c5 VALUES (1, 7);
+    \\SAVEPOINT s;
+    \\INSERT INTO p5 VALUES (7);
+    \\SET CONSTRAINTS ALL IMMEDIATE;
+    \\ROLLBACK TO s;
+    \\COMMIT;
+    \\\echo :LAST_ERROR_SQLSTATE
+    \\BEGIN;
+    \\INSERT INTO c5 VALUES (2, 8);
+    \\SAVEPOINT s;
+    \\INSERT INTO p5 VALUES (8);
+    \\SET CONSTRAINTS ALL IMMEDIATE;
+    \\RELEASE s;
+    \\COMMIT;
+    \\SELECT * FROM c5 ORDER BY id;
+    \\SELECT count(*) FROM c5 WHERE pid NOT IN (SELECT id FROM p5);
+    \\
 ;
 
 /// Two sessions side by side (the shell helpers of lock.zig).

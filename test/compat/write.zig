@@ -129,6 +129,18 @@ const conflict_sql = update_sql ++
     \\
 ;
 
+const cte_sql =
+    \\CREATE TABLE t14(id int PRIMARY KEY, v int);
+    \\INSERT INTO t14 VALUES (1, 10), (2, 20), (3, 30);
+    \\WITH d AS (DELETE FROM t14 WHERE id = 1 RETURNING 1) SELECT (SELECT count(*) FROM d), (SELECT count(*) FROM t14);
+    \\WITH u AS (UPDATE t14 SET v = v + 1 WHERE id = 2 RETURNING v) SELECT (SELECT v FROM u), (SELECT v FROM t14 WHERE id = 2);
+    \\WITH i AS (INSERT INTO t14 VALUES (4, 40) RETURNING id) SELECT (SELECT id FROM i), (SELECT count(*) FROM t14);
+    \\WITH d AS (DELETE FROM t14 WHERE id = 3 RETURNING id) SELECT t.id, t.v FROM t14 t ORDER BY t.id;
+    \\WITH d AS (DELETE FROM t14 WHERE id = 4 RETURNING id) UPDATE t14 SET v = (SELECT count(*) FROM t14) WHERE id NOT IN (SELECT id FROM d) RETURNING id, v;
+    \\SELECT * FROM t14 ORDER BY id;
+    \\
+;
+
 const copy_sql = conflict_sql ++
     "COPY src(id, v) FROM STDIN;\n" ++
     "100\thundred\n" ++
@@ -170,6 +182,7 @@ test "writes to compat tables go to DuckDB and behave as in Postgres" {
     try createBoth(&c);
 
     try sameInBoth(&c, "write.sql", copy_sql);
+    try sameInBoth(&c, "cte.sql", cte_sql);
 
     // The rows live in DuckDB, not in Postgres.
     const size = try c.psql(managed, "SELECT sum(pg_relation_size(oid)) FROM pg_class WHERE relname IN ('w', 'src', 'tags')");

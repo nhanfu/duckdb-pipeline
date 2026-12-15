@@ -914,7 +914,7 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	}
 
 	duckpg_schema_before_utility(parsetree);
-	duckpg_constraint_before_utility(parsetree);
+	duckpg_constraint_before_utility(parsetree, context == PROCESS_UTILITY_SUBCOMMAND);
 	PG_TRY();
 	{
 		if (prev_ProcessUtility)

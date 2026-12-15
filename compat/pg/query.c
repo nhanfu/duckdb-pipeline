@@ -559,6 +559,7 @@ typedef struct DuckRelScanState
 	int64		pos;			/* index of the next row in result->rows */
 	List	   *push_attnos;	/* columns compared for equality with the values below */
 	List	   *push_states;	/* the values (constants and query parameters) */
+	DuckpgResult *snapshot;		/* the rows when the statement began (see ducks_begin) */
 } DuckRelScanState;
 
 static Plan *ducks_plan_path(PlannerInfo *root, RelOptInfo *rel, struct CustomPath *best_path,
@@ -803,6 +804,33 @@ ducks_begin(CustomScanState *node, EState *estate, int eflags)
 	s->sql = psprintf("SELECT %s FROM \"r%u\"", s->reader.select_list, s->relid);
 	s->push_attnos = list_length(cs->custom_private) > 3 ? lfourth(cs->custom_private) : NIL;
 	s->push_states = ExecInitExprList(cs->custom_exprs, &node->ss.ps);
+	s->snapshot = NULL;
+	if (estate->es_plannedstmt != NULL && estate->es_plannedstmt->hasModifyingCTE &&
+		(eflags & EXEC_FLAG_EXPLAIN_ONLY) == 0)
+	{
+		ListCell   *lc;
+
+		/*
+		 * A statement with a data-modifying WITH: every part of it sees the rows as they were
+		 * when it began, not what the other parts write (DuckDB shows its own writes at once).
+		 * Every plan node starts before any runs, so a table the statement writes is read
+		 * whole now, and the scan's equality conditions, which Postgres checks too, are
+		 * left to Postgres.
+		 */
+		foreach(lc, estate->es_plannedstmt->resultRelations)
+		{
+			RangeTblEntry *rte = exec_rt_fetch(lfirst_int(lc), estate);
+
+			if (rte->relid == s->relid)
+			{
+				MemoryContext old = MemoryContextSwitchTo(estate->es_query_cxt);
+
+				s->snapshot = duckpg_conn_exec(duckpg_session(), s->sql);
+				MemoryContextSwitchTo(old);
+				break;
+			}
+		}
+	}
 }
 
 /* The statement that reads the rows, with the conditions DuckDB can check (see pushable_equality). */
@@ -858,6 +886,12 @@ ducks_next(ScanState *ss)
 	bool	   *isnull;
 	HeapTuple	tup;
 
+	if (s->result == NULL && s->snapshot != NULL)
+	{
+		s->result = s->snapshot;
+		s->next = list_head(s->result->rows);
+		s->pos = 0;
+	}
 	if (s->result == NULL)
 	{
 		old = MemoryContextSwitchTo(s->css.ss.ps.state->es_query_cxt);

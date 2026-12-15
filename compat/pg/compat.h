@@ -197,7 +197,7 @@ typedef struct DuckpgChecks DuckpgChecks;
 struct EState;
 struct TupleTableSlot;
 extern void duckpg_constraint_init(void);
-extern void duckpg_constraint_before_utility(Node *parsetree);
+extern void duckpg_constraint_before_utility(Node *parsetree, bool subcommand);
 extern void duckpg_constraint_after_utility(Node *parsetree);
 extern void duckpg_constraint_utility_failed(void);
 /*

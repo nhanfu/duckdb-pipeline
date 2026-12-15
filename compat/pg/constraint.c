@@ -275,6 +275,19 @@ static List *frames = NIL;		/* of Frame, newest first */
 static List *deferred = NIL;	/* of Event, in TopTransactionContext */
 
 /*
+ * Deferred events that SET CONSTRAINTS ... IMMEDIATE fired, with the subtransaction that fired
+ * them: when it rolls back they are pending again, as in Postgres (AfterTriggerEndSubXact),
+ * so a check that passed only thanks to rows the rollback took away runs again at commit.
+ */
+typedef struct FiredEvent
+{
+	Event	   *ev;
+	SubTransactionId subid;
+} FiredEvent;
+
+static List *fired = NIL;		/* of FiredEvent, in TopTransactionContext */
+
+/*
  * The events of the statements that foreign key actions ran (ON DELETE SET NULL...), in
  * TopTransactionContext. Postgres runs those statements without firing their triggers and
  * fires them after the rest of the outer statement's: a row that two actions change is checked
@@ -295,11 +308,29 @@ static List *new_cons = NIL;	/* constraints created or validated */
 static List *new_notnull = NIL; /* of (relid, attnum) pairs, as two ints */
 static int	utility_depth = 0;
 
+/*
+ * Each utility statement that is not part of another's work (a statement of a function or
+ * DO block, not a subcommand of ALTER TABLE) checks what it added when it ends, as Postgres
+ * does: an error there can be caught by the function. Its frame keeps the lists of the
+ * statement around it.
+ */
+typedef struct UtilityFrame
+{
+	int			depth;
+	List	   *relids;
+	List	   *cons;
+	List	   *notnull;
+} UtilityFrame;
+
+static List *utility_frames = NIL;	/* of UtilityFrame, newest first */
+static List *checking_relids = NIL;	/* relations the statement being checked created */
+
 static void
 reset_all(void)
 {
 	frames = NIL;
 	deferred = NIL;
+	fired = NIL;
 	spilled = NIL;
 	spill_relid = InvalidOid;
 	set_states = NIL;
@@ -308,6 +339,8 @@ reset_all(void)
 	new_cons = NIL;
 	new_notnull = NIL;
 	utility_depth = 0;
+	utility_frames = NIL;
+	checking_relids = NIL;
 }
 
 static void fire_deferred(bool all);
@@ -378,19 +411,34 @@ constraint_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTra
 	{
 		frames = drop_newer(frames, offsetof(Frame, subid), mySubid);
 		deferred = drop_newer(deferred, offsetof(Event, subid), mySubid);
+		{
+			List	   *keep = NIL;
+			ListCell   *lc;
+			MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+
+			foreach(lc, fired)
+			{
+				FiredEvent *f = lfirst(lc);
+
+				if (f->subid < mySubid)
+					keep = lappend(keep, f);
+				else if (f->ev->subid < mySubid)
+					deferred = lappend(deferred, f->ev);
+			}
+			fired = keep;
+			MemoryContextSwitchTo(old);
+		}
 		spilled = drop_newer(spilled, offsetof(Event, subid), mySubid);
 		spill_relid = InvalidOid;
 		set_states = drop_newer(set_states, offsetof(SetState, subid), mySubid);
 		active = drop_newer(active, offsetof(DuckpgChecks, subid), mySubid);
-		new_relids = NIL;
-		new_cons = NIL;
-		new_notnull = NIL;
-		utility_depth = 0;
+		/* What utility statements added: their frames were unwound as they failed. */
 	}
 	else if (event == SUBXACT_EVENT_COMMIT_SUB)
 	{
 		retag(frames, offsetof(Frame, subid), mySubid, parentSubid);
 		retag(deferred, offsetof(Event, subid), mySubid, parentSubid);
+		retag(fired, offsetof(FiredEvent, subid), mySubid, parentSubid);
 		retag(spilled, offsetof(Event, subid), mySubid, parentSubid);
 		retag(set_states, offsetof(SetState, subid), mySubid, parentSubid);
 		retag(active, offsetof(DuckpgChecks, subid), mySubid, parentSubid);
@@ -1890,6 +1938,16 @@ fire_deferred(bool all)
 			break;
 		deferred = list_delete_ptr(deferred, pick);
 		fire_one(pick, true, estate);
+		if (!all && IsSubTransaction())
+		{
+			MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+			FiredEvent *f = palloc(sizeof(FiredEvent));
+
+			f->ev = pick;
+			f->subid = GetCurrentSubTransactionId();
+			fired = lappend(fired, f);
+			MemoryContextSwitchTo(old);
+		}
 		ResetPerTupleExprContext(estate);
 		fire_spilled(from, estate);
 	}
@@ -2050,7 +2108,8 @@ constraint_object_access(ObjectAccessType access, Oid classId, Oid objectId, int
 static bool
 had_rows(Oid relid)
 {
-	return OidIsValid(relid) && !list_member_oid(new_relids, relid) && duckpg_is_compat_relation(relid);
+	return OidIsValid(relid) && !list_member_oid(new_relids, relid) &&
+		!list_member_oid(checking_relids, relid) && duckpg_is_compat_relation(relid);
 }
 
 static int
@@ -2212,15 +2271,13 @@ check_check(Oid conoid)
 }
 
 static void
-check_added(void)
+check_added(List *relids, List *cons, List *notnull)
 {
-	List	   *relids = new_relids;
-	List	   *cons = new_cons;
-	List	   *notnull = new_notnull;
 	ListCell   *lc;
 
 	if (relids == NIL && cons == NIL && notnull == NIL)
 		return;
+	checking_relids = relids;
 	CommandCounterIncrement();
 	foreach(lc, relids)
 		if (get_rel_relkind(lfirst_oid(lc)) == RELKIND_INDEX)
@@ -2229,47 +2286,78 @@ check_added(void)
 		check_not_null((Oid) lfirst_int(lc), lfirst_int(lnext(notnull, lc)));
 	foreach(lc, cons)
 		check_check(lfirst_oid(lc));
-	new_relids = NIL;
-	new_cons = NIL;
-	new_notnull = NIL;
+	checking_relids = NIL;
 }
 
 /* ---------------------------------------------------------------- utility commands */
 
 void
-duckpg_constraint_before_utility(Node *parsetree)
+duckpg_constraint_before_utility(Node *parsetree, bool subcommand)
 {
-	if (utility_depth == 0)
+	utility_depth++;
+	if (!subcommand || utility_frames == NIL)
 	{
+		MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+		UtilityFrame *f = palloc(sizeof(UtilityFrame));
+
+		f->depth = utility_depth;
+		f->relids = new_relids;
+		f->cons = new_cons;
+		f->notnull = new_notnull;
+		utility_frames = lcons(f, utility_frames);
+		MemoryContextSwitchTo(old);
 		new_relids = NIL;
 		new_cons = NIL;
 		new_notnull = NIL;
 	}
-	utility_depth++;
+}
+
+/* Ends the utility statement now ending: gives back what it added when it had a frame. */
+static bool
+pop_frame(List **relids, List **cons, List **notnull)
+{
+	UtilityFrame *f;
+	bool		own = false;
+
+	if (utility_frames != NIL && (f = linitial(utility_frames))->depth == utility_depth)
+	{
+		*relids = new_relids;
+		*cons = new_cons;
+		*notnull = new_notnull;
+		new_relids = f->relids;
+		new_cons = f->cons;
+		new_notnull = f->notnull;
+		utility_frames = list_delete_first(utility_frames);
+		own = true;
+	}
+	if (utility_depth > 0)
+		utility_depth--;
+	return own;
 }
 
 void
 duckpg_constraint_after_utility(Node *parsetree)
 {
-	if (utility_depth > 0)
-		utility_depth--;
+	List	   *relids = NIL,
+			   *cons = NIL,
+			   *notnull = NIL;
+	bool		own = pop_frame(&relids, &cons, &notnull);
+
 	if (IsA(parsetree, ConstraintsSetStmt))
 		set_constraints((ConstraintsSetStmt *) parsetree);
-	if (utility_depth == 0 && IsTransactionState())
-		check_added();
+	if (own && IsTransactionState())
+		check_added(relids, cons, notnull);
 }
 
 void
 duckpg_constraint_utility_failed(void)
 {
-	if (utility_depth > 0)
-		utility_depth--;
-	if (utility_depth == 0)
-	{
-		new_relids = NIL;
-		new_cons = NIL;
-		new_notnull = NIL;
-	}
+	List	   *relids,
+			   *cons,
+			   *notnull;
+
+	(void) pop_frame(&relids, &cons, &notnull);
+	checking_relids = NIL;
 }
 
 void
