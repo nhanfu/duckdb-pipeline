@@ -807,6 +807,194 @@ fn extClose(sess: *Session, out: *std.ArrayList(u8), txn: u8, body: []const u8) 
     return txn;
 }
 
+
+fn isIdentChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+fn rewriteSerial(a: std.mem.Allocator, conn: c.duckdb_connection, sql: []const u8) ![]const u8 {
+    if (!std.ascii.startsWithIgnoreCase(sql, "CREATE TABLE")) return sql;
+    if (std.ascii.findIgnoreCase(sql, "SERIAL") == null) return sql;
+    var words = std.mem.tokenizeAny(u8, sql, " \t\r\n(");
+    _ = words.next();
+    _ = words.next();
+    var tw = words.next() orelse return sql;
+    if (std.ascii.eqlIgnoreCase(tw, "IF")) {
+        _ = words.next();
+        _ = words.next();
+        tw = words.next() orelse return sql;
+    }
+    const table = std.mem.trim(u8, tw, "\"");
+
+    var out: std.ArrayList(u8) = .empty;
+    var prev_start: usize = 0;
+    var prev_end: usize = 0;
+    var quote_start: usize = 0;
+    var in_quote: u8 = 0;
+    var changed = false;
+    var i: usize = 0;
+    while (i < sql.len) {
+        const ch = sql[i];
+        if (in_quote != 0) {
+            try out.append(a, ch);
+            i += 1;
+            if (ch == in_quote) {
+                if (in_quote == '"') {
+                    prev_start = quote_start;
+                    prev_end = i;
+                }
+                in_quote = 0;
+            }
+            continue;
+        }
+        if (ch == '\'' or ch == '"') {
+            in_quote = ch;
+            quote_start = i;
+            try out.append(a, ch);
+            i += 1;
+            continue;
+        }
+        if (isIdentChar(ch)) {
+            const start = i;
+            while (i < sql.len and isIdentChar(sql[i])) i += 1;
+            const word = sql[start..i];
+            const serial = std.ascii.eqlIgnoreCase(word, "SERIAL");
+            const big = std.ascii.eqlIgnoreCase(word, "BIGSERIAL");
+            if ((serial or big) and prev_end > prev_start) {
+                const col = std.mem.trim(u8, sql[prev_start..prev_end], "\"");
+                const seq = try std.fmt.allocPrint(a, "{s}_{s}_seq", .{ table, col });
+                try execOk(conn, try std.fmt.allocPrint(a, "CREATE SEQUENCE IF NOT EXISTS \"{s}\"", .{seq}));
+                try out.appendSlice(a, if (big) "BIGINT" else "INTEGER");
+                try out.appendSlice(a, " DEFAULT nextval('");
+                try out.appendSlice(a, seq);
+                try out.appendSlice(a, "')");
+                changed = true;
+            } else {
+                try out.appendSlice(a, word);
+                prev_start = start;
+                prev_end = i;
+            }
+            continue;
+        }
+        try out.append(a, ch);
+        i += 1;
+    }
+    if (!changed) return sql;
+    return out.items;
+}
+
+const type_names = [_][2][]const u8{
+    .{ "jsonb", "JSON" },
+    .{ "bytea", "BLOB" },
+    .{ "float8", "DOUBLE" },
+    .{ "float4", "REAL" },
+    .{ "int2", "SMALLINT" },
+};
+
+fn rewriteTypes(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    if (!(std.ascii.startsWithIgnoreCase(sql, "CREATE TABLE") or std.ascii.startsWithIgnoreCase(sql, "ALTER TABLE"))) return sql;
+    var out: std.ArrayList(u8) = .empty;
+    var changed = false;
+    var i: usize = 0;
+    var in_quote: u8 = 0;
+    while (i < sql.len) {
+        const ch = sql[i];
+        if (in_quote != 0) {
+            try out.append(a, ch);
+            if (ch == in_quote) in_quote = 0;
+            i += 1;
+            continue;
+        }
+        if (ch == '\'' or ch == '"') {
+            in_quote = ch;
+            try out.append(a, ch);
+            i += 1;
+            continue;
+        }
+        if (isIdentChar(ch)) {
+            const start = i;
+            while (i < sql.len and isIdentChar(sql[i])) i += 1;
+            const word = sql[start..i];
+            var replaced = false;
+            for (type_names) |pair| {
+                if (std.ascii.eqlIgnoreCase(word, pair[0])) {
+                    try out.appendSlice(a, pair[1]);
+                    replaced = true;
+                    changed = true;
+                    break;
+                }
+            }
+            if (!replaced) try out.appendSlice(a, word);
+            continue;
+        }
+        try out.append(a, ch);
+        i += 1;
+    }
+    if (!changed) return sql;
+    return out.items;
+}
+
+fn nameUnnamedIndex(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    const at = std.ascii.findIgnoreCase(sql, " INDEX ON ") orelse return sql;
+    if (!std.ascii.startsWithIgnoreCase(sql, "CREATE")) return sql;
+    const after = sql[at + " INDEX ON ".len ..];
+    const open = std.mem.indexOfScalar(u8, after, '(') orelse return sql;
+    const close = std.mem.indexOfScalarPos(u8, after, open, ')') orelse return sql;
+    const table = std.mem.trim(u8, after[0..open], " \t\r\n\"");
+    var cols: std.ArrayList(u8) = .empty;
+    for (after[open + 1 .. close]) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '_') {
+            try cols.append(a, ch);
+        } else if (ch == ',') {
+            try cols.append(a, '_');
+        }
+    }
+    const name = try std.fmt.allocPrint(a, "{s}_{s}_idx", .{ table, cols.items });
+    return std.fmt.allocPrint(a, "{s} INDEX \"{s}\" ON {s}", .{ sql[0..at], name, after });
+}
+
+fn rewriteStatement(a: std.mem.Allocator, conn: c.duckdb_connection, sql: []const u8) ![]const u8 {
+    const serial = try rewriteSerial(a, conn, sql);
+    const typed = try rewriteTypes(a, serial);
+    return nameUnnamedIndex(a, typed);
+}
+
+fn noopCommand(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sql: []const u8) !bool {
+    _ = a;
+    var words = std.mem.tokenizeAny(u8, sql, " \t\r\n");
+    const verb = words.next() orelse return false;
+    if (std.ascii.eqlIgnoreCase(verb, "GRANT") or std.ascii.eqlIgnoreCase(verb, "REVOKE")) {
+        try wire.commandComplete(out, gpa, if (std.ascii.eqlIgnoreCase(verb, "GRANT")) "GRANT" else "REVOKE");
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(verb, "COMMENT")) {
+        try wire.commandComplete(out, gpa, "COMMENT");
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(verb, "DISCARD")) {
+        sess.params = Params.init();
+        try wire.commandComplete(out, gpa, "DISCARD ALL");
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(verb, "CREATE") and std.ascii.eqlIgnoreCase(words.next() orelse "", "EXTENSION")) {
+        var name = words.next() orelse return false;
+        if (std.ascii.eqlIgnoreCase(name, "IF")) {
+            _ = words.next();
+            _ = words.next();
+            name = words.next() orelse return false;
+        }
+        const ok = std.ascii.eqlIgnoreCase(name, "plpgsql") or std.ascii.eqlIgnoreCase(name, "pg_trgm");
+        if (!ok) {
+            var buf: [128]u8 = undefined;
+            try wire.errorResponse(out, gpa, "0A000", try std.fmt.bufPrint(&buf, "extension \"{s}\" is not available", .{name}));
+            return true;
+        }
+        try wire.commandComplete(out, gpa, "CREATE EXTENSION");
+        return true;
+    }
+    return false;
+}
+
 fn failed(txn: u8) u8 {
     return if (txn == 'I') 'I' else 'E';
 }
@@ -922,8 +1110,18 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sq
         try wire.errorResponse(out, gpa, "25P02", "current transaction is aborted, commands ignored until end of transaction block");
         return 'E';
     }
+    if (txn == 'I' and tag == .end) {
+        try wire.commandComplete(out, gpa, "COMMIT");
+        return 'I';
+    }
+    if (txn == 'I' and tag == .rollback) {
+        try wire.commandComplete(out, gpa, "ROLLBACK");
+        return 'I';
+    }
     if (try sessionCommand(a, out, params, t)) return txn;
     if (try databaseCommand(a, out, sess.shared, t)) return txn;
+    if (try noopCommand(a, out, sess, t)) return txn;
+    t = try rewriteStatement(a, conn, t);
     try lockWrites(a, sess, t, &.{}, &.{});
 
     const z = try a.allocSentinel(u8, t.len, 0);
@@ -1020,6 +1218,10 @@ fn writeResult(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_res
             } else {
                 const v = c.duckdb_value_varchar(res, @intCast(col), @intCast(row));
                 defer c.duckdb_free(v);
+                if (v == null) {
+                    try wire.errorResponse(out, gpa, "0A000", "a value of this type cannot be sent as text yet");
+                    return;
+                }
                 vals[col] = try a.dupe(u8, std.mem.span(v));
             }
         }
@@ -1499,6 +1701,123 @@ test "an UPDATE with $n parameters waits for the row another transaction holds" 
 
     try holder.writeAll(try Client.frame(aa, 'X', ""));
     try admin.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "statements Odoo sends at install time are accepted: no-op transaction ends, DISCARD, GRANT, CREATE EXTENSION, COMMENT ON" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-odoo-stmts";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE commented(id int)");
+    const stmts = [_][]const u8{
+        "COMMIT",
+        "ROLLBACK",
+        "DISCARD ALL",
+        "GRANT CREATE ON SCHEMA PUBLIC TO PUBLIC",
+        "CREATE EXTENSION IF NOT EXISTS pg_trgm",
+        "COMMENT ON TABLE commented IS 'a table'",
+    };
+    for (stmts) |sql| {
+        const msgs = try runSimple(link, aa, sql);
+        if (hasTag(msgs, 'E')) {
+            std.debug.print("refused: {s}\n", .{sql});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "SERIAL columns get a sequence default, and inserts without the column number the rows" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-serial";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "CREATE TABLE serial_t (id SERIAL PRIMARY KEY, name varchar)"), 'E'));
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "INSERT INTO serial_t (name) VALUES ('a')"), 'E'));
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "INSERT INTO serial_t (name) VALUES ('b')"), 'E'));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT max(id) FROM serial_t"), "2"));
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "type names Postgres accepts are mapped, and an index without a name gets one" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-types";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "CREATE TABLE typed (id int8, doc jsonb, raw bytea, f float8)"), 'E'));
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "INSERT INTO typed VALUES (1, '{\"a\": 5}', NULL, 2.5)"), 'E'));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT doc->>'a' FROM typed"), "5"));
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "CREATE INDEX ON typed (id)"), 'E'));
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "CREATE UNIQUE INDEX ON typed (id, f)"), 'E'));
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "a value DuckDB cannot write as text is an error, and the server keeps serving" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-nulltext";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 2) });
+
+    const first = try connectTo(io, port);
+    _ = try login(first, aa, "secret");
+    const msgs = try runSimple(first, aa, "SELECT ARRAY_AGG(x ORDER BY x) FROM (VALUES (1),(2)) t(x)");
+    try std.testing.expect(hasTag(msgs, 'Z'));
+
+    const second = try connectTo(io, port);
+    _ = try login(second, aa, "secret");
+    try std.testing.expect(showed(try runSimple(second, aa, "SELECT 42"), "42"));
+
+    try first.writeAll(try Client.frame(aa, 'X', ""));
+    try second.writeAll(try Client.frame(aa, 'X', ""));
     thread.join();
 }
 
