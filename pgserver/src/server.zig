@@ -354,6 +354,7 @@ fn handle(fd: c_int, shared: *Shared) !void {
     var sess = Session{ .shared = shared, .conn = conn, .params = Params.init(), .txid = shared.locks.begin(), .ext = Ext.init() };
     defer sess.ext.deinit();
     defer shared.locks.releaseAll(gpa, sess.txid);
+    defer endSavepoints(&sess);
 
     var txn: u8 = 'I';
     while (true) {
@@ -367,14 +368,20 @@ fn handle(fd: c_int, shared: *Shared) !void {
             'Q' => {
                 out.clearRetainingCapacity();
                 txn = try simpleQuery(a, &out, &sess, std.mem.sliceTo(body, 0), txn);
-                if (txn == 'I') shared.locks.releaseAll(gpa, sess.txid);
+                if (txn == 'I') {
+                    shared.locks.releaseAll(gpa, sess.txid);
+                    endSavepoints(&sess);
+                }
                 try wire.readyForQuery(&out, gpa, txn);
                 try link.writeAll(out.items);
             },
             'S' => {
                 out.clearRetainingCapacity();
                 sess.ext.skip = false;
-                if (txn == 'I') shared.locks.releaseAll(gpa, sess.txid);
+                if (txn == 'I') {
+                    shared.locks.releaseAll(gpa, sess.txid);
+                    endSavepoints(&sess);
+                }
                 try wire.readyForQuery(&out, gpa, txn);
                 try link.writeAll(out.items);
             },
@@ -779,10 +786,7 @@ fn extExecute(a: std.mem.Allocator, sess: *Session, out: *std.ArrayList(u8), txn
     if (c.duckdb_execute_prepared(stmt, &res) != c.DuckDBSuccess) {
         const msg = try a.dupe(u8, std.mem.span(c.duckdb_result_error(&res)));
         c.duckdb_destroy_result(&res);
-        if (std.mem.indexOf(u8, msg, "Conflict on") != null) {
-            return extFail(sess, out, txn, "40001", "could not serialize access due to concurrent update");
-        }
-        return extFail(sess, out, txn, "42000", msg);
+        return extFail(sess, out, txn, sqlStateOf(msg), messageOf(sqlStateOf(msg), msg));
     }
     defer c.duckdb_destroy_result(&res);
     try writeResult(a, out, &res, kind, portal.sql, false);
@@ -995,6 +999,207 @@ fn noopCommand(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sq
     return false;
 }
 
+
+const Snap = struct { table: []const u8, path: []const u8 };
+const Frame = struct { name: []const u8, snaps: std.ArrayList(Snap) = .empty, ddl_count: usize };
+
+const Savepoints = struct {
+    frames: std.ArrayList(Frame) = .empty,
+    touched: std.ArrayList([]const u8) = .empty,
+    ddl: std.ArrayList([]const u8) = .empty,
+    snap_seq: u64 = 0,
+    scratch_made: bool = false,
+};
+
+fn hasSnap(f: *const Frame, table: []const u8) bool {
+    for (f.snaps.items) |sn| {
+        if (std.mem.eql(u8, sn.table, table)) return true;
+    }
+    return false;
+}
+
+fn scratchDir(sess: *Session) ![]const u8 {
+    const dir = try std.fmt.allocPrint(sess.ext.alloc(), "{s}/.savepoints/{d}", .{ sess.shared.data_dir, sess.txid });
+    if (!sess.sp.scratch_made) {
+        try std.Io.Dir.cwd().createDirPath(sess.shared.io, dir);
+        sess.sp.scratch_made = true;
+    }
+    return dir;
+}
+
+fn snapshotTable(sess: *Session, conn: c.duckdb_connection, table: []const u8) !void {
+    const al = sess.ext.alloc();
+    for (sess.sp.frames.items) |*f| {
+        if (hasSnap(f, table)) continue;
+        sess.sp.snap_seq += 1;
+        const path = try std.fmt.allocPrint(al, "{s}/{d}.parquet", .{ try scratchDir(sess), sess.sp.snap_seq });
+        try execOk(conn, try std.fmt.allocPrint(al, "COPY (SELECT * FROM \"{s}\") TO '{s}' (FORMAT PARQUET)", .{ table, path }));
+        try f.snaps.append(al, .{ .table = table, .path = path });
+    }
+}
+
+fn writeTarget(sql: []const u8) ?[]const u8 {
+    var w = std.mem.tokenizeAny(u8, sql, " \t\r\n(");
+    const verb = w.next() orelse return null;
+    var name: ?[]const u8 = null;
+    if (std.ascii.eqlIgnoreCase(verb, "INSERT")) {
+        if (!std.ascii.eqlIgnoreCase(w.next() orelse "", "INTO")) return null;
+        name = w.next();
+    } else if (std.ascii.eqlIgnoreCase(verb, "UPDATE")) {
+        name = w.next();
+    } else if (std.ascii.eqlIgnoreCase(verb, "DELETE")) {
+        if (!std.ascii.eqlIgnoreCase(w.next() orelse "", "FROM")) return null;
+        name = w.next();
+    } else if (std.ascii.eqlIgnoreCase(verb, "TRUNCATE")) {
+        name = w.next();
+        if (name) |n| if (std.ascii.eqlIgnoreCase(n, "TABLE")) {
+            name = w.next();
+        };
+    }
+    const n = name orelse return null;
+    const t = std.mem.trim(u8, n, "\"");
+    if (!validName(t)) return null;
+    return t;
+}
+
+fn trackWrite(sess: *Session, conn: c.duckdb_connection, sql: []const u8, txn: u8) !void {
+    if (txn != 'T') return;
+    const table = writeTarget(sql) orelse return;
+    var known = false;
+    for (sess.sp.touched.items) |t| {
+        if (std.mem.eql(u8, t, table)) known = true;
+    }
+    if (!known) try sess.sp.touched.append(sess.ext.alloc(), try sess.ext.alloc().dupe(u8, table));
+    try snapshotTable(sess, conn, table);
+}
+
+fn findFrame(sess: *Session, name: []const u8) ?usize {
+    var i = sess.sp.frames.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (std.ascii.eqlIgnoreCase(sess.sp.frames.items[i].name, name)) return i;
+    }
+    return null;
+}
+
+fn createdTable(sql: []const u8) ?[]const u8 {
+    var w = std.mem.tokenizeAny(u8, sql, " \t\r\n(");
+    _ = w.next();
+    _ = w.next();
+    var n = w.next() orelse return null;
+    if (std.ascii.eqlIgnoreCase(n, "IF")) {
+        _ = w.next();
+        _ = w.next();
+        n = w.next() orelse return null;
+    }
+    return std.mem.trim(u8, n, "\"");
+}
+
+fn savepointCommand(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, conn: c.duckdb_connection, sql: []const u8, txn: *u8) !bool {
+    _ = a;
+    var w = std.mem.tokenizeAny(u8, sql, " \t\r\n");
+    const verb = w.next() orelse return false;
+    const al = sess.ext.alloc();
+    if (std.ascii.eqlIgnoreCase(verb, "SAVEPOINT")) {
+        const name = try al.dupe(u8, w.next() orelse return false);
+        if (txn.* != 'T') {
+            try wire.errorResponse(out, gpa, "25P01", "SAVEPOINT can only be used in transaction blocks");
+            return true;
+        }
+        var frame = Frame{ .name = name, .ddl_count = sess.sp.ddl.items.len };
+        for (sess.sp.touched.items) |table| try snapshotIntoFrame(sess, conn, &frame, table);
+        try sess.sp.frames.append(al, frame);
+        try wire.commandComplete(out, gpa, "SAVEPOINT");
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(verb, "RELEASE")) {
+        var name = w.next() orelse return false;
+        if (std.ascii.eqlIgnoreCase(name, "SAVEPOINT")) name = w.next() orelse return false;
+        if (txn.* != 'T') {
+            try wire.errorResponse(out, gpa, "25P01", "RELEASE SAVEPOINT can only be used in transaction blocks");
+            return true;
+        }
+        const i = findFrame(sess, name) orelse {
+            try wire.errorResponse(out, gpa, "3B001", "savepoint does not exist");
+            return true;
+        };
+        if (i > 0) {
+            for (sess.sp.frames.items[i].snaps.items) |sn| {
+                if (!hasSnap(&sess.sp.frames.items[i - 1], sn.table)) try sess.sp.frames.items[i - 1].snaps.append(al, sn);
+            }
+        }
+        sess.sp.frames.shrinkRetainingCapacity(i);
+        try wire.commandComplete(out, gpa, "RELEASE");
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(verb, "ROLLBACK")) {
+        var next = w.next() orelse return false;
+        if (std.ascii.eqlIgnoreCase(next, "WORK")) next = w.next() orelse return false;
+        if (!std.ascii.eqlIgnoreCase(next, "TO")) return false;
+        var name = w.next() orelse return false;
+        if (std.ascii.eqlIgnoreCase(name, "SAVEPOINT")) name = w.next() orelse return false;
+        if (txn.* == 'I') {
+            try wire.errorResponse(out, gpa, "25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks");
+            return true;
+        }
+        const i = findFrame(sess, name) orelse {
+            try wire.errorResponse(out, gpa, "3B001", "savepoint does not exist");
+            return true;
+        };
+        try rollbackToFrame(sess, conn, i);
+        txn.* = 'T';
+        try wire.commandComplete(out, gpa, "ROLLBACK");
+        return true;
+    }
+    return false;
+}
+
+fn snapshotIntoFrame(sess: *Session, conn: c.duckdb_connection, frame: *Frame, table: []const u8) !void {
+    const al = sess.ext.alloc();
+    sess.sp.snap_seq += 1;
+    const path = try std.fmt.allocPrint(al, "{s}/{d}.parquet", .{ try scratchDir(sess), sess.sp.snap_seq });
+    try execOk(conn, try std.fmt.allocPrint(al, "COPY (SELECT * FROM \"{s}\") TO '{s}' (FORMAT PARQUET)", .{ table, path }));
+    try frame.snaps.append(al, .{ .table = table, .path = path });
+}
+
+fn rollbackToFrame(sess: *Session, conn: c.duckdb_connection, i: usize) !void {
+    const al = sess.ext.alloc();
+    const frame = &sess.sp.frames.items[i];
+    try execOk(conn, "ROLLBACK");
+    try execOk(conn, "BEGIN TRANSACTION");
+    for (sess.sp.ddl.items[0..frame.ddl_count]) |sql| try execOk(conn, sql);
+    for (frame.snaps.items) |sn| {
+        try execOk(conn, try std.fmt.allocPrint(al, "DELETE FROM \"{s}\"", .{sn.table}));
+        try execOk(conn, try std.fmt.allocPrint(al, "INSERT INTO \"{s}\" SELECT * FROM read_parquet('{s}')", .{ sn.table, sn.path }));
+    }
+    sess.sp.ddl.shrinkRetainingCapacity(frame.ddl_count);
+    sess.sp.frames.shrinkRetainingCapacity(i + 1);
+}
+
+fn sqlStateOf(msg: []const u8) []const u8 {
+    if (std.ascii.findIgnoreCase(msg, "duplicate key") != null or std.ascii.findIgnoreCase(msg, "constraint violation") != null) return "23505";
+    if (std.mem.indexOf(u8, msg, "Conflict on") != null) return "40001";
+    if (std.mem.indexOf(u8, msg, "Table with name") != null and std.mem.indexOf(u8, msg, "does not exist") != null) return "42P01";
+    return "42000";
+}
+
+fn messageOf(code: []const u8, msg: []const u8) []const u8 {
+    if (std.mem.eql(u8, code, "40001")) return "could not serialize access due to concurrent update";
+    return msg;
+}
+
+fn endSavepoints(sess: *Session) void {
+    sess.sp.frames.clearRetainingCapacity();
+    sess.sp.touched.clearRetainingCapacity();
+    sess.sp.ddl.clearRetainingCapacity();
+    if (sess.sp.scratch_made) {
+        const dir = std.fmt.allocPrint(gpa, "{s}/.savepoints/{d}", .{ sess.shared.data_dir, sess.txid }) catch return;
+        defer gpa.free(dir);
+        std.Io.Dir.cwd().deleteTree(sess.shared.io, dir) catch {};
+        sess.sp.scratch_made = false;
+    }
+}
+
 fn failed(txn: u8) u8 {
     return if (txn == 'I') 'I' else 'E';
 }
@@ -1014,6 +1219,7 @@ const Session = struct {
     params: Params,
     txid: u64,
     ext: Ext,
+    sp: Savepoints = .{},
 };
 
 fn whereOf(t: []const u8) []const u8 {
@@ -1110,6 +1316,7 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sq
         try wire.errorResponse(out, gpa, "25P02", "current transaction is aborted, commands ignored until end of transaction block");
         return 'E';
     }
+    if (try savepointCommand(a, out, sess, conn, t, &txn)) return txn;
     if (txn == 'I' and tag == .end) {
         try wire.commandComplete(out, gpa, "COMMIT");
         return 'I';
@@ -1122,6 +1329,7 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sq
     if (try databaseCommand(a, out, sess.shared, t)) return txn;
     if (try noopCommand(a, out, sess, t)) return txn;
     t = try rewriteStatement(a, conn, t);
+    try trackWrite(sess, conn, t, txn);
     try lockWrites(a, sess, t, &.{}, &.{});
 
     const z = try a.allocSentinel(u8, t.len, 0);
@@ -1151,11 +1359,7 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sq
         if (c.duckdb_execute_prepared(stmt, &res) != c.DuckDBSuccess) {
             const msg = try a.dupe(u8, std.mem.span(c.duckdb_result_error(&res)));
             c.duckdb_destroy_result(&res);
-            if (std.mem.indexOf(u8, msg, "Conflict on") != null) {
-                try wire.errorResponse(out, gpa, "40001", "could not serialize access due to concurrent update");
-            } else {
-                try wire.errorResponse(out, gpa, "42000", msg);
-            }
+            try wire.errorResponse(out, gpa, sqlStateOf(msg), messageOf(sqlStateOf(msg), msg));
             return failed(txn);
         }
         defer c.duckdb_destroy_result(&res);
@@ -1165,6 +1369,9 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sq
             .end, .rollback => txn = 'I',
             .other => {},
         };
+    }
+    if (count == 1 and txn == 'T' and std.ascii.startsWithIgnoreCase(t, "CREATE TABLE")) {
+        try sess.sp.ddl.append(sess.ext.alloc(), try sess.ext.alloc().dupe(u8, t));
     }
     return txn;
 }
@@ -1818,6 +2025,106 @@ test "a value DuckDB cannot write as text is an error, and the server keeps serv
 
     try first.writeAll(try Client.frame(aa, 'X', ""));
     try second.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "a savepoint undoes the writes after it, after a unique violation, and keeps the writes before it" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-savepoint";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE sp(id int PRIMARY KEY, v varchar)");
+    _ = try runSimple(link, aa, "BEGIN");
+    _ = try runSimple(link, aa, "INSERT INTO sp VALUES (1, 'before')");
+    _ = try runSimple(link, aa, "SAVEPOINT s");
+    _ = try runSimple(link, aa, "INSERT INTO sp VALUES (2, 'inside')");
+    const dup = try runSimple(link, aa, "INSERT INTO sp VALUES (1, 'dup')");
+    try std.testing.expect(hasTag(dup, 'E'));
+    const back = try runSimple(link, aa, "ROLLBACK TO SAVEPOINT s");
+    try std.testing.expect(!hasTag(back, 'E'));
+    _ = try runSimple(link, aa, "INSERT INTO sp VALUES (3, 'after')");
+    _ = try runSimple(link, aa, "COMMIT");
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM sp"), "2"));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT string_agg(v, ',' ORDER BY id) FROM sp"), "before,after"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "nested savepoints: ROLLBACK TO the inner one keeps the outer writes, RELEASE keeps the writes, and a table created inside is dropped" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-nested-savepoint";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE nest(id int PRIMARY KEY)");
+    _ = try runSimple(link, aa, "BEGIN");
+    _ = try runSimple(link, aa, "SAVEPOINT a");
+    _ = try runSimple(link, aa, "INSERT INTO nest VALUES (1)");
+    _ = try runSimple(link, aa, "SAVEPOINT b");
+    _ = try runSimple(link, aa, "INSERT INTO nest VALUES (2)");
+    _ = try runSimple(link, aa, "CREATE TABLE temp_in_b(x int)");
+    _ = try runSimple(link, aa, "ROLLBACK TO SAVEPOINT b");
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'temp_in_b'"), "0"));
+    _ = try runSimple(link, aa, "RELEASE SAVEPOINT a");
+    _ = try runSimple(link, aa, "COMMIT");
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT string_agg(id::varchar, ',') FROM nest"), "1"));
+    try std.testing.expect(!showed(try runSimple(link, aa, "SELECT string_agg(id::varchar, ',') FROM nest"), "2"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "a unique violation is reported with SQLSTATE 23505" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-23505";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE uq(id int PRIMARY KEY)");
+    _ = try runSimple(link, aa, "INSERT INTO uq VALUES (1)");
+    const dup = try runSimple(link, aa, "INSERT INTO uq VALUES (1)");
+    var code_ok = false;
+    for (dup) |m| {
+        if (m.tag == 'E' and std.mem.indexOf(u8, m.body, "C23505\x00") != null) code_ok = true;
+    }
+    try std.testing.expect(code_ok);
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
     thread.join();
 }
 
