@@ -30,7 +30,20 @@ pub export fn duck_repl_configure(
         .sync_timeout_ms = @intCast(@max(sync_timeout_ms, 0)),
         .standby = standby != 0,
         .primary_conninfo = if (primary_conninfo) |p| std.heap.c_allocator.dupe(u8, span(p)) catch "" else "",
+        .sync_strict = g_sync_now != null,
     };
+    replog.sync_replicas_now = g_sync_now;
+    replog.should_stop = g_stop_now;
+}
+
+/// The extension's current duck.sync_replicas (it changes on a configuration reload) and its
+/// stop check: commits then wait for their standbys as Postgres's synchronous_standby_names
+/// does. Called before duck_repl_configure.
+var g_sync_now: ?*const fn () callconv(.c) c_int = null;
+var g_stop_now: ?*const fn () callconv(.c) c_int = null;
+pub export fn duck_repl_set_sync_source(sync_now: ?*const fn () callconv(.c) c_int, stop_now: ?*const fn () callconv(.c) c_int) void {
+    g_sync_now = sync_now;
+    g_stop_now = stop_now;
 }
 
 /// The extension's check for "still a hot standby" (RecoveryInProgress), used by replicas to

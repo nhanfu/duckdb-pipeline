@@ -22,6 +22,12 @@ var g_lfd: c_int = -1;
 var g_path: ?[:0]u8 = null;
 /// Set on a replica: the endpoint answers reads and refuses writes.
 pub var g_readonly = false;
+/// duck_compat with its log on (compat/zig/worker.zig): Postgres backends write in DuckDB
+/// transactions of their own, side by side, and send at commit the statements that make the
+/// same change on a replica ('y' frames, then 'Y'). The endpoint logs those and the commit
+/// together under the write lock, so the log holds commits in the order DuckDB made them.
+/// Other sessions only read.
+pub var g_row_log = false;
 
 const Session = struct {
     conn: c.duckdb_connection,
@@ -41,6 +47,10 @@ const Session = struct {
     seq_begin: ?[]u8 = null,
     seq_last: ?[]u8 = null,
     wrote: bool = false,
+    /// duck_compat: the session is a Postgres backend's ('b'), and the replica forms of its
+    /// open transaction sent so far (g_row_log).
+    backend: bool = false,
+    forms: std.ArrayList(u8) = .empty,
 
     fn dropCopy(self: *Session) void {
         if (self.copy) |cp| handlers.copyAbort(cp);
@@ -349,6 +359,7 @@ fn clientMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
             sess.in_txn = false;
         }
         endLoggedSession(&sess);
+        sess.forms.deinit(gpa);
         c.duckdb_disconnect(&sess.conn);
         handlers.dropPending(&sess.pending_ddl);
         sess.pending_ddl.deinit(gpa);
@@ -376,10 +387,18 @@ fn serve(fd: c_int, arena: *std.heap.ArenaAllocator, sess: *Session) !void {
     while (true) {
         _ = arena.reset(.retain_capacity);
         const req = try recvFrame(fd, a);
+        if (req.kind == 'b') {
+            sess.backend = true;
+            continue;
+        }
+        // A backend's cancel of a commit's wait for the standbys that came after the answer.
+        if (req.kind == 'c') continue;
         const keep = if (isReplRequest(req.kind))
             replRequest(fd, sess, req.kind, req.payload, a)
         else if (g_readonly)
             readonlyRequest(fd, sess, req.kind, req.payload, a)
+        else if (!os.windows and g_row_log and wlog.g_log != null)
+            rowLogRequest(fd, sess, req.kind, req.payload, a)
         else if (!os.windows and wlog.g_log != null)
             loggedRequest(fd, sess, req.kind, req.payload, a)
         else
@@ -834,9 +853,10 @@ fn commitLogged(sess: *Session, payload: []const u8, a: std.mem.Allocator) ?Capt
         wlog.noteCommit(end);
         // The next transaction may already run; this one answers once enough replicas have
         // its commit on disk (duck.sync_replicas), or after duck.sync_timeout.
-        if (replog.settings.sync_replicas > 0) {
+        const want = replog.syncWant();
+        if (want > 0) {
             log.sync() catch return null;
-            replsrc.waitReplicas(end, replog.settings.sync_replicas, replog.settings.sync_timeout_ms);
+            if (replsrc.waitReplicas(end, want, replog.settings.sync_timeout_ms, -1) == .stopping) return null;
         }
     }
     return cap;
@@ -992,6 +1012,181 @@ fn loggedRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: st
     }
 }
 
+// ------------------------------------------------------------------ duck log of duck_compat
+
+/// A request in g_row_log mode. Backends' transactions run as they come; every commit takes
+/// the write lock (so none runs while a snapshot is copied), and a commit with replica forms
+/// ('Y') is logged with them. Writes outside a transaction (duck_compat's own bookkeeping)
+/// also run under the lock, unlogged. Other sessions only read.
+fn rowLogRequest(fd: c_int, sess: *Session, kind: u8, payload: []const u8, a: std.mem.Allocator) bool {
+    if (!sess.backend) {
+        if (kind == 'Q' and std.ascii.eqlIgnoreCase(firstWord(handlers.splitDesc(payload).rest), "CHECKPOINT")) {
+            if (!lockFor(fd, sess)) return true;
+            defer wlog.unlockWrites(sess.id);
+            return exec(fd, sess, kind, payload, a);
+        }
+        return readonlyRequest(fd, sess, kind, payload, a);
+    }
+    switch (kind) {
+        'y' => {
+            sess.forms.appendSlice(gpa, payload) catch return false;
+            return true;
+        },
+        'Y' => {
+            defer sess.forms.clearRetainingCapacity();
+            return commitForms(fd, sess, a);
+        },
+        'P', 'K' => return sendFrame(fd, 'E', "duck log: this request is not replicated; duck_compat writes rows with statements"),
+        'Q' => {},
+        else => return exec(fd, sess, kind, payload, a),
+    }
+    const sql = handlers.splitDesc(payload).rest;
+    switch (replog.classify(sql)) {
+        .commit => {
+            sess.forms.clearRetainingCapacity();
+            if (!sess.in_txn) return exec(fd, sess, kind, payload, a);
+            if (!lockFor(fd, sess)) return true;
+            defer wlog.unlockWrites(sess.id);
+            return exec(fd, sess, kind, payload, a);
+        },
+        .rollback, .begin => {
+            sess.forms.clearRetainingCapacity();
+            return exec(fd, sess, kind, payload, a);
+        },
+        .write => {
+            if (sess.in_txn) return exec(fd, sess, kind, payload, a);
+            if (!lockFor(fd, sess)) return true;
+            defer wlog.unlockWrites(sess.id);
+            return exec(fd, sess, kind, payload, a);
+        },
+        .read => return exec(fd, sess, kind, payload, a),
+    }
+}
+
+/// A commit that failed for a reason that leaves DuckDB unable to say whether it was kept.
+fn fatalCommitError(cap: Captured) bool {
+    return std.mem.indexOf(u8, cap.bytes, "FATAL") != null or std.mem.indexOf(u8, cap.bytes, "invalidated") != null;
+}
+
+/// Reads the replica forms a backend sent: pairs of a u32 length and the SQL, a u32 length
+/// and the command tag. `bad` is set when the bytes end in the middle of one.
+const FormIter = struct {
+    f: []const u8,
+    i: usize = 0,
+    bad: bool = false,
+
+    fn field(self: *FormIter) ?[]const u8 {
+        if (self.f.len - self.i < 4) return null;
+        const n = std.mem.readInt(u32, self.f[self.i..][0..4], .little);
+        if (self.f.len - self.i - 4 < n) return null;
+        defer self.i += 4 + n;
+        return self.f[self.i + 4 .. self.i + 4 + n];
+    }
+
+    fn next(self: *FormIter) ?struct { sql: []const u8, tag: []const u8 } {
+        if (self.i == self.f.len) return null;
+        const sql = self.field() orelse {
+            self.bad = true;
+            return null;
+        };
+        const tag = self.field() orelse {
+            self.bad = true;
+            return null;
+        };
+        return .{ .sql = sql, .tag = tag };
+    }
+};
+
+/// Commits a backend's transaction with the replica forms it sent ('y': pairs of a u32 length
+/// and the SQL, a u32 length and the command tag): logs BEGIN, the forms and the commit
+/// intent, commits, then logs how the commit ended. Waits for synchronous replicas after the
+/// lock is let go, as commitLogged does.
+fn commitForms(fd: c_int, sess: *Session, a: std.mem.Allocator) bool {
+    if (!sess.in_txn) return sendFrame(fd, 'E', "no transaction is open");
+    const log = wlog.g_log.?;
+    if (!lockFor(fd, sess)) return true;
+    if (sess.forms.items.len == 0) {
+        defer wlog.unlockWrites(sess.id);
+        return exec(fd, sess, 'Q', "COMMIT", a);
+    }
+    var locked = true;
+    defer if (locked) wlog.unlockWrites(sess.id);
+    // Every form is read before anything is logged, so a bad one leaves nothing in the log.
+    var forms: std.ArrayList([]const u8) = .empty;
+    var it = FormIter{ .f = sess.forms.items };
+    while (it.next()) |form| {
+        const p = wlog.framePayload(a, form.tag, form.sql) catch return false;
+        forms.append(a, p) catch return false;
+    }
+    if (it.bad) {
+        _ = runCaptured(sess, 'Q', "ROLLBACK", a);
+        return sendFrame(fd, 'E', "duck log: the replica forms of this transaction are malformed; it was rolled back") and false;
+    }
+    const begin = wlog.framePayload(a, "BEGIN", "BEGIN") catch return false;
+    if (!logRecord(sess, .frame, 0, 'Q', begin)) return false;
+    for (forms.items) |p| if (!logRecord(sess, .frame, 0, 'Q', p)) return false;
+    const intent = wlog.framePayload(a, "", "COMMIT") catch return false;
+    if (!logRecord(sess, .frame, dlog.flag_intent, 'Q', intent)) return false;
+    log.sync() catch return false;
+    const cap = runCaptured(sess, 'Q', "COMMIT", a) orelse {
+        _ = logRecord(sess, .in_doubt, 0, 0, "");
+        return false;
+    };
+    const how: dlog.Kind = if (!cap.err) .commit else if (fatalCommitError(cap)) .in_doubt else .abort;
+    // From here on DuckDB has committed (unless cap.err): whatever goes wrong after, the
+    // backend is told so ('N', a notice) with the commit's answer, never a bare hang-up that
+    // it would take for a failed commit.
+    const end = logRecordAt(sess, how, 0, 0, "") orelse {
+        if (cap.err) return false;
+        _ = sendFrame(fd, 'N', "duck log: this transaction has already committed, but the end of its commit could not be logged");
+        _ = forward(fd, cap);
+        return false;
+    };
+    locked = false;
+    wlog.unlockWrites(sess.id);
+    if (!cap.err) {
+        wlog.noteCommit(end);
+        const want = replog.syncWant();
+        if (want > 0) {
+            // A stopping worker waits for this answer before it exits (drainCommits).
+            _ = g_commit_waits.fetchAdd(1, .seq_cst);
+            defer _ = g_commit_waits.fetchSub(1, .seq_cst);
+            log.sync() catch {
+                _ = sendFrame(fd, 'N', "duck log: this transaction has already committed, but the log could not be synced, so it might not have reached the standbys");
+                _ = forward(fd, cap);
+                return false;
+            };
+            switch (replsrc.waitReplicas(end, want, replog.settings.sync_timeout_ms, fd)) {
+                .done => {},
+                .canceled => {
+                    if (!sendFrame(fd, 'N', "canceled the wait for the standbys: this transaction has already committed, but might not have reached them")) return false;
+                },
+                .stopping => {
+                    _ = sendFrame(fd, 'N', "the DuckDB worker is stopping: this transaction has already committed, but might not have reached the standbys");
+                    _ = forward(fd, cap);
+                    return false;
+                },
+            }
+            return forward(fd, cap);
+        }
+    }
+    return forward(fd, cap);
+}
+
+/// Commits of backends that DuckDB made and whose answer waits for replicas.
+var g_commit_waits = std.atomic.Value(u32).init(0);
+
+/// Before a stopping worker exits: ends the waits for replicas (replog.stopping() is true by
+/// now) and lets their sessions answer that the commit was made, for up to `timeout_ms`.
+/// Exiting first would leave those backends to report a commit DuckDB made as failed.
+pub fn drainCommits(timeout_ms: u64) void {
+    var waited: u64 = 0;
+    while (g_commit_waits.load(.seq_cst) > 0 and waited < timeout_ms) : (waited += 10) {
+        replsrc.wakeWaits();
+        os.sleepMs(10);
+    }
+}
+
 /// The client went away: a logged transaction it left open is rolled back (the caller already
 /// ran ROLLBACK in DuckDB) and its session is closed in the log.
 fn endLoggedSession(sess: *Session) void {
@@ -1017,9 +1212,19 @@ fn endLoggedSession(sess: *Session) void {
     wlog.unlockWrites(sess.id);
 }
 
+/// True when `sql` holds at most one statement: no `;` outside strings, quoted names and
+/// comments is followed by anything but another `;`. (A `;` inside a string literal, as in
+/// WHERE name = 'a;b', does not end the statement.)
 fn singleStatement(sql: []const u8) bool {
-    const t = std.mem.trim(u8, sql, " \t\r\n;");
-    return std.mem.indexOfScalar(u8, t, ';') == null;
+    var lx: sqllex.Lexer = .{ .sql = sql };
+    var ended = false;
+    while (lx.next()) |t| {
+        const semi = !t.word and !t.quoted and std.mem.eql(u8, t.text, ";");
+        if (semi) {
+            ended = true;
+        } else if (ended) return false;
+    }
+    return true;
 }
 
 pub fn firstWord(sql: []const u8) []const u8 {
