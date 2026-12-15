@@ -218,6 +218,34 @@ fn exec(conn: c.duckdb_connection, sql: [:0]const u8) bool {
 
 /// Runs one client's session: startup (optionally upgraded to TLS), authentication, then simple
 /// queries until the client terminates.
+const max_startup_len: u32 = 10_000;
+const max_message_len: u32 = 4 << 20;
+
+fn refuseLength(link: tls.Link, buf: *std.ArrayList(u8), msg: []const u8) void {
+    buf.clearRetainingCapacity();
+    wire.errorResponse(buf, gpa, "54000", msg) catch return;
+    link.writeAll(buf.items) catch {};
+    buf.clearRetainingCapacity();
+}
+
+const side_effect_functions = [_][]const u8{ "nextval", "setval" };
+
+fn callsSideEffectFunction(sql: []const u8) bool {
+    var i: usize = 0;
+    while (i < sql.len) {
+        if (!std.ascii.isAlphanumeric(sql[i]) and sql[i] != '_') {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < sql.len and (std.ascii.isAlphanumeric(sql[i]) or sql[i] == '_')) i += 1;
+        for (side_effect_functions) |f| {
+            if (std.ascii.eqlIgnoreCase(sql[start..i], f)) return true;
+        }
+    }
+    return false;
+}
+
 fn handle(io: std.Io, fd: c_int, shared: *Shared, tls_srv: ?tls.Server) !void {
     var link = tls.Link{ .fd = fd };
     defer if (link.ssl) |ssl| tls.free(ssl);
@@ -232,6 +260,10 @@ fn handle(io: std.Io, fd: c_int, shared: *Shared, tls_srv: ?tls.Server) !void {
         const len = try link.takeU32();
         const code = try link.takeU32();
         if (len < 8) return error.BadStartup;
+        if (len > max_startup_len) {
+            refuseLength(link, &out, "startup packet is too large");
+            return error.BadStartup;
+        }
         if (code == wire.ssl_request) {
             if (tls_srv) |srv| {
                 try link.writeAll("S");
@@ -296,6 +328,10 @@ fn handle(io: std.Io, fd: c_int, shared: *Shared, tls_srv: ?tls.Server) !void {
         const mtag = try link.takeByte();
         const mlen = try link.takeU32();
         if (mlen < 4) return error.BadMessage;
+        if (mlen > max_message_len) {
+            refuseLength(link, &out, "message is too large");
+            return error.BadMessage;
+        }
         const body = try link.take(a, mlen - 4);
         switch (mtag) {
             'X' => return,
@@ -520,6 +556,10 @@ fn runPortal(a: std.mem.Allocator, sess: *Session, p: Portal) Outcome {
     }
     if (!readOnlyStatement(stmt)) {
         o.err = .{ .code = "25006", .msg = "only SELECT runs on the read endpoint" };
+        return o;
+    }
+    if (callsSideEffectFunction(p.sql)) {
+        o.err = .{ .code = "25006", .msg = "sequence functions change state and are refused on the read endpoint" };
         return o;
     }
     if (c.duckdb_nparams(stmt) != p.params.len) {
@@ -779,6 +819,9 @@ fn query(io: std.Io, a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Sessi
         if (!readOnlyStatement(stmts[i])) {
             return wire.errorResponse(out, gpa, "25006", "only SELECT runs on the read endpoint");
         }
+    }
+    if (callsSideEffectFunction(t)) {
+        return wire.errorResponse(out, gpa, "25006", "sequence functions change state and are refused on the read endpoint");
     }
 
     var last: ?c.duckdb_result = null;
