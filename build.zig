@@ -102,11 +102,18 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     const test_filter = b.option([]const u8, "test_filter", "Run only the e2e or perf tests whose name contains this text");
-    const e2e = b.addTest(.{ .root_module = e2e_mod, .filters = if (test_filter) |f| &.{f} else &.{} });
+    const e2e = b.addTest(.{
+        .root_module = e2e_mod,
+        .filters = if (test_filter) |f| &.{f} else &.{},
+        .test_runner = .{ .path = b.path("test/e2e_runner.zig"), .mode = .simple },
+    });
+    const e2e_shards = b.option(usize, "e2e_shards", "Run the e2e tests in this many parallel processes, each on its own ports (default 6)") orelse 6;
+    const e2e_step = b.step("e2e", "Run the e2e tests (needs -Dpg_include=... so libduck.so is built)");
     const run_e2e = b.addRunArtifact(e2e);
     run_e2e.setCwd(b.path("."));
+    run_e2e.setEnvironmentVariable("E2E_SHARDS", b.fmt("{d}", .{e2e_shards}));
+    if (test_filter) |f| run_e2e.setEnvironmentVariable("E2E_FILTER", f);
     if (ext_install) |step| run_e2e.step.dependOn(step);
-    const e2e_step = b.step("e2e", "Run the e2e tests (needs -Dpg_include=... so libduck.so is built)");
     e2e_step.dependOn(&run_e2e.step);
 
     const perf_mod = b.createModule(.{

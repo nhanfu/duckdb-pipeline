@@ -36,9 +36,9 @@ fn waitLog(c: *cl.Cluster, needle: []const u8) !bool {
     return false;
 }
 
-fn waitSlot(c: *cl.Cluster, slot: []const u8) !void {
+fn waitSlot(c: *cl.Cluster, slot: []const u8, timeout_s: usize) !void {
     const sql = try std.fmt.allocPrint(c.gpa, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = '{s}'", .{slot});
-    for (0..60) |_| {
+    for (0..timeout_s) |_| {
         const n = c.psql(c.db_name, sql) catch "";
         if (std.mem.eql(u8, n, "1")) return;
         c.sleepSec(1);
@@ -66,7 +66,7 @@ test "endpoint still works when the database file path is exactly 102 bytes, the
 
     _ = try c.psql(db, "CREATE TABLE orders(id int4 PRIMARY KEY, note text)");
     _ = try c.psql(db, "CREATE PUBLICATION duck_duck_test_pub FOR TABLE orders");
-    try waitSlot(&c, "duck_duck_test");
+    try waitSlot(&c, "duck_duck_test", 60);
 
     const ins = try c.psqlOutcome(db, "INSERT INTO orders VALUES (1, 'written through the endpoint')");
     try cl.expect(ins.ok, "INSERT with a 102-byte database path failed: {s}", .{ins.err});
@@ -96,7 +96,7 @@ test "replication keeps running when the endpoint socket path is too long for th
     const db = c.db_name;
     _ = try c.psql(db, "CREATE TABLE readings(id int4 PRIMARY KEY, note text)");
     _ = try c.psql(db, "CREATE PUBLICATION duck_duck_test_pub FOR TABLE readings");
-    try waitSlot(&c, "duck_duck_test");
+    try waitSlot(&c, "duck_duck_test", 60);
     _ = try c.psql(db, "INSERT INTO readings SELECT g, 'row' FROM generate_series(1, 10) g");
     try c.waitFlush();
     try cl.expect(try waitLog(&c, "SQL endpoint not started: socket path is too long"), "the log does not say why the endpoint was not started", .{});
@@ -168,7 +168,7 @@ test "waitSlot fails when the replication slot never appears" {
     try c.init_db("duck.tables = 'readings:appender'");
     try c.start();
     var timed_out = false;
-    waitSlot(&c, "no_such_slot") catch {
+    waitSlot(&c, "no_such_slot", 5) catch {
         timed_out = true;
     };
     try cl.expect(timed_out, "waitSlot returned success although the slot does not exist", .{});
@@ -271,7 +271,7 @@ test "a database missing from databases.conf is served by Postgres and never rea
     c.ep = main_sock;
     _ = try c.psql(db, "CREATE TABLE orders(id int4 PRIMARY KEY, note text)");
     _ = try c.psql(db, "CREATE PUBLICATION duck_duck_test_pub FOR TABLE orders");
-    try waitSlot(&c, try std.fmt.allocPrint(a, "duck_{s}", .{db}));
+    try waitSlot(&c, try std.fmt.allocPrint(a, "duck_{s}", .{db}), 60);
 
     _ = try c.psql("postgres", "CREATE DATABASE duck_stray");
     _ = try c.psql("duck_stray", "CREATE TABLE orders(id int4 PRIMARY KEY, note text)");

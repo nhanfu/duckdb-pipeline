@@ -35,7 +35,9 @@ const Writer = struct {
 };
 
 fn workerPid(c: *cl.Cluster) !?[]const u8 {
-    const r = try std.process.run(c.gpa, c.io, .{ .argv = &.{ "pgrep", "-u", c.user, "-f", "postgres.*duck replicator" } });
+    const pidfile = try c.readFileAt(try cl.join(c.gpa, c.pgdata, "postmaster.pid"));
+    const pm = std.mem.trim(u8, cl.Cluster.line(pidfile, 1), " \r\n");
+    const r = try std.process.run(c.gpa, c.io, .{ .argv = &.{ "pgrep", "-P", pm, "-f", "duck replicator" } });
     const line = std.mem.trim(u8, r.stdout, " \r\n\t");
     if (line.len == 0) return null;
     const nl = std.mem.indexOfScalar(u8, line, '\n') orelse line.len;
