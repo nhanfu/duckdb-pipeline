@@ -138,6 +138,7 @@ const session_params = [_]Param{
     .{ .name = "application_name", .value = "" },
     .{ .name = "extra_float_digits", .value = "1" },
     .{ .name = "search_path", .value = "main" },
+    .{ .name = "transaction_isolation", .value = "read committed" },
     .{ .name = "intervalstyle", .value = "postgres" },
     .{ .name = "integer_datetimes", .value = "on" },
     .{ .name = "client_min_messages", .value = "notice" },
@@ -174,6 +175,25 @@ const Params = struct {
     }
 };
 
+const isolation_levels = [_][]const u8{ "read uncommitted", "read committed", "repeatable read", "serializable" };
+
+fn isolationIn(sql: []const u8) ?[]const u8 {
+    const at = std.ascii.findIgnoreCase(sql, "ISOLATION LEVEL") orelse return null;
+    return std.mem.trimStart(u8, sql[at + "ISOLATION LEVEL".len ..], " \t\r\n");
+}
+
+fn parseLevel(rest: []const u8) ?[]const u8 {
+    for (isolation_levels) |lvl| {
+        if (rest.len < lvl.len or !std.ascii.eqlIgnoreCase(rest[0..lvl.len], lvl)) continue;
+        if (rest.len == lvl.len or !std.ascii.isAlphanumeric(rest[lvl.len])) return lvl;
+    }
+    return null;
+}
+
+fn paramIndex(name: []const u8) usize {
+    return Params.find(name) orelse unreachable;
+}
+
 fn unquote(v: []const u8) []const u8 {
     const t = std.mem.trim(u8, v, " \t");
     if (t.len >= 2 and t[0] == '\'' and t[t.len - 1] == '\'') return t[1 .. t.len - 1];
@@ -184,6 +204,16 @@ fn sessionCommand(a: std.mem.Allocator, out: *std.ArrayList(u8), params: *Params
     if (std.mem.indexOfScalar(u8, sql, ';') != null) return false;
     var words = std.mem.tokenizeAny(u8, sql, " \t\r\n");
     const verb = words.next() orelse return false;
+    if (std.ascii.eqlIgnoreCase(verb, "SET") and std.ascii.findIgnoreCase(sql, "TRANSACTION") != null) {
+        const rest = isolationIn(sql) orelse return false;
+        const lvl = parseLevel(rest) orelse {
+            try wire.errorResponse(out, gpa, "22023", "invalid value for transaction isolation level");
+            return true;
+        };
+        params.store(paramIndex("transaction_isolation"), lvl);
+        try wire.commandComplete(out, gpa, "SET");
+        return true;
+    }
     if (std.ascii.eqlIgnoreCase(verb, "SET")) {
         var name = words.next() orelse return false;
         if (std.ascii.eqlIgnoreCase(name, "SESSION") or std.ascii.eqlIgnoreCase(name, "LOCAL")) name = words.next() orelse return false;
@@ -234,11 +264,19 @@ fn txnTag(sql: []const u8) enum { begin, end, rollback, other } {
 
 fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), conn: c.duckdb_connection, params: *Params, sql: []const u8, txn_in: u8) !u8 {
     var txn = txn_in;
-    const t = std.mem.trim(u8, sql, " \t\r\n;");
+    var t = std.mem.trim(u8, sql, " \t\r\n;");
     if (t.len == 0) {
         try wire.emptyQuery(out, gpa);
         return txn;
     }
+    if (txnTag(t) == .begin) if (isolationIn(t)) |rest| {
+        const lvl = parseLevel(rest) orelse {
+            try wire.errorResponse(out, gpa, "22023", "invalid value for transaction isolation level");
+            return failed(txn);
+        };
+        params.store(paramIndex("transaction_isolation"), lvl);
+        t = "BEGIN";
+    };
     const tag = txnTag(t);
     if (txn == 'E' and tag == .end) {
         var res: c.duckdb_result = undefined;
@@ -431,6 +469,47 @@ fn runSimple(link: tls.Link, a: std.mem.Allocator, sql: []const u8) ![]Msg {
 
 fn hasTag(msgs: []const Msg, tag: u8) bool {
     for (msgs) |m| if (m.tag == tag) return true;
+    return false;
+}
+
+test "a transaction can name its isolation level, and SET TRANSACTION sets it" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    var shared = Shared{ .db = try openDatabase(":memory:"), .password = "secret" };
+    defer c.duckdb_close(&shared.db);
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    const begin = try runSimple(link, aa, "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE");
+    try std.testing.expect(!hasTag(begin, 'E'));
+    try std.testing.expect(hasTag(begin, 'C'));
+    try std.testing.expect(showed(try runSimple(link, aa, "SHOW transaction_isolation"), "repeatable read"));
+    _ = try runSimple(link, aa, "COMMIT");
+
+    const set_ans = try runSimple(link, aa, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    try std.testing.expect(!hasTag(set_ans, 'E'));
+    try std.testing.expect(showed(try runSimple(link, aa, "SHOW transaction_isolation"), "serializable"));
+
+    const bad = try runSimple(link, aa, "BEGIN ISOLATION LEVEL SNAPSHOT");
+    try std.testing.expect(hasTag(bad, 'E'));
+    _ = try runSimple(link, aa, "ROLLBACK");
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+fn showed(msgs: []const Msg, value: []const u8) bool {
+    for (msgs) |m| {
+        if (m.tag == 'D' and std.mem.indexOf(u8, m.body, value) != null) return true;
+    }
     return false;
 }
 
