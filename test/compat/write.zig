@@ -129,6 +129,51 @@ const conflict_sql = update_sql ++
     \\
 ;
 
+/// Tables that become partitions or inheritance parents (their rows move to Postgres) and
+/// back, DDL followed by writes in one DO block, and CREATE TABLE AS EXECUTE.
+const ddl_sql =
+    \\CREATE TABLE q(id int, v text) PARTITION BY RANGE (id);
+    \\CREATE TABLE q1(id int PRIMARY KEY, v text); INSERT INTO q1 VALUES (1,'a'),(2,'b'),(150,'z');
+    \\ALTER TABLE q ATTACH PARTITION q1 FOR VALUES FROM (0) TO (100);
+    \\DELETE FROM q1 WHERE id = 150;
+    \\ALTER TABLE q ATTACH PARTITION q1 FOR VALUES FROM (0) TO (100);
+    \\SET enable_seqscan = off;
+    \\SELECT * FROM q WHERE id = 2;
+    \\RESET enable_seqscan;
+    \\CREATE TABLE q2(id int, v text); INSERT INTO q2 VALUES (101, 'c');
+    \\BEGIN; SAVEPOINT s; ALTER TABLE q ATTACH PARTITION q2 FOR VALUES FROM (100) TO (200); ROLLBACK TO s; SELECT * FROM q2; COMMIT;
+    \\SELECT * FROM q2;
+    \\ALTER TABLE q ATTACH PARTITION q2 FOR VALUES FROM (100) TO (200);
+    \\INSERT INTO q VALUES (3, 'd'), (102, 'e');
+    \\ALTER TABLE q DETACH PARTITION q2;
+    \\SELECT * FROM q2 ORDER BY id;
+    \\INSERT INTO q2 VALUES (500, 'f'); UPDATE q2 SET v = 'E' WHERE id = 102;
+    \\SELECT * FROM q2 ORDER BY id;
+    \\SELECT * FROM q ORDER BY id;
+    \\BEGIN; ALTER TABLE q DETACH PARTITION q1; SELECT count(*) FROM q1; ROLLBACK;
+    \\SELECT * FROM q ORDER BY id;
+    \\CREATE TABLE pb(id int, v int); INSERT INTO pb VALUES (1, 10), (2, 20);
+    \\CREATE TABLE cb(extra text) INHERITS (pb); INSERT INTO cb VALUES (3, 30, 'x');
+    \\SELECT * FROM pb ORDER BY id;
+    \\SELECT * FROM ONLY pb ORDER BY id;
+    \\SELECT * FROM pb ORDER BY id;
+    \\SELECT * FROM cb ORDER BY id;
+    \\CREATE TABLE cb2(id int, v int); INSERT INTO cb2 VALUES (9, 90);
+    \\CREATE TABLE x9(id int, v int); INSERT INTO x9 VALUES (7, 70);
+    \\ALTER TABLE cb2 INHERIT x9;
+    \\SELECT * FROM x9 ORDER BY id;
+    \\ALTER TABLE cb2 NO INHERIT x9;
+    \\SELECT * FROM x9 ORDER BY id;
+    \\INSERT INTO x9 VALUES (8, 80);
+    \\SELECT * FROM x9 ORDER BY id;
+    \\DO $$BEGIN ALTER TABLE x9 ADD COLUMN w int DEFAULT 5; INSERT INTO x9 VALUES (11, 1, 6); END$$;
+    \\SELECT * FROM x9 ORDER BY id;
+    \\DO $$BEGIN CREATE TABLE ctx(a int); INSERT INTO ctx VALUES (1); BEGIN ALTER TABLE ctx ALTER a TYPE numeric(5,2); UPDATE ctx SET a = 1.25; RAISE EXCEPTION 'x'; EXCEPTION WHEN others THEN END; INSERT INTO ctx VALUES (2.6); END$$;
+    \\SELECT * FROM ctx ORDER BY 1;
+    \\PREPARE qq(int) AS SELECT $1 AS a, 'k'::text AS b; CREATE TABLE ctx2 AS EXECUTE qq(5); SELECT * FROM ctx2; DROP TABLE ctx2; DEALLOCATE qq;
+    \\
+;
+
 const cte_sql =
     \\CREATE TABLE t14(id int PRIMARY KEY, v int);
     \\INSERT INTO t14 VALUES (1, 10), (2, 20), (3, 30);
@@ -183,6 +228,7 @@ test "writes to compat tables go to DuckDB and behave as in Postgres" {
 
     try sameInBoth(&c, "write.sql", copy_sql);
     try sameInBoth(&c, "cte.sql", cte_sql);
+    try sameInBoth(&c, "ddl.sql", ddl_sql);
 
     // The rows live in DuckDB, not in Postgres.
     const size = try c.psql(managed, "SELECT sum(pg_relation_size(oid)) FROM pg_class WHERE relname IN ('w', 'src', 'tags')");

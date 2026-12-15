@@ -74,6 +74,8 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
+#include "utils/snapmgr.h"
+#include "executor/executor.h"
 
 /* Milliseconds a backend waits for the worker of its database to listen. */
 #define DUCKPG_CONNECT_WAIT_MS 30000
@@ -151,7 +153,8 @@ database_managed(void)
 static bool
 is_compat_class(Form_pg_class c)
 {
-	if (c->relkind != RELKIND_RELATION || c->relpersistence == RELPERSISTENCE_TEMP || c->relispartition)
+	if (c->relkind != RELKIND_RELATION || c->relpersistence == RELPERSISTENCE_TEMP || c->relispartition ||
+		c->relhassubclass)
 		return false;
 	if (IsCatalogNamespace(c->relnamespace) || IsToastNamespace(c->relnamespace) ||
 		isAnyTempNamespace(c->relnamespace))
@@ -173,7 +176,7 @@ duckpg_is_compat_relation(Oid relid)
 	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
 	if (!HeapTupleIsValid(tup))
 		return false;
-	res = is_compat_class((Form_pg_class) GETSTRUCT(tup)) && !((Form_pg_class) GETSTRUCT(tup))->relhassubclass;
+	res = is_compat_class((Form_pg_class) GETSTRUCT(tup));
 	ReleaseSysCache(tup);
 	return res;
 }
@@ -1143,6 +1146,132 @@ duckpg_note_write(Oid relid)
 }
 
 /*
+ * A table whose rows Postgres keeps from now on (it became a partition or got an inheritance
+ * child) gets the rows it has in DuckDB in its own heap and indexes, so that Postgres sees
+ * them, and checks them (ATTACH PARTITION reads the heap to check the partition bound).
+ * With `clear`, they also leave the DuckDB table.
+ */
+static void
+rows_to_heap(Oid relid, bool clear)
+{
+	Relation	rel;
+	TupleDesc	desc;
+	DuckpgReader reader;
+	DuckpgResult *r;
+	EState	   *estate;
+	ResultRelInfo *rri;
+	TupleTableSlot *slot;
+	CommandId	cid;
+	ListCell   *lc;
+
+	r = duckpg_conn_exec(&conn, psprintf("SELECT count(*) FROM duckpg_meta.tables WHERE relid = %u", relid));
+	if (r->rows == NIL || strcmp(((char **) linitial(r->rows))[0], "0") == 0)
+		return;
+	rel = table_open(relid, NoLock);
+	desc = RelationGetDescr(rel);
+	duckpg_reader_init(&reader, desc, NIL, false);
+	r = duckpg_conn_exec(&conn, psprintf("SELECT %s FROM \"r%u\"", reader.select_list, relid));
+	if (r->rows != NIL)
+	{
+		estate = CreateExecutorState();
+		rri = makeNode(ResultRelInfo);
+		InitResultRelInfo(rri, rel, 0, NULL, 0);
+		ExecOpenIndices(rri, false);
+		slot = table_slot_create(rel, NULL);
+		cid = GetCurrentCommandId(true);
+		foreach(lc, r->rows)
+		{
+			ExecClearTuple(slot);
+			duckpg_reader_values(&reader, lfirst(lc), slot->tts_values, slot->tts_isnull, desc->natts, NULL);
+			ExecStoreVirtualTuple(slot);
+			table_tuple_insert(rel, slot, cid, 0, NULL);
+			if (rri->ri_NumIndices > 0)
+				(void) ExecInsertIndexTuples(rri, slot, estate, false, false, NULL, NIL, false);
+			ResetPerTupleExprContext(estate);
+		}
+		ExecDropSingleTupleTableSlot(slot);
+		ExecCloseIndices(rri);
+		FreeExecutorState(estate);
+		if (clear)
+		{
+			run("DELETE FROM \"r%u\"", relid);
+			duckpg_note_write(relid);
+		}
+		CommandCounterIncrement();
+	}
+	table_close(rel, NoLock);
+}
+
+/*
+ * A table that becomes a compat table (a partition that is detached, a table that Postgres
+ * wrote before) brings the rows of its heap into its new DuckDB table, and they leave the heap.
+ */
+static void
+heap_rows_to_duck(Relation rel, bool marker)
+{
+	Oid			relid = RelationGetRelid(rel);
+	TupleDesc	desc = RelationGetDescr(rel);
+	Snapshot	snap;
+	TableScanDesc scan;
+	TupleTableSlot *slot;
+	StringInfoData cols;
+	StringInfoData vals;
+	int			nrows = 0;
+	int			i;
+
+	CommandCounterIncrement();
+	snap = RegisterSnapshot(GetLatestSnapshot());
+	slot = table_slot_create(rel, NULL);
+	scan = table_beginscan(rel, snap, 0, NULL);
+	initStringInfo(&cols);
+	initStringInfo(&vals);
+	if (marker)
+		appendStringInfoString(&cols, "_duckpg_empty");
+	for (i = 0; i < desc->natts; i++)
+		if (!TupleDescAttr(desc, i)->attisdropped)
+			appendStringInfo(&cols, "%s\"a%d\"", cols.len ? ", " : "", i + 1);
+	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		bool		first = true;
+
+		slot_getallattrs(slot);
+		appendStringInfoString(&vals, vals.len ? ", (" : "(");
+		if (marker)
+		{
+			appendStringInfoString(&vals, "NULL");
+			first = false;
+		}
+		for (i = 0; i < desc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(desc, i);
+
+			if (att->attisdropped)
+				continue;
+			appendStringInfo(&vals, "%s%s", first ? "" : ", ",
+							 duckpg_value_sql(att, slot->tts_values[i], slot->tts_isnull[i]));
+			first = false;
+		}
+		appendStringInfoChar(&vals, ')');
+		simple_table_tuple_delete(rel, &slot->tts_tid, snap);
+		if (++nrows % 500 == 0)
+		{
+			run("INSERT INTO \"r%u\" (%s) VALUES %s", relid, cols.data, vals.data);
+			resetStringInfo(&vals);
+		}
+	}
+	if (vals.len > 0)
+		run("INSERT INTO \"r%u\" (%s) VALUES %s", relid, cols.data, vals.data);
+	table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	UnregisterSnapshot(snap);
+	if (nrows > 0)
+	{
+		duckpg_note_write(relid);
+		CommandCounterIncrement();
+	}
+}
+
+/*
  * Gives DuckDB the shape that `relid` has in the Postgres catalog now. With `lock_first`
  * (comparing every table), the relation is locked first, so a table created or dropped by a
  * transaction that has committed in DuckDB but not yet in Postgres is seen as it will be.
@@ -1152,6 +1281,7 @@ reconcile_relid(Oid relid, bool lock_first)
 {
 	HeapTuple	tup;
 	bool		compat = false;
+	bool		still_table = false;
 	bool		in_meta;
 	List	   *meta = NIL;
 	DuckpgResult *r;
@@ -1173,11 +1303,17 @@ reconcile_relid(Oid relid, bool lock_first)
 			return;
 		}
 		compat = is_compat_class(c);
+		still_table = true;
 		ReleaseSysCache(tup);
 	}
 
 	ensure_duck_txn();
-	touched = list_append_unique_oid(touched, relid);
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+
+		touched = list_append_unique_oid(touched, relid);
+		MemoryContextSwitchTo(old);
+	}
 
 	r = duckpg_conn_exec(&conn, psprintf("SELECT c.attnum, c.type, c.not_null FROM duckpg_meta.tables t "
 										 "LEFT JOIN duckpg_meta.columns c ON c.relid = t.relid "
@@ -1201,6 +1337,9 @@ reconcile_relid(Oid relid, bool lock_first)
 	{
 		if (in_meta)
 		{
+			/* A table that is still there (a partition, a parent) keeps its rows in its heap. */
+			if (still_table)
+				rows_to_heap(relid, false);
 			run("DROP TABLE IF EXISTS \"r%u\"", relid);
 			run("DELETE FROM duckpg_meta.columns WHERE relid = %u", relid);
 			run("DELETE FROM duckpg_meta.tables WHERE relid = %u", relid);
@@ -1245,6 +1384,7 @@ reconcile_relid(Oid relid, bool lock_first)
 			}
 			appendStringInfoChar(&buf, ')');
 			(void) duckpg_conn_exec(&conn, buf.data);
+			heap_rows_to_duck(rel, marker);
 		}
 		else
 			alter_table(relid, rel, meta, marker);
@@ -1499,6 +1639,16 @@ duckpg_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 		resync_needed = true;
 }
 
+/* Notes a table whose kind (compat table or not) the utility command running may change. */
+static void
+note_partition_cmd(RangeVar *name)
+{
+	MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+
+	partition_cmds = lappend(partition_cmds, copyObject(name));
+	MemoryContextSwitchTo(old);
+}
+
 void
 duckpg_schema_before_utility(Node *parsetree)
 {
@@ -1519,13 +1669,35 @@ duckpg_schema_before_utility(Node *parsetree)
 			if ((cmd->subtype == AT_AttachPartition || cmd->subtype == AT_DetachPartition) &&
 				cmd->def != NULL && IsA(cmd->def, PartitionCmd))
 			{
-				MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+				RangeVar   *name = ((PartitionCmd *) cmd->def)->name;
 
-				partition_cmds = lappend(partition_cmds, copyObject(((PartitionCmd *) cmd->def)->name));
-				MemoryContextSwitchTo(old);
+				note_partition_cmd(name);
+				/* ATTACH checks the partition bound against the heap, so the rows go there first. */
+				if (cmd->subtype == AT_AttachPartition)
+				{
+					Oid			relid = RangeVarGetRelid(name, AccessExclusiveLock, true);
+
+					if (OidIsValid(relid) && duckpg_is_compat_relation(relid))
+					{
+						duckpg_fresh_snapshot();
+						rows_to_heap(relid, true);
+					}
+				}
 			}
+			/* A table that gets an inheritance child keeps its rows in Postgres. */
+			if (cmd->subtype == AT_AddInherit && cmd->def != NULL && IsA(cmd->def, RangeVar))
+				note_partition_cmd((RangeVar *) cmd->def);
 		}
 		prepare_using((AlterTableStmt *) parsetree);
+	}
+	if (IsA(parsetree, CreateStmt) && ((CreateStmt *) parsetree)->partbound == NULL &&
+		IsTransactionState() && database_managed())
+	{
+		ListCell   *lc;
+
+		foreach(lc, ((CreateStmt *) parsetree)->inhRelations)
+			if (IsA(lfirst(lc), RangeVar))
+				note_partition_cmd((RangeVar *) lfirst(lc));
 	}
 }
 
@@ -1549,7 +1721,7 @@ duckpg_schema_utility_failed(void)
 }
 
 void
-duckpg_schema_after_utility(void)
+duckpg_schema_after_utility(bool subcommand)
 {
 	if (utility_depth > 0)
 		utility_depth--;
@@ -1596,7 +1768,13 @@ duckpg_schema_after_utility(void)
 			}
 		}
 	}
-	if (utility_depth == 0 && IsTransactionState() && (pending != NIL || resync_needed) && database_managed())
+	/*
+	 * A statement that is done gives DuckDB its shape at once, also inside a function or a DO
+	 * block, where the next statement may write rows of the new shape. A subcommand waits for
+	 * the statement it is part of, which may still be changing the catalog.
+	 */
+	if ((utility_depth == 0 || !subcommand) && IsTransactionState() && (pending != NIL || resync_needed) &&
+		database_managed())
 		reconcile_pending();
 }
 

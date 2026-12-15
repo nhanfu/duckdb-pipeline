@@ -931,7 +931,7 @@ duckpg_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	duckpg_schema_after_utility();
+	duckpg_schema_after_utility(context == PROCESS_UTILITY_SUBCOMMAND);
 	duckpg_constraint_after_utility(parsetree);
 	if (truncate_targets != NIL)
 		duckpg_truncate(truncate_targets);

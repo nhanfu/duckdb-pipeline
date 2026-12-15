@@ -80,7 +80,7 @@ extern DuckpgResult *duckpg_exec_with_forms(const char *sql, List *forms);
 extern const char *duckpg_duck_type(Oid typid, int32 typmod);
 extern void duckpg_schema_init(void);
 extern void duckpg_schema_before_utility(Node *parsetree);
-extern void duckpg_schema_after_utility(void);
+extern void duckpg_schema_after_utility(bool subcommand);
 extern void duckpg_schema_utility_failed(void);
 /* Notes that this transaction changed rows of `relid` in DuckDB (see alter_table in schema.c). */
 extern void duckpg_note_write(Oid relid);
