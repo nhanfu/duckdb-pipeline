@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("duckc");
 const wire = @import("wire");
 const tls = @import("tls");
+const locks = @import("locks.zig");
 
 const gpa = std.heap.c_allocator;
 const server_version = "16.0 (duck-pgserver)";
@@ -21,9 +22,10 @@ pub const Shared = struct {
     mu: std.c.pthread_mutex_t = std.mem.zeroes(std.c.pthread_mutex_t),
     registry: std.StringHashMapUnmanaged(*Database) = .empty,
     catalog: c.duckdb_connection = null,
+    locks: locks.Manager = undefined,
 
     pub fn init(io: std.Io, data_dir: []const u8, password: []const u8) !Shared {
-        var s = Shared{ .io = io, .data_dir = data_dir, .password = password };
+        var s = Shared{ .io = io, .data_dir = data_dir, .password = password, .locks = locks.Manager.init(io) };
         try s.openSystem();
         return s;
     }
@@ -349,7 +351,8 @@ fn handle(fd: c_int, shared: *Shared) !void {
         return error.OpenFailed;
     }
     defer c.duckdb_disconnect(&conn);
-    var sess = Session{ .shared = shared, .conn = conn, .params = Params.init() };
+    var sess = Session{ .shared = shared, .conn = conn, .params = Params.init(), .txid = shared.locks.begin() };
+    defer shared.locks.releaseAll(gpa, sess.txid);
 
     var txn: u8 = 'I';
     while (true) {
@@ -363,6 +366,7 @@ fn handle(fd: c_int, shared: *Shared) !void {
             'Q' => {
                 out.clearRetainingCapacity();
                 txn = try simpleQuery(a, &out, &sess, std.mem.sliceTo(body, 0), txn);
+                if (txn == 'I') shared.locks.releaseAll(gpa, sess.txid);
                 try wire.readyForQuery(&out, gpa, txn);
                 try link.writeAll(out.items);
             },
@@ -513,7 +517,65 @@ const Session = struct {
     shared: *Shared,
     conn: c.duckdb_connection,
     params: Params,
+    txid: u64,
 };
+
+fn whereOf(t: []const u8) []const u8 {
+    const at = std.ascii.findIgnoreCase(t, " where ") orelse return "TRUE";
+    var rest = t[at + " where ".len ..];
+    if (std.ascii.findIgnoreCase(rest, " returning ")) |r| rest = rest[0..r];
+    return std.mem.trim(u8, rest, " \t\r\n;");
+}
+
+fn queryRows(a: std.mem.Allocator, conn: c.duckdb_connection, sql: []const u8) !?c.duckdb_result {
+    const z = try a.allocSentinel(u8, sql.len, 0);
+    @memcpy(z[0..sql.len], sql);
+    var res: c.duckdb_result = undefined;
+    if (c.duckdb_query(conn, z.ptr, &res) != c.DuckDBSuccess) {
+        c.duckdb_destroy_result(&res);
+        return null;
+    }
+    return res;
+}
+
+fn primaryKey(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8) !?[]const u8 {
+    var res = (try queryRows(a, conn, try std.fmt.allocPrint(a, "SELECT constraint_column_names[1] FROM duckdb_constraints() WHERE table_name = '{s}' AND constraint_type = 'PRIMARY KEY'", .{table}))) orelse return null;
+    defer c.duckdb_destroy_result(&res);
+    if (c.duckdb_row_count(&res) == 0) return null;
+    const v = c.duckdb_value_varchar(&res, 0, 0);
+    defer c.duckdb_free(v);
+    return try a.dupe(u8, std.mem.span(v));
+}
+
+fn lockWrites(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, t: []const u8) !void {
+    var words = std.mem.tokenizeAny(u8, t, " \t\r\n(");
+    const w1 = words.next() orelse return;
+    const table = if (std.ascii.eqlIgnoreCase(w1, "UPDATE"))
+        words.next() orelse return
+    else if (std.ascii.eqlIgnoreCase(w1, "DELETE")) blk: {
+        const w2 = words.next() orelse return;
+        if (!std.ascii.eqlIgnoreCase(w2, "FROM")) return;
+        break :blk words.next() orelse return;
+    } else return;
+    if (!validName(table)) return;
+
+    const pk = primaryKey(a, sess.conn, table) catch return;
+    if (pk == null) {
+        try sess.shared.locks.lock(gpa, sess.txid, try std.fmt.allocPrint(a, "{s}\x1f*", .{table}));
+        return;
+    }
+    var res = (try queryRows(a, sess.conn, try std.fmt.allocPrint(a, "SELECT CAST(\"{s}\" AS VARCHAR) FROM \"{s}\" WHERE {s}", .{ pk.?, table, whereOf(t) }))) orelse return;
+    defer c.duckdb_destroy_result(&res);
+    const n: usize = @intCast(c.duckdb_row_count(&res));
+    for (0..n) |row| {
+        if (c.duckdb_value_is_null(&res, 0, @intCast(row))) continue;
+        const v = c.duckdb_value_varchar(&res, 0, @intCast(row));
+        defer c.duckdb_free(v);
+        try sess.shared.locks.lock(gpa, sess.txid, try std.fmt.allocPrint(a, "{s}\x1f{s}", .{ table, std.mem.span(v) }));
+    }
+    _ = out;
+}
+
 
 fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sql: []const u8, txn_in: u8) !u8 {
     const conn = sess.conn;
@@ -546,6 +608,7 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sq
     }
     if (try sessionCommand(a, out, params, t)) return txn;
     if (try databaseCommand(a, out, sess.shared, t)) return txn;
+    try lockWrites(a, out, sess, t);
 
     const z = try a.allocSentinel(u8, t.len, 0);
     @memcpy(z[0..t.len], t);
@@ -574,7 +637,11 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sq
         if (c.duckdb_execute_prepared(stmt, &res) != c.DuckDBSuccess) {
             const msg = try a.dupe(u8, std.mem.span(c.duckdb_result_error(&res)));
             c.duckdb_destroy_result(&res);
-            try wire.errorResponse(out, gpa, "42000", msg);
+            if (std.mem.indexOf(u8, msg, "Conflict on") != null) {
+                try wire.errorResponse(out, gpa, "40001", "could not serialize access due to concurrent update");
+            } else {
+                try wire.errorResponse(out, gpa, "42000", msg);
+            }
             return failed(txn);
         }
         defer c.duckdb_destroy_result(&res);
@@ -801,6 +868,82 @@ test "a session reaches the database named in its startup message, and an unknow
     try other.writeAll(try Client.frame(aa, 'X', ""));
     try admin.writeAll(try Client.frame(aa, 'X', ""));
     try unknown.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+const LockProbe = struct {
+    port: u16,
+    ok: bool = false,
+    waited_ms: i64 = 0,
+    first_error: [256]u8 = undefined,
+    first_error_len: usize = 0,
+};
+
+fn monotonicMs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
+fn rowUpdater(probe: *LockProbe) void {
+    const a = std.heap.c_allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const link = connectTo(io, probe.port) catch return;
+    _ = loginDb(link, aa, "postgres", "secret") catch return;
+    _ = runSimple(link, aa, "BEGIN ISOLATION LEVEL REPEATABLE READ") catch return;
+    const start = monotonicMs();
+    const msgs = runSimple(link, aa, "UPDATE acc SET bal = 2 WHERE id = 1") catch return;
+    probe.waited_ms = monotonicMs() - start;
+    for (msgs) |m| {
+        if (m.tag == 'E' and probe.first_error_len == 0) {
+            probe.first_error_len = @min(m.body.len, probe.first_error.len);
+            @memcpy(probe.first_error[0..probe.first_error_len], m.body[0..probe.first_error_len]);
+        }
+    }
+    probe.ok = hasTag(msgs, 'E') and probe.first_error_len > 0 and std.mem.indexOf(u8, probe.first_error[0..probe.first_error_len], "40001") != null;
+    _ = runSimple(link, aa, "COMMIT") catch {};
+    link.writeAll(Client.frame(aa, 'X', "") catch return) catch {};
+}
+
+test "an UPDATE waits for the transaction that holds its row, then fails with 40001 under repeatable read" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-locks";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 3) });
+
+    const admin = try connectTo(io, port);
+    _ = try login(admin, aa, "secret");
+    _ = try runSimple(admin, aa, "CREATE TABLE acc(id int PRIMARY KEY, bal int)");
+    _ = try runSimple(admin, aa, "INSERT INTO acc VALUES (1, 100), (2, 100)");
+
+    const holder = try connectTo(io, port);
+    _ = try login(holder, aa, "secret");
+    _ = try runSimple(holder, aa, "BEGIN");
+    _ = try runSimple(holder, aa, "UPDATE acc SET bal = 1 WHERE id = 1");
+
+    var probe = LockProbe{ .port = port };
+    const waiter = try std.Thread.spawn(.{}, rowUpdater, .{&probe});
+    std.Io.sleep(io, .fromMilliseconds(400), .awake) catch {};
+    _ = try runSimple(holder, aa, "COMMIT");
+    waiter.join();
+
+    try std.testing.expect(probe.ok);
+    try std.testing.expect(probe.waited_ms >= 250);
+
+    try holder.writeAll(try Client.frame(aa, 'X', ""));
+    try admin.writeAll(try Client.frame(aa, 'X', ""));
     thread.join();
 }
 
