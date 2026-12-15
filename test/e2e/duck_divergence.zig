@@ -34,6 +34,7 @@ test "divergence: a reader ahead of a new primary's history copies a snapshot in
         p.deinit(failed);
     }
     try p.init_db(conf);
+    try p.useHookExtension();
     try p.start();
     try p.waitListening(try p.mainSock(), 100);
     _ = try p.psql(p.db_name, "CREATE TABLE kv(k bigint PRIMARY KEY, v text)");

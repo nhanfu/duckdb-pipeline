@@ -59,6 +59,24 @@ pub const Cluster = struct {
         Dir.cwd().deleteTree(self.io, self.work) catch {};
     }
 
+    /// Replaces this cluster's extension with a build that has the test hooks (pause files read
+    /// by the replicator). The default build leaves them out, so a test that uses them must call this.
+    pub fn useHookExtension(self: *Cluster) !void {
+        const include_out = try std.process.run(self.gpa, self.io, .{ .argv = &.{ try join(self.gpa, self.pg_bin, "pg_config"), "--includedir-server" } });
+        const include = std.mem.trim(u8, include_out.stdout, " \r\n\t");
+        const hook_dir = try self.path("hook");
+        const build = try std.process.run(self.gpa, self.io, .{
+            .argv = &.{ "zig", "build", "ext", try std.fmt.allocPrint(self.gpa, "-Dpg_include={s}", .{include}), "-Dtest_hooks=true", "--prefix", hook_dir },
+            .stdout_limit = .limited(1 << 20),
+            .stderr_limit = .limited(1 << 20),
+        });
+        try expect(build.term == .exited and build.term.exited == 0, "cannot build the test-hook extension: {s}", .{build.stderr});
+        const hook_lib = try std.fmt.allocPrint(self.gpa, "{s}/lib/libduck" ++ dl_suffix, .{hook_dir});
+        const link = try std.fmt.allocPrint(self.gpa, "{s}/duck" ++ dl_suffix, .{self.extlib});
+        try self.removeFile(link);
+        try Dir.cwd().symLink(self.io, hook_lib, link, .{});
+    }
+
     pub fn path(self: *Cluster, name: []const u8) ![]const u8 {
         return std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ self.work, name });
     }

@@ -66,6 +66,7 @@ test "relay edge: a reader waits for a relay that has not received its snapshot 
         p.deinit(failed);
     }
     try primaryWithKv(&p);
+    try p.useHookExtension();
     _ = try p.query("INSERT INTO kv SELECT range, 'a' || range FROM range(0, 1000)");
     try r.startStandby(&p, "");
     try r.waitListening(try r.mainSock(), 600);
@@ -200,6 +201,7 @@ test "relay edge: a reader logs its wait for a relay once, not on every retry" {
         p.deinit(failed);
     }
     try primaryWithKv(&p);
+    try p.useHookExtension();
     _ = try p.query("INSERT INTO kv SELECT range, 'a' || range FROM range(0, 1000)");
     try r.startStandby(&p, "");
     try r.waitListening(try r.mainSock(), 600);
