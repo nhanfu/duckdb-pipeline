@@ -18,6 +18,7 @@ const dlog = @import("dlog.zig");
 const replog = @import("replog.zig");
 const wlog = @import("wlog.zig");
 const replsrc = @import("replsrc.zig");
+const epochs = @import("epochs.zig");
 const sqlendpoint = @import("sqlendpoint.zig");
 
 const gpa = std.heap.c_allocator;
@@ -191,15 +192,23 @@ pub fn finishPromotion(db_path: []const u8) void {
     replsrc.removeTree(rdir);
 }
 
-/// Adds an epoch the replica crossed to its copy of the primary's history.
+/// The history file of a relay, saved from the in-memory history on each change.
+const HistoryFile = struct {
+    path: []const u8,
+
+    fn save(ctx: *anyopaque, text: []const u8) bool {
+        const f: *const HistoryFile = @ptrCast(@alignCast(ctx));
+        return dlog.writeFileAtomic(f.path, text);
+    }
+};
+
+/// Adds an epoch the replica crossed to its copy of the primary's history. The list and its file
+/// change together under the relay's lock (see epochs.zig).
 fn noteEpoch(db_path: []const u8, epoch: u64, fork: u64) !void {
     const hp = try std.fmt.allocPrint(gpa, "{s}.repl/history", .{db_path});
     defer gpa.free(hp);
-    var h = dlog.History.load(hp);
-    if (h.current() >= epoch) return;
-    try h.items.append(gpa, .{ epoch, fork });
-    if (!h.save(hp)) return error.HistoryWrite;
-    try replsrc.noteRelayEpoch(epoch, fork);
+    var file = HistoryFile{ .path = hp };
+    try epochs.note(replsrc.relayHistoryList(), gpa, gpa, .{ .ctx = &file, .save = HistoryFile.save }, replsrc.relayHistoryMutex(), epoch, fork);
 }
 
 /// Adds the epochs of records that are now on disk to the history. A relay serves its readers

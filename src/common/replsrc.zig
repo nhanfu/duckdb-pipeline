@@ -6,6 +6,7 @@ const std = @import("std");
 const c = @import("c");
 const os = @import("os.zig");
 const dlog = @import("dlog.zig");
+const epochs = @import("epochs.zig");
 const wlog = @import("wlog.zig");
 const replog = @import("replog.zig");
 const dblock = @import("dblock.zig");
@@ -289,10 +290,22 @@ pub fn loadRelayHistory(h: dlog.History) void {
     g_relay_history = h;
 }
 
-pub fn noteRelayEpoch(epoch: u64, fork: u64) !void {
-    _ = c.pthread_mutex_lock(&g_relay_mu);
-    defer _ = c.pthread_mutex_unlock(&g_relay_mu);
-    try g_relay_history.items.append(gpa, .{ epoch, fork });
+/// The relay's history list and its lock, for the code that records epochs (replica.zig).
+pub fn relayHistoryList() *std.ArrayList([2]u64) {
+    return &g_relay_history.items;
+}
+
+pub fn relayHistoryMutex() *anyopaque {
+    return @ptrCast(&g_relay_mu);
+}
+
+/// The current epoch of a source's history, read under the relay's lock when there is one.
+fn historyCurrent(src: Source) u64 {
+    if (src.mu) |mu| _ = c.pthread_mutex_lock(mu);
+    defer if (src.mu) |mu| {
+        _ = c.pthread_mutex_unlock(mu);
+    };
+    return src.history.current();
 }
 
 pub fn source() ?Source {
@@ -354,17 +367,17 @@ fn logRead(fd: c_int, src: Source, payload: []const u8, a: std.mem.Allocator, se
     noteAck(name, flushed, applied);
     var out: std.ArrayList(u8) = .empty;
     out.appendNTimes(a, 0, 9) catch return false;
-    const allowed = blk: {
+    const seen = blk: {
         if (src.mu) |mu| _ = c.pthread_mutex_lock(mu);
         defer if (src.mu) |mu| {
             _ = c.pthread_mutex_unlock(mu);
         };
-        break :blk historyAllows(src.history, epoch, from);
+        break :blk .{ .allowed = historyAllows(src.history, epoch, from), .current = src.history.current() };
     };
-    if (!allowed) {
+    if (!seen.allowed) {
         // A relay that does not know the reader's epoch yet may still get it: wait. Otherwise the
         // reader's records past the fork are not in this history: a new snapshot.
-        if (src.relay and epoch > src.history.current()) return notReceived(fd, &out, log, send);
+        if (src.relay and epoch > seen.current) return notReceived(fd, &out, log, send);
         return needSnapshot(fd, &out, log, send);
     }
     var have = log.flushedPos();
@@ -523,8 +536,9 @@ fn snapshotBeginRelay(fd: c_int, src: Source, a: std.mem.Allocator, send: Send) 
             files.append(a, std.fmt.allocPrint(a, "{s}.wal", .{line}) catch return false) catch return false;
         }
     }
+    const entries = epochs.copy(&src.history.items, a, @ptrCast(src.mu.?)) catch return false;
     var hist: std.ArrayList(u8) = .empty;
-    for (src.history.items.items) |it| {
+    for (entries) |it| {
         if (it[0] > at.epoch) continue;
         hist.print(a, "{d} {d}\n", .{ it[0], it[1] }) catch return false;
     }
@@ -598,8 +612,9 @@ fn status(fd: c_int, src: Source, a: std.mem.Allocator, send: Send) bool {
     const log = src.log;
     var out: std.ArrayList(u8) = .empty;
     const end = log.flushedPos();
+    const cur = historyCurrent(src);
     _ = c.pthread_mutex_lock(&g_rmu);
-    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"last_commit\":{d},\"log_start\":{d},\"log_bytes\":{d},\"sync_replicas\":{d},\"sync_waits\":{d},\"sync_timeouts\":{d},\"max_replicas\":{d},\"replicas\":[", .{ src.history.current(), end, wlog.lastCommit(), log.firstPos(), log.sizeBytes(), replog.settings.sync_replicas, g_sync_waits, g_sync_timeouts, replog.settings.max_replicas }) catch {
+    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"last_commit\":{d},\"log_start\":{d},\"log_bytes\":{d},\"sync_replicas\":{d},\"sync_waits\":{d},\"sync_timeouts\":{d},\"max_replicas\":{d},\"replicas\":[", .{ cur, end, wlog.lastCommit(), log.firstPos(), log.sizeBytes(), replog.settings.sync_replicas, g_sync_waits, g_sync_timeouts, replog.settings.max_replicas }) catch {
         _ = c.pthread_mutex_unlock(&g_rmu);
         return false;
     };
