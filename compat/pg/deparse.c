@@ -31,6 +31,7 @@
  */
 #include "compat.h"
 
+#include <float.h>
 #include <setjmp.h>
 #include <stdarg.h>
 
