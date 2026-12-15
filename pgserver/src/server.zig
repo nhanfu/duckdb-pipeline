@@ -718,6 +718,37 @@ fn extDescribe(a: std.mem.Allocator, sess: *Session, out: *std.ArrayList(u8), tx
     return txn;
 }
 
+const BindError = struct { code: []const u8, msg: []const u8 };
+
+fn bindParams(stmt: c.duckdb_prepared_statement, oids: []const u32, params: []const ?[]const u8) ?BindError {
+    const n: usize = @intCast(c.duckdb_nparams(stmt));
+    if (n > params.len) return .{ .code = "08P01", .msg = "wrong number of parameters" };
+    for (0..n) |i| {
+        const idx: c.idx_t = @intCast(i + 1);
+        const v = params[i] orelse {
+            _ = c.duckdb_bind_null(stmt, idx);
+            continue;
+        };
+        const oid: u32 = if (i < oids.len) oids[i] else 0;
+        switch (oid) {
+            20, 21, 23 => {
+                const x = std.fmt.parseInt(i64, v, 10) catch return .{ .code = "22P02", .msg = "invalid input syntax for an integer" };
+                _ = c.duckdb_bind_int64(stmt, idx, x);
+            },
+            700, 701 => {
+                const x = std.fmt.parseFloat(f64, v) catch return .{ .code = "22P02", .msg = "invalid input syntax for a float" };
+                _ = c.duckdb_bind_double(stmt, idx, x);
+            },
+            16 => {
+                const b = if (std.ascii.eqlIgnoreCase(v, "t") or std.ascii.eqlIgnoreCase(v, "true")) true else if (std.ascii.eqlIgnoreCase(v, "f") or std.ascii.eqlIgnoreCase(v, "false")) false else return .{ .code = "22P02", .msg = "invalid input syntax for type boolean" };
+                _ = c.duckdb_bind_boolean(stmt, idx, b);
+            },
+            else => _ = c.duckdb_bind_varchar_length(stmt, idx, v.ptr, v.len),
+        }
+    }
+    return null;
+}
+
 fn extExecute(a: std.mem.Allocator, sess: *Session, out: *std.ArrayList(u8), txn_in: u8, body: []const u8) !u8 {
     var txn = txn_in;
     var r = Reader{ .b = body };
@@ -732,31 +763,8 @@ fn extExecute(a: std.mem.Allocator, sess: *Session, out: *std.ArrayList(u8), txn
     const perr = try prepareText(a, sess.conn, portal.sql, &stmt);
     if (perr.len > 0) return extFail(sess, out, txn, "42000", perr);
 
-    const n: usize = @intCast(c.duckdb_nparams(stmt));
-    if (n != portal.params.len) return extFail(sess, out, txn, "08P01", "wrong number of parameters");
-    for (0..n) |i| {
-        const idx: c.idx_t = @intCast(i + 1);
-        const v = portal.params[i] orelse {
-            _ = c.duckdb_bind_null(stmt, idx);
-            continue;
-        };
-        const oid: u32 = if (i < portal.oids.len) portal.oids[i] else 0;
-        switch (oid) {
-            20, 21, 23 => {
-                const x = std.fmt.parseInt(i64, v, 10) catch return extFail(sess, out, txn, "22P02", "invalid input syntax for an integer");
-                _ = c.duckdb_bind_int64(stmt, idx, x);
-            },
-            700, 701 => {
-                const x = std.fmt.parseFloat(f64, v) catch return extFail(sess, out, txn, "22P02", "invalid input syntax for a float");
-                _ = c.duckdb_bind_double(stmt, idx, x);
-            },
-            16 => {
-                const b = if (std.ascii.eqlIgnoreCase(v, "t") or std.ascii.eqlIgnoreCase(v, "true")) true else if (std.ascii.eqlIgnoreCase(v, "f") or std.ascii.eqlIgnoreCase(v, "false")) false else return extFail(sess, out, txn, "22P02", "invalid input syntax for type boolean");
-                _ = c.duckdb_bind_boolean(stmt, idx, b);
-            },
-            else => _ = c.duckdb_bind_varchar_length(stmt, idx, v.ptr, v.len),
-        }
-    }
+    if (c.duckdb_nparams(stmt) != portal.params.len) return extFail(sess, out, txn, "08P01", "wrong number of parameters");
+    if (bindParams(stmt, portal.oids, portal.params)) |e| return extFail(sess, out, txn, e.code, e.msg);
 
     if (txn == 'E' and tag == .end) {
         var res: c.duckdb_result = undefined;
@@ -765,7 +773,7 @@ fn extExecute(a: std.mem.Allocator, sess: *Session, out: *std.ArrayList(u8), txn
         try wire.commandComplete(out, gpa, "ROLLBACK");
         return 'I';
     }
-    try lockWrites(a, out, sess, portal.sql);
+    try lockWrites(a, sess, portal.sql, portal.oids, portal.params);
     const kind = c.duckdb_prepared_statement_type(stmt);
     var res: c.duckdb_result = undefined;
     if (c.duckdb_execute_prepared(stmt, &res) != c.DuckDBSuccess) {
@@ -847,8 +855,7 @@ fn primaryKey(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8
     return try a.dupe(u8, std.mem.span(v));
 }
 
-fn lockWrites(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, t: []const u8) !void {
-    if (std.mem.indexOfScalar(u8, t, '$') != null) return;
+fn lockWrites(a: std.mem.Allocator, sess: *Session, t: []const u8, oids: []const u32, params: []const ?[]const u8) !void {
     var words = std.mem.tokenizeAny(u8, t, " \t\r\n(");
     const w1 = words.next() orelse return;
     const table = if (std.ascii.eqlIgnoreCase(w1, "UPDATE"))
@@ -865,7 +872,16 @@ fn lockWrites(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, t: 
         try sess.shared.locks.lock(gpa, sess.txid, try std.fmt.allocPrint(a, "{s}\x1f*", .{table}));
         return;
     }
-    var res = (try queryRows(a, sess.conn, try std.fmt.allocPrint(a, "SELECT CAST(\"{s}\" AS VARCHAR) FROM \"{s}\" WHERE {s}", .{ pk.?, table, whereOf(t) }))) orelse return;
+    const probe_sql = try std.fmt.allocPrint(a, "SELECT CAST(\"{s}\" AS VARCHAR) FROM \"{s}\" WHERE {s}", .{ pk.?, table, whereOf(t) });
+    var stmt: c.duckdb_prepared_statement = null;
+    defer c.duckdb_destroy_prepare(&stmt);
+    if ((try prepareText(a, sess.conn, probe_sql, &stmt)).len > 0) return;
+    if (bindParams(stmt, oids, params) != null) return;
+    var res: c.duckdb_result = undefined;
+    if (c.duckdb_execute_prepared(stmt, &res) != c.DuckDBSuccess) {
+        c.duckdb_destroy_result(&res);
+        return;
+    }
     defer c.duckdb_destroy_result(&res);
     const n: usize = @intCast(c.duckdb_row_count(&res));
     for (0..n) |row| {
@@ -874,7 +890,6 @@ fn lockWrites(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, t: 
         defer c.duckdb_free(v);
         try sess.shared.locks.lock(gpa, sess.txid, try std.fmt.allocPrint(a, "{s}\x1f{s}", .{ table, std.mem.span(v) }));
     }
-    _ = out;
 }
 
 
@@ -909,7 +924,7 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sq
     }
     if (try sessionCommand(a, out, params, t)) return txn;
     if (try databaseCommand(a, out, sess.shared, t)) return txn;
-    try lockWrites(a, out, sess, t);
+    try lockWrites(a, sess, t, &.{}, &.{});
 
     const z = try a.allocSentinel(u8, t.len, 0);
     @memcpy(z[0..t.len], t);
@@ -1382,6 +1397,108 @@ test "extended query: after an error, the messages are skipped until Sync" {
     try std.testing.expect(showed(try runSimple(link, aa, "SELECT 5"), "5"));
 
     try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+fn extendedExec(link: tls.Link, a: std.mem.Allocator, sql: []const u8, params: []const []const u8) ![]Msg {
+    var body: std.ArrayList(u8) = .empty;
+    try cstr(a, &body, "");
+    try cstr(a, &body, sql);
+    try be16(a, &body, 0);
+    try sendMsg(link, a, 'P', body.items);
+
+    body.clearRetainingCapacity();
+    try cstr(a, &body, "");
+    try cstr(a, &body, "");
+    try be16(a, &body, 0);
+    try be16(a, &body, @intCast(params.len));
+    for (params) |v| {
+        try be32(a, &body, @intCast(v.len));
+        try body.appendSlice(a, v);
+    }
+    try be16(a, &body, 0);
+    try sendMsg(link, a, 'B', body.items);
+
+    body.clearRetainingCapacity();
+    try cstr(a, &body, "");
+    try be32(a, &body, 0);
+    try sendMsg(link, a, 'E', body.items);
+    try sendMsg(link, a, 'S', "");
+    return tagsUntilReady(link, a);
+}
+
+const ParamProbe = struct {
+    port: u16,
+    waited_ms: i64 = 0,
+    ok: bool = false,
+    error_code: [8]u8 = undefined,
+    error_len: usize = 0,
+};
+
+fn parameterUpdater(probe: *ParamProbe) void {
+    const a = std.heap.c_allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const link = connectTo(std.testing.io, probe.port) catch return;
+    _ = loginDb(link, aa, "postgres", "secret") catch return;
+    _ = runSimple(link, aa, "BEGIN ISOLATION LEVEL REPEATABLE READ") catch return;
+    const start = monotonicMs();
+    const msgs = extendedExec(link, aa, "UPDATE acc SET bal = $2 WHERE id = $1", &.{ "1", "2" }) catch return;
+    probe.waited_ms = monotonicMs() - start;
+    for (msgs) |m| {
+        if (m.tag == 'E' and m.body.len >= 6) {
+            var i: usize = 0;
+            while (i + 1 < m.body.len) : (i += 1) {
+                if (m.body[i] == 'C' and probe.error_len == 0) {
+                    probe.error_len = @min(5, m.body.len - i - 1);
+                    @memcpy(probe.error_code[0..probe.error_len], m.body[i + 1 .. i + 1 + probe.error_len]);
+                    break;
+                }
+            }
+        }
+    }
+    probe.ok = std.mem.eql(u8, probe.error_code[0..probe.error_len], "40001");
+    _ = runSimple(link, aa, "ROLLBACK") catch {};
+    link.writeAll(Client.frame(aa, 'X', "") catch return) catch {};
+}
+
+test "an UPDATE with $n parameters waits for the row another transaction holds" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-param-locks";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 3) });
+
+    const admin = try connectTo(io, port);
+    _ = try login(admin, aa, "secret");
+    _ = try runSimple(admin, aa, "CREATE TABLE acc(id int PRIMARY KEY, bal int)");
+    _ = try runSimple(admin, aa, "INSERT INTO acc VALUES (1, 100), (2, 100)");
+
+    const holder = try connectTo(io, port);
+    _ = try login(holder, aa, "secret");
+    _ = try runSimple(holder, aa, "BEGIN");
+    _ = try runSimple(holder, aa, "UPDATE acc SET bal = 1 WHERE id = 1");
+
+    var probe = ParamProbe{ .port = port };
+    const waiter = try std.Thread.spawn(.{}, parameterUpdater, .{&probe});
+    std.Io.sleep(io, .fromMilliseconds(400), .awake) catch {};
+    _ = try runSimple(holder, aa, "COMMIT");
+    waiter.join();
+
+    try std.testing.expect(probe.ok);
+    try std.testing.expect(probe.waited_ms >= 250);
+
+    try holder.writeAll(try Client.frame(aa, 'X', ""));
+    try admin.writeAll(try Client.frame(aa, 'X', ""));
     thread.join();
 }
 
