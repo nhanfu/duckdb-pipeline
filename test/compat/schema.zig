@@ -172,3 +172,55 @@ test "after a restart, the first DDL repairs tables that DuckDB lost or kept, an
 
     failed = false;
 }
+
+const using_sql =
+    \\CREATE TABLE u(id int PRIMARY KEY, x int, s text, n numeric(10,2));
+    \\INSERT INTO u VALUES (1, 5, '10', 1.25), (2, -3, 'abc', NULL), (3, NULL, ' 7 ', 2.5);
+    \\ALTER TABLE u ALTER COLUMN x TYPE bigint USING x * 10;
+    \\ALTER TABLE u ALTER COLUMN s TYPE int USING CASE WHEN s ~ '^ *[0-9]+ *$' THEN trim(s)::int ELSE length(s) END;
+    \\ALTER TABLE u ALTER COLUMN n TYPE text USING to_char(n, 'FM990.00') || '!', ALTER COLUMN id TYPE bigint USING id + 100;
+    \\SELECT * FROM u ORDER BY id;
+    \\BEGIN;
+    \\UPDATE u SET x = 0 WHERE id = 101;
+    \\ALTER TABLE u ALTER COLUMN x TYPE int USING x - 1;
+    \\COMMIT;
+    \\ALTER TABLE u ALTER COLUMN x TYPE int USING x * 2;
+    \\SELECT * FROM u ORDER BY id;
+    \\DO $$ BEGIN ALTER TABLE u ALTER COLUMN s TYPE bigint USING s + 1; DELETE FROM u WHERE id = 102; END $$;
+    \\SELECT * FROM u ORDER BY id;
+    \\ALTER TABLE u ALTER COLUMN s TYPE int USING s / 0;
+    \\BEGIN;
+    \\SAVEPOINT a;
+    \\ALTER TABLE u ALTER COLUMN x TYPE text USING 'gone';
+    \\ROLLBACK TO a;
+    \\ALTER TABLE u ALTER COLUMN n TYPE varchar(3) USING left(n, 3);
+    \\COMMIT;
+    \\SELECT * FROM u ORDER BY id;
+    \\
+;
+
+test "ALTER COLUMN ... TYPE ... USING gives the rows the values of the expression, as in Postgres" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try cl.Cluster.init(a, std.testing.io, "compat_alter_using");
+    var failed = true;
+    defer c.deinit(failed);
+    try c.linkCompat();
+    try c.init_db(try h.compatConf(a, "odoo_like"));
+    try c.start();
+    for ([_][]const u8{ "odoo_like", "plain_pg" }) |name|
+        _ = try c.psql("postgres", try std.fmt.allocPrint(a, "CREATE DATABASE {s} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C.utf8'", .{name}));
+    const sql = try c.writeWork("using.sql", using_sql);
+    const script = try c.writeWork("using.sh", try std.fmt.allocPrint(a,
+        \\"{s}/psql" -X -h '{s}' -p {d} -U '{s}' -d "$1" -f '{s}' 2>&1 | sed 's/^psql:[^ ]*: //'
+        \\
+    , .{ c.pg_bin, c.sock, c.pg_port, c.user, sql }));
+    const want = try c.runOut(&.{ "bash", script, "plain_pg" });
+    const got = try c.runOut(&.{ "bash", script, "odoo_like" });
+    try cl.expect(std.mem.indexOf(u8, want, "|  50 |") != null, "Postgres did not compute the USING values:\n{s}", .{want});
+    try cl.expect(std.mem.eql(u8, want, got), "output differs\n--- Postgres\n{s}\n--- compat\n{s}", .{ want, got });
+    const left = try h.duckValue(&c, "odoo_like", "SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE '%using%'");
+    try cl.expect(std.mem.eql(u8, std.mem.trim(u8, left, " \n"), "0"), "tables of USING values left in DuckDB: {s}", .{left});
+    failed = false;
+}

@@ -36,6 +36,14 @@
 #include "compat.h"
 
 #include "access/htup_details.h"
+#include "executor/executor.h"
+#include "nodes/nodeFuncs.h"
+#include "parser/parse_coerce.h"
+#include "parser/parse_collate.h"
+#include "parser/parse_expr.h"
+#include "parser/parse_relation.h"
+#include "parser/parse_type.h"
+#include "utils/lsyscache.h"
 #include "access/tupdesc_details.h"
 #include "access/genam.h"
 #include "access/heapam.h"
@@ -106,6 +114,20 @@ static void ensure_duck_txn(void);
 static bool duck_broken = false;		/* a statement failed in the DuckDB transaction */
 static bool duck_unusable = false;		/* a replay did not finish */
 static int	utility_depth = 0;
+
+/*
+ * A column that ALTER TABLE ... ALTER COLUMN ... TYPE ... USING changes: Postgres computed its
+ * new values from the old rows before the ALTER, into the DuckDB table "r<relid>_using<attnum>"
+ * (rid, v), which the rebuild of the table reads (see prepare_using and alter_table).
+ */
+typedef struct UsingCol
+{
+	Oid			relid;
+	int			attnum;
+	int			depth;			/* utility_depth of the ALTER TABLE */
+} UsingCol;
+
+static List *using_cols = NIL;			/* in TopTransactionContext */
 static List *pending = NIL;				/* relids noted since the last reconcile */
 static List *touched = NIL;				/* relids reconciled in this transaction */
 static List *written = NIL;				/* relids whose rows this transaction changed */
@@ -730,6 +752,215 @@ meta_col(List *meta, int attnum)
 	return NULL;
 }
 
+static UsingCol *
+using_col(Oid relid, int attnum)
+{
+	ListCell   *lc;
+
+	foreach(lc, using_cols)
+	{
+		UsingCol   *u = lfirst(lc);
+
+		if (u->relid == relid && u->attnum == attnum)
+			return u;
+	}
+	return NULL;
+}
+
+static bool
+has_using(Oid relid)
+{
+	ListCell   *lc;
+
+	foreach(lc, using_cols)
+		if (((UsingCol *) lfirst(lc))->relid == relid)
+			return true;
+	return false;
+}
+
+/* Drops the tables of the USING values of `relid`, which its rebuild has read. */
+static void
+drop_using(Oid relid)
+{
+	List	   *keep = NIL;
+	ListCell   *lc;
+	MemoryContext old;
+
+	old = MemoryContextSwitchTo(TopTransactionContext);
+	foreach(lc, using_cols)
+	{
+		UsingCol   *u = lfirst(lc);
+
+		if (u->relid == relid)
+			run("DROP TABLE \"r%u_using%d\"", u->relid, u->attnum);
+		else
+			keep = lappend(keep, u);
+	}
+	using_cols = keep;
+	MemoryContextSwitchTo(old);
+}
+
+/*
+ * Before ALTER TABLE ... ALTER COLUMN ... TYPE ... USING on a compat table: Postgres would
+ * compute the new values from each old row while rewriting the heap, which holds no rows here.
+ * So the expression is computed here, by Postgres, over the rows in DuckDB (read on a fresh
+ * snapshot, holding the ALTER's lock), and kept by rowid for the rebuild of the table.
+ */
+static void
+prepare_using(AlterTableStmt *stmt)
+{
+	ParseState *pstate;
+	ParseNamespaceItem *nsitem;
+	Relation	rel;
+	TupleDesc	desc;
+	List	   *attnums = NIL;
+	List	   *exprs = NIL;
+	List	   *types = NIL;
+	List	   *typmods = NIL;
+	List	   *states = NIL;
+	DuckpgReader reader;
+	DuckpgResult *r;
+	EState	   *estate;
+	ExprContext *econtext;
+	TupleTableSlot *slot;
+	StringInfoData *bufs;
+	int			nrows = 0;
+	Oid			relid;
+	bool		any = false;
+	ListCell   *lc,
+			   *lc2,
+			   *lc3,
+			   *lc4,
+			   *lc5;
+	int			k;
+
+	if (stmt->objtype != OBJECT_TABLE)
+		return;
+	foreach(lc, stmt->cmds)
+	{
+		AlterTableCmd *cmd = lfirst(lc);
+
+		if (cmd->subtype == AT_AlterColumnType && cmd->def != NULL && IsA(cmd->def, ColumnDef) &&
+			((ColumnDef *) cmd->def)->raw_default != NULL)
+			any = true;
+	}
+	if (!any)
+		return;
+	relid = RangeVarGetRelid(stmt->relation, AccessExclusiveLock, stmt->missing_ok);
+	if (!OidIsValid(relid) || !duckpg_is_compat_relation(relid))
+		return;
+	duckpg_fresh_snapshot();
+
+	rel = relation_open(relid, NoLock);
+	desc = RelationGetDescr(rel);
+	pstate = make_parsestate(NULL);
+	nsitem = addRangeTableEntryForRelation(pstate, rel, AccessShareLock, NULL, false, true);
+	addNSItemToQuery(pstate, nsitem, false, true, true);
+	foreach(lc, stmt->cmds)
+	{
+		AlterTableCmd *cmd = lfirst(lc);
+		ColumnDef  *def;
+		AttrNumber	attnum;
+		Oid			type;
+		int32		typmod;
+		Node	   *expr;
+
+		if (cmd->subtype != AT_AlterColumnType || cmd->def == NULL || !IsA(cmd->def, ColumnDef) ||
+			((ColumnDef *) cmd->def)->raw_default == NULL)
+			continue;
+		def = (ColumnDef *) cmd->def;
+		attnum = get_attnum(relid, cmd->name);
+		/* What Postgres refuses, it refuses with its own message in the ALTER itself. */
+		if (attnum <= 0 || using_col(relid, attnum) != NULL)
+			continue;
+		typenameTypeIdAndMod(pstate, def->typeName, &type, &typmod);
+		expr = transformExpr(pstate, copyObject(def->raw_default), EXPR_KIND_ALTER_COL_TRANSFORM);
+		assign_expr_collations(pstate, expr);
+		expr = coerce_to_target_type(pstate, expr, exprType(expr), type, typmod,
+									 COERCION_ASSIGNMENT, COERCE_IMPLICIT_CAST, -1);
+		if (expr == NULL)
+			continue;
+		attnums = lappend_int(attnums, attnum);
+		exprs = lappend(exprs, expr);
+		types = lappend_oid(types, type);
+		typmods = lappend_int(typmods, typmod);
+	}
+	if (attnums == NIL)
+	{
+		free_parsestate(pstate);
+		relation_close(rel, NoLock);
+		return;
+	}
+
+	estate = CreateExecutorState();
+	econtext = GetPerTupleExprContext(estate);
+	slot = MakeSingleTupleTableSlot(desc, &TTSOpsVirtual);
+	econtext->ecxt_scantuple = slot;
+	foreach(lc, exprs)
+		states = lappend(states, ExecPrepareExpr((Expr *) lfirst(lc), estate));
+	bufs = palloc0(sizeof(StringInfoData) * list_length(attnums));
+	k = 0;
+	forboth(lc, attnums, lc2, types)
+	{
+		run("CREATE TABLE \"r%u_using%d\" (rid BIGINT, v %s)", relid, lfirst_int(lc),
+			duck_type(lfirst_oid(lc2), list_nth_int(typmods, k)));
+		initStringInfo(&bufs[k]);
+		k++;
+	}
+
+	duckpg_reader_init(&reader, desc, NIL, true);
+	r = duckpg_conn_exec(&conn, psprintf("SELECT %s FROM \"r%u\"", reader.select_list, relid));
+	foreach(lc, r->rows)
+	{
+		int64		rowid;
+
+		ExecClearTuple(slot);
+		duckpg_reader_values(&reader, lfirst(lc), slot->tts_values, slot->tts_isnull, desc->natts, &rowid);
+		ExecStoreVirtualTuple(slot);
+		k = 0;
+		forfour(lc2, attnums, lc3, states, lc4, types, lc5, typmods)
+		{
+			FormData_pg_attribute att = *TupleDescAttr(desc, lfirst_int(lc2) - 1);
+			bool		isnull;
+			Datum		v = ExecEvalExprSwitchContext(lfirst(lc3), econtext, &isnull);
+
+			att.atttypid = lfirst_oid(lc4);
+			att.atttypmod = lfirst_int(lc5);
+			appendStringInfo(&bufs[k], "%s(" INT64_FORMAT ", %s)", bufs[k].len ? ", " : "",
+							 rowid, duckpg_value_sql(&att, v, isnull));
+			k++;
+		}
+		ResetExprContext(econtext);
+		if (++nrows % 500 == 0 || lnext(r->rows, lc) == NULL)
+		{
+			k = 0;
+			foreach(lc2, attnums)
+			{
+				if (bufs[k].len > 0)
+					run("INSERT INTO \"r%u_using%d\" VALUES %s", relid, lfirst_int(lc2), bufs[k].data);
+				resetStringInfo(&bufs[k]);
+				k++;
+			}
+		}
+	}
+	ExecDropSingleTupleTableSlot(slot);
+	FreeExecutorState(estate);
+	free_parsestate(pstate);
+	relation_close(rel, NoLock);
+
+	foreach(lc, attnums)
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+		UsingCol   *u = palloc(sizeof(UsingCol));
+
+		u->relid = relid;
+		u->attnum = lfirst_int(lc);
+		u->depth = utility_depth;
+		using_cols = lappend(using_cols, u);
+		MemoryContextSwitchTo(old);
+	}
+}
+
 /*
  * Gives the DuckDB table of `rel` the columns it has in Postgres now, keeping its rows.
  *
@@ -772,6 +1003,8 @@ alter_table(Oid relid, Relation rel, List *meta, bool marker)
 			(m->attnum > desc->natts || TupleDescAttr(desc, m->attnum - 1)->attisdropped))
 			changed = true;
 	}
+	if (has_using(relid))
+		changed = true;
 	if (!changed)
 		return;
 
@@ -779,14 +1012,16 @@ alter_table(Oid relid, Relation rel, List *meta, bool marker)
 	 * Postgres changes the table holding ACCESS EXCLUSIVE, so it changes every row committed
 	 * before it got the lock. The DuckDB transaction may have started before some of them
 	 * committed: start it again on what is committed now, so they are changed (and kept) too.
+	 * prepare_using already did, and read the rowids the rebuild matches on: not again.
 	 */
-	duckpg_fresh_snapshot();
+	if (!has_using(relid))
+		duckpg_fresh_snapshot();
 
 	/*
 	 * DuckDB fills a new column's default by writing every row, unless the default is a plain
 	 * constant, so a column that gives the rows a value counts as a write too.
 	 */
-	rebuild = list_member_oid(written, relid);
+	rebuild = list_member_oid(written, relid) || has_using(relid);
 	foreach(lc, added)
 		if (!rebuild && missing_value(rel, lfirst(lc)) != NULL)
 		{
@@ -820,7 +1055,9 @@ alter_table(Oid relid, Relation rel, List *meta, bool marker)
 			if (a->attisdropped)
 				continue;
 			t = duck_type(a->atttypid, a->atttypmod);
-			if (meta_col(meta, a->attnum) == NULL)
+			if (using_col(relid, a->attnum) != NULL)
+				v = psprintf("(SELECT u.v FROM \"r%u_using%d\" u WHERE u.rid = src.rowid)", relid, a->attnum);
+			else if (meta_col(meta, a->attnum) == NULL)
 				v = missing_value(rel, a) ? missing_value(rel, a) : "NULL";
 			else if (strcmp(t, meta_col(meta, a->attnum)->type) != 0)
 				v = psprintf("CAST(\"a%d\" AS %s)", a->attnum, t);
@@ -831,9 +1068,10 @@ alter_table(Oid relid, Relation rel, List *meta, bool marker)
 			first = false;
 		}
 		run("%s)", create.data);
-		run("INSERT INTO \"r%u_rebuild\" SELECT %s FROM \"r%u\"", relid, select.data, relid);
+		run("INSERT INTO \"r%u_rebuild\" SELECT %s FROM \"r%u\" src", relid, select.data, relid);
 		run("DROP TABLE \"r%u\"", relid);
 		run("ALTER TABLE \"r%u_rebuild\" RENAME TO \"r%u\"", relid, relid);
+		drop_using(relid);
 		duckpg_note_write(relid);
 	}
 	else
@@ -1115,6 +1353,7 @@ reset_txn_state(void)
 	touched = NIL;
 	written = NIL;
 	partition_cmds = NIL;
+	using_cols = NIL;
 	resync_needed = false;
 	duck_dirty = false;
 	snapshot_stale = false;
@@ -1249,12 +1488,24 @@ duckpg_schema_before_utility(Node *parsetree)
 				MemoryContextSwitchTo(old);
 			}
 		}
+		prepare_using((AlterTableStmt *) parsetree);
 	}
 }
 
 void
 duckpg_schema_utility_failed(void)
 {
+	List	   *keep = NIL;
+	ListCell   *lc;
+	MemoryContext old;
+
+	/* The DuckDB tables of a failed ALTER's USING values go with the (sub)transaction. */
+	old = MemoryContextSwitchTo(TopTransactionContext);
+	foreach(lc, using_cols)
+		if (((UsingCol *) lfirst(lc))->depth < utility_depth)
+			keep = lappend(keep, lfirst(lc));
+	using_cols = keep;
+	MemoryContextSwitchTo(old);
 	if (utility_depth > 0)
 		utility_depth--;
 	partition_cmds = NIL;
@@ -1281,6 +1532,30 @@ duckpg_schema_after_utility(void)
 
 				pending = list_append_unique_oid(pending, relid);
 				MemoryContextSwitchTo(old);
+			}
+		}
+	}
+	/*
+	 * An ALTER with USING values gives DuckDB the new shape at once, even inside a function:
+	 * the values are kept by rowid, which a later statement could change.
+	 */
+	if (using_cols != NIL && IsTransactionState())
+	{
+		List	   *now = NIL;
+		ListCell   *lc;
+
+		foreach(lc, using_cols)
+			if (((UsingCol *) lfirst(lc))->depth > utility_depth)
+				now = list_append_unique_oid(now, ((UsingCol *) lfirst(lc))->relid);
+		if (now != NIL)
+		{
+			CommandCounterIncrement();
+			foreach(lc, now)
+			{
+				reconcile_relid(lfirst_oid(lc), false);
+				/* A table that is no compat table any more did not read them. */
+				if (has_using(lfirst_oid(lc)))
+					drop_using(lfirst_oid(lc));
 			}
 		}
 	}
