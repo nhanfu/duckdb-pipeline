@@ -36,6 +36,8 @@ pub const Options = extern struct {
     dbname: [*:0]const u8,
     primary_conninfo: [*:0]const u8,
     sync_timeout_ms: i32,
+    /// duckpg.sync_replicas after the last configuration reload.
+    sync_replicas_now: *const fn () callconv(.c) c_int,
 };
 
 var g_should_stop: ?*const fn () callconv(.c) c_int = null;
@@ -83,6 +85,10 @@ pub export fn duckpg_worker_run(o: *const Options) c_int {
         replog.settings.primary_conninfo = std.mem.span(o.primary_conninfo);
         replog.settings.sync_replicas = @intCast(@max(o.sync_replicas, 0));
         replog.settings.sync_timeout_ms = @intCast(@max(o.sync_timeout_ms, 0));
+        // Commits wait for their standbys as Postgres's synchronous_standby_names does.
+        replog.settings.sync_strict = true;
+        replog.sync_replicas_now = o.sync_replicas_now;
+        replog.should_stop = o.should_stop;
         replog.in_recovery = o.in_recovery;
         dblock.init();
     }

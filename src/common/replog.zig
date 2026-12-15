@@ -12,8 +12,13 @@ pub const Settings = struct {
     lock_timeout_ms: u32 = 60_000,
     /// Replicas that must have a commit in their own log before the commit is answered.
     sync_replicas: u32 = 1,
-    /// How long a commit waits for those replicas before it answers with a warning.
+    /// How long a commit waits for those replicas before it answers with a warning
+    /// (0: no limit).
     sync_timeout_ms: u32 = 10_000,
+    /// Wait like Postgres's synchronous_standby_names: a commit waits for `sync_replicas`
+    /// replicas whether or not they are connected, until they confirm it, the number is
+    /// lowered (`sync_replicas_now`) or the server stops. Off: only live replicas count.
+    sync_strict: bool = false,
     /// This server is a hot standby: the worker replays the primary's log instead of streaming.
     standby: bool = false,
     /// libpq connection string to the primary (standby only).
@@ -26,6 +31,22 @@ pub var settings: Settings = .{};
 
 /// Set by the extension: 1 while the server is a hot standby, 0 once it is promoted.
 pub var in_recovery: ?*const fn () callconv(.c) c_int = null;
+
+/// Set by the extension: the current duckpg.sync_replicas (it changes on a configuration
+/// reload), and whether the server is stopping.
+pub var sync_replicas_now: ?*const fn () callconv(.c) c_int = null;
+pub var should_stop: ?*const fn () callconv(.c) c_int = null;
+
+/// Replicas a commit waits for now.
+pub fn syncWant() u32 {
+    const f = sync_replicas_now orelse return settings.sync_replicas;
+    return @intCast(@max(f(), 0));
+}
+
+pub fn stopping() bool {
+    const f = should_stop orelse return false;
+    return f() != 0;
+}
 
 pub const Class = enum { read, write, begin, commit, rollback };
 

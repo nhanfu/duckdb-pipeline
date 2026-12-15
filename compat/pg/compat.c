@@ -89,6 +89,7 @@ typedef struct DuckpgWorkerOptions
 	const char *dbname;
 	const char *primary_conninfo;
 	int32		sync_timeout_ms;
+	int			(*sync_replicas_now) (void);	/* duckpg.sync_replicas after the last reload */
 } DuckpgWorkerOptions;
 
 extern int	duckpg_worker_run(const DuckpgWorkerOptions *opts);
@@ -98,8 +99,8 @@ static char *duckpg_data_dir_setting = NULL;
 static char *duckpg_memory_limit = NULL;
 static bool duckpg_log = false;
 static char *duckpg_primary_conninfo = NULL;
-static int	duckpg_sync_replicas = 1;
-static int	duckpg_sync_timeout = 10000;
+static int	duckpg_sync_replicas = 0;
+static int	duckpg_sync_timeout = 0;
 
 /* Seconds a database's worker waits after a failed start before the launcher tries again. */
 #define DUCKPG_RETRY_SECONDS 5
@@ -118,6 +119,8 @@ typedef struct DuckpgShared
 {
 	LWLock	   *lock;
 	pid_t		launcher_pid;
+	/* duckpg.sync_replicas as the launcher last read it; workers ignore SIGHUP */
+	pg_atomic_uint32 sync_replicas;
 	int			nslots;
 	DuckpgSlot	slots[FLEXIBLE_ARRAY_MEMBER];
 } DuckpgShared;
@@ -264,6 +267,7 @@ duckpg_shmem_startup(void)
 		memset(duckpg_shared, 0, duckpg_shmem_size());
 		duckpg_shared->lock = &(GetNamedLWLockTranche("duckpg"))->lock;
 		duckpg_shared->nslots = max_worker_processes;
+		pg_atomic_init_u32(&duckpg_shared->sync_replicas, (uint32) duckpg_sync_replicas);
 	}
 	LWLockRelease(AddinShmemInitLock);
 }
@@ -329,6 +333,13 @@ static int
 duckpg_should_stop(void)
 {
 	return duckpg_stop || !PostmasterIsAlive();
+}
+
+/* Read from the endpoint's threads while a commit waits for its standbys. */
+static int
+duckpg_sync_replicas_now(void)
+{
+	return (int) pg_atomic_read_u32(&duckpg_shared->sync_replicas);
 }
 
 static int
@@ -424,6 +435,7 @@ duckpg_worker_main(Datum arg)
 		o.dbname = MyBgworkerEntry->bgw_extra;
 		o.primary_conninfo = duckpg_primary_conninfo ? duckpg_primary_conninfo : "";
 		o.sync_timeout_ms = duckpg_sync_timeout;
+		o.sync_replicas_now = duckpg_sync_replicas_now;
 		if (o.standby && !duckpg_follows_primary())
 		{
 			/* The launcher starts none in recovery then; one started before is not needed. */
@@ -672,6 +684,7 @@ duckpg_launcher_main(Datum arg)
 	LWLockAcquire(duckpg_shared->lock, LW_EXCLUSIVE);
 	duckpg_shared->launcher_pid = MyProcPid;
 	LWLockRelease(duckpg_shared->lock);
+	pg_atomic_write_u32(&duckpg_shared->sync_replicas, (uint32) duckpg_sync_replicas);
 
 	(void) duckpg_mkdir(duckpg_data_dir());
 	ctx = AllocSetContextCreate(TopMemoryContext, "duckpg launcher", ALLOCSET_DEFAULT_SIZES);
@@ -682,6 +695,7 @@ duckpg_launcher_main(Datum arg)
 		{
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
+			pg_atomic_write_u32(&duckpg_shared->sync_replicas, (uint32) duckpg_sync_replicas);
 		}
 		duckpg_launcher_scan(ctx, first);
 		first = false;
@@ -984,11 +998,11 @@ _PG_init(void)
 							   "On a hot standby: libpq connection string to the primary (its postgres database is used), from which the DuckDB files are copied and followed",
 							   NULL, &duckpg_primary_conninfo, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
 	DefineCustomIntVariable("duckpg.sync_replicas",
-							"Standbys that must have a DuckDB commit in their own log before the commit is answered",
-							NULL, &duckpg_sync_replicas, 1, 0, 16, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+							"Standbys that must have a DuckDB commit in their own log before the commit is answered; like synchronous_standby_names, a commit waits for them until they do, or this is lowered and the configuration reloaded",
+							NULL, &duckpg_sync_replicas, 0, 0, 16, PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("duckpg.sync_timeout",
-							"Milliseconds a DuckDB commit waits for duckpg.sync_replicas standbys",
-							NULL, &duckpg_sync_timeout, 10000, 0, INT_MAX, PGC_POSTMASTER, GUC_UNIT_MS, NULL, NULL, NULL);
+							"Milliseconds a DuckDB commit waits for duckpg.sync_replicas standbys before it answers with a warning (0: it waits until they confirm it, as Postgres does)",
+							NULL, &duckpg_sync_timeout, 0, 0, INT_MAX, PGC_POSTMASTER, GUC_UNIT_MS, NULL, NULL, NULL);
 	duckpg_query_init();
 	MarkGUCPrefixReserved("duckpg");
 

@@ -851,9 +851,10 @@ fn commitLogged(sess: *Session, payload: []const u8, a: std.mem.Allocator) ?Capt
         wlog.noteCommit(end);
         // The next transaction may already run; this one answers once enough replicas have
         // its commit on disk (duck.sync_replicas), or after duck.sync_timeout.
-        if (replog.settings.sync_replicas > 0) {
+        const want = replog.syncWant();
+        if (want > 0) {
             log.sync() catch return null;
-            replsrc.waitReplicas(end, replog.settings.sync_replicas, replog.settings.sync_timeout_ms);
+            if (!replsrc.waitReplicas(end, want, replog.settings.sync_timeout_ms)) return null;
         }
     }
     return cap;
@@ -1135,9 +1136,10 @@ fn commitForms(fd: c_int, sess: *Session, a: std.mem.Allocator) bool {
     wlog.unlockWrites(sess.id);
     if (!cap.err) {
         wlog.noteCommit(end);
-        if (replog.settings.sync_replicas > 0) {
+        const want = replog.syncWant();
+        if (want > 0) {
             log.sync() catch return false;
-            replsrc.waitReplicas(end, replog.settings.sync_replicas, replog.settings.sync_timeout_ms);
+            if (!replsrc.waitReplicas(end, want, replog.settings.sync_timeout_ms)) return false;
         }
     }
     return forward(fd, cap);

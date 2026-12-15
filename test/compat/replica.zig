@@ -5,7 +5,9 @@
 //! a snapshot of the DuckDB file and then applies the log, so its rows match the primary's.
 //!
 //! Commits wait for `duckpg.sync_replicas` replicas to have them on disk, so a commit that
-//! answered survives a crash of the primary and a promotion of the standby. Writes from many
+//! answered survives a crash of the primary and a promotion of the standby. Like Postgres with
+//! synchronous_standby_names, a commit keeps waiting while the standby is down or cut off, until
+//! the standby has it or `duckpg.sync_replicas` is lowered with a reload. Writes from many
 //! sessions run side by side and only their commits take turns.
 const std = @import("std");
 const cl = @import("../framework/cluster.zig");
@@ -14,7 +16,8 @@ const h = @import("common.zig");
 const db = "odoo_like";
 
 fn primaryConf(a: std.mem.Allocator) ![]const u8 {
-    return std.mem.concat(a, u8, &.{ try h.compatConf(a, db), "\nduckpg.log = on\nduckpg.sync_replicas = 1\nduckpg.sync_timeout = 10000\n" });
+    // No standby yet: commits wait for none until startPair raises duckpg.sync_replicas.
+    return std.mem.concat(a, u8, &.{ try h.compatConf(a, db), "\nduckpg.log = on\nduckpg.sync_replicas = 0\n" });
 }
 
 fn standbyConf(a: std.mem.Allocator, p: *cl.Cluster) ![]const u8 {
@@ -30,6 +33,42 @@ fn startPair(a: std.mem.Allocator, p: *cl.Cluster, s: *cl.Cluster) !void {
     try s.linkCompat();
     try s.startStandby(p, try standbyConf(a, p));
     try waitSame(p, s, "SELECT a FROM seed ORDER BY a", 60);
+    try setSyncReplicas(p, 1);
+}
+
+/// Sets duckpg.sync_replicas with ALTER SYSTEM and a reload, and waits until the worker uses it.
+fn setSyncReplicas(c: *cl.Cluster, n: u32) !void {
+    _ = try c.psql("postgres", try std.fmt.allocPrint(c.gpa, "ALTER SYSTEM SET duckpg.sync_replicas = {d}", .{n}));
+    _ = try c.psql("postgres", "SELECT pg_reload_conf()");
+    const want = try std.fmt.allocPrint(c.gpa, "\"sync_replicas\":{d},", .{n});
+    var status: []const u8 = "";
+    for (0..40) |_| {
+        status = try c.psql("postgres", "SELECT duckpg.replication_status('" ++ db ++ "')");
+        if (std.mem.indexOf(u8, status, want) != null) return;
+        c.io.sleep(.fromMilliseconds(250), .awake) catch {};
+    }
+    return cl.fail("duckpg.sync_replicas = {d} did not reach the worker after a reload: {s}", .{ n, status });
+}
+
+/// Runs `sql` on the primary in the background; the file `out` gets psql's output, then
+/// "rc=<exit code>" once psql has its answer.
+fn background(a: std.mem.Allocator, p: *cl.Cluster, sql: []const u8, out: []const u8) !void {
+    const script = try std.fmt.allocPrint(a,
+        \\#!/bin/bash
+        \\( '{s}/psql' -X -At -v ON_ERROR_STOP=1 -h '{s}' -p {d} -U '{s}' -d {s} -c "{s}" > '{s}' 2>&1; echo "rc=$?" >> '{s}' ) </dev/null >/dev/null 2>&1 &
+        \\
+    , .{ p.pg_bin, p.sock, p.pg_port, p.user, db, sql, out, out });
+    _ = try p.runOut(&.{ "bash", try p.writeWork("background.sh", script) });
+}
+
+/// Waits until the file `f` contains `needle`.
+fn waitFile(p: *cl.Cluster, f: []const u8, needle: []const u8, timeout_s: usize) !void {
+    for (0..timeout_s * 4) |_| {
+        if (p.fileExists(f) and try p.fileContains(f, needle)) return;
+        p.io.sleep(.fromMilliseconds(250), .awake) catch {};
+    }
+    const got = if (p.fileExists(f)) try p.readFileAt(f) else "(no file)";
+    return cl.fail("{s} still lacks {s}: {s}", .{ f, needle, got });
 }
 
 /// Waits until `sql` prints the same thing on the standby as on the primary.
@@ -149,13 +188,52 @@ test "with duckpg.log on, a standby gets every kind of write and refuses writes 
     const rr = try s.psqlOutcome(db, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t; SELECT count(*) FROM child; COMMIT;");
     try cl.expect(rr.ok, "a read transaction on the standby failed: {s}", .{rr.err});
 
-    // More writes after the first batch still reach it, and so does a restart of the standby.
+    // More writes after the first batch still reach it.
     _ = try p.psql(db, "UPDATE t SET v = 'after' WHERE id = 1; INSERT INTO tr VALUES (4)");
     try waitSame(&p, &s, try checksumSql(a, &all_tables), 60);
+    failed = false;
+}
+
+test "like Postgres, a commit waits for its standby while the standby is down, until the standby is back or duckpg.sync_replicas is lowered" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try cl.Cluster.init(a, std.testing.io, "compat_repl_wp");
+    var s = try cl.Cluster.init(a, std.testing.io, "compat_repl_ws");
+    var failed = true;
+    defer p.deinit(failed);
+    defer s.deinit(failed);
+    try startPair(a, &p, &s);
+    _ = try p.psql(db, "CREATE TABLE w(id int PRIMARY KEY)");
+
+    // The only standby stops. Past the 5 s after which a silent standby used to stop
+    // counting, the commit still waits: answering it could lose it if the primary died now.
     s.stop();
-    _ = try p.psql(db, "UPDATE t SET v = 'while stopped' WHERE id = 2; DELETE FROM tr WHERE a = 3");
+    const out1 = try p.path("w1.out");
+    try background(a, &p, "INSERT INTO w VALUES (1)", out1);
+    p.sleepSec(8);
+    try cl.expect(!(p.fileExists(out1) and try p.fileContains(out1, "rc=")), "a commit answered while its only standby was down: {s}", .{try p.readFileAt(out1)});
+    // Reads and writes of other sessions are not held by it.
+    const r = try p.psql(db, "SELECT count(*) FROM seed");
+    try cl.expect(std.mem.eql(u8, r, "1"), "a read on the primary gave {s}", .{r});
+
+    // Once the standby is back and has the commit, it answers.
     try s.restart();
-    try waitSame(&p, &s, try checksumSql(a, &all_tables), 60);
+    try waitFile(&p, out1, "rc=0", 60);
+    try waitSame(&p, &s, "SELECT id FROM w ORDER BY id", 60);
+
+    // Down again: lowering duckpg.sync_replicas with a reload lets the waiting commit answer,
+    // as emptying synchronous_standby_names does in Postgres, and later commits do not wait.
+    s.stop();
+    const out2 = try p.path("w2.out");
+    try background(a, &p, "INSERT INTO w VALUES (2)", out2);
+    p.sleepSec(3);
+    try cl.expect(!(p.fileExists(out2) and try p.fileContains(out2, "rc=")), "a commit answered while its only standby was down: {s}", .{try p.readFileAt(out2)});
+    try setSyncReplicas(&p, 0);
+    try waitFile(&p, out2, "rc=0", 15);
+    _ = try p.psql(db, "INSERT INTO w VALUES (3)");
+    const got = try p.psql(db, "SELECT string_agg(id::text, ',' ORDER BY id) FROM w");
+    try cl.expect(std.mem.eql(u8, got, "1,2,3"), "w holds {s}", .{got});
     failed = false;
 }
 
@@ -223,6 +301,10 @@ test "a commit that answered survives a crash of the primary and a promotion of 
     p.stopImmediate();
 
     try s.promote();
+    // As with synchronous_standby_names in Postgres, the promoted server would wait for a
+    // standby of its own; with none, the operator lowers duckpg.sync_replicas.
+    _ = try s.psql("postgres", "ALTER SYSTEM SET duckpg.sync_replicas = 0");
+    _ = try s.psql("postgres", "SELECT pg_reload_conf()");
     // The worker starts again as a primary; the committed rows are all there and writes work.
     var ok = false;
     var last: []const u8 = "";

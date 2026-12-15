@@ -92,31 +92,43 @@ var g_last_timeout_log_ms: u64 = 0;
 
 /// Waits until `want` live replicas (or all live ones, when fewer are connected) have the log
 /// on disk up to `pos`, or `timeout_ms` passes. A primary without replicas does not wait.
-pub fn waitReplicas(pos: u64, want: u32, timeout_ms: u32) void {
-    if (!g_rinit) return;
+/// With replog.settings.sync_strict it waits like Postgres: for `want` replicas, connected or
+/// not, re-reading `want` (replog.syncWant) so lowering duckpg.sync_replicas frees it; it
+/// returns false only when the server stops first (the commit is then not confirmed).
+pub fn waitReplicas(pos: u64, want_start: u32, timeout_ms: u32) bool {
+    const replog = @import("replog.zig");
+    const strict = replog.settings.sync_strict;
+    if (!g_rinit) {
+        if (!strict) return true;
+        init();
+    }
     _ = c.pthread_mutex_lock(&g_rmu);
     defer _ = c.pthread_mutex_unlock(&g_rmu);
     const start = msNow();
-    const deadline = start + timeout_ms;
+    const deadline: u64 = if (timeout_ms == 0) std.math.maxInt(u64) else start + timeout_ms;
+    var want = want_start;
     g_sync_waits += 1;
     while (true) {
         const now = msNow();
+        if (strict) want = replog.syncWant();
         var live: u32 = 0;
         var have: u32 = 0;
         for (&g_replicas) |*r| {
-            if (!r.used or now - r.seen_ms > live_ms) continue;
-            live += 1;
-            if (r.flushed >= pos) have += 1;
+            if (!r.used) continue;
+            const is_live = now - r.seen_ms <= live_ms;
+            if (is_live) live += 1;
+            if (r.flushed >= pos and (strict or is_live)) have += 1;
         }
-        if (have >= @min(want, live)) return;
+        if (have >= if (strict) want else @min(want, live)) return true;
         if (now >= deadline) {
             g_sync_timeouts += 1;
             if (now - g_last_timeout_log_ms > 10_000) {
                 g_last_timeout_log_ms = now;
                 std.debug.print("duck: WARNING: a commit answered after duck.sync_timeout ({d} ms) without {d} replica(s) confirming it ({d} of {d} live replicas had it)\n", .{ timeout_ms, want, have, live });
             }
-            return;
+            return true;
         }
+        if (strict and replog.stopping()) return false;
         dlog.timedWait(&g_rcv, &g_rmu, @intCast(@min(deadline - now, 1000)));
     }
 }
@@ -462,7 +474,7 @@ fn status(fd: c_int, log: *dlog.Log, a: std.mem.Allocator, send: Send) bool {
     var out: std.ArrayList(u8) = .empty;
     const end = log.flushedPos();
     _ = c.pthread_mutex_lock(&g_rmu);
-    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"last_commit\":{d},\"log_start\":{d},\"log_bytes\":{d},\"sync_replicas\":{d},\"sync_waits\":{d},\"sync_timeouts\":{d},\"replicas\":[", .{ wlog.currentEpoch(), end, wlog.lastCommit(), log.firstPos(), log.sizeBytes(), @import("replog.zig").settings.sync_replicas, g_sync_waits, g_sync_timeouts }) catch {
+    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"last_commit\":{d},\"log_start\":{d},\"log_bytes\":{d},\"sync_replicas\":{d},\"sync_waits\":{d},\"sync_timeouts\":{d},\"replicas\":[", .{ wlog.currentEpoch(), end, wlog.lastCommit(), log.firstPos(), log.sizeBytes(), @import("replog.zig").syncWant(), g_sync_waits, g_sync_timeouts }) catch {
         _ = c.pthread_mutex_unlock(&g_rmu);
         return false;
     };
