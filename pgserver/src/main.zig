@@ -3,13 +3,13 @@ const server = @import("server");
 const token = @import("token");
 
 fn usage() noreturn {
-    std.debug.print("usage: duck-pgserver --db <file.duckdb> --password-file <file> [--host <ip>] [--port <n>]\n", .{});
+    std.debug.print("usage: duck-pgserver --data-dir <dir> --password-file <file> [--host <ip>] [--port <n>]\n", .{});
     std.process.exit(2);
 }
 
 pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
-    var db_path: ?[]const u8 = null;
+    var data_dir: ?[]const u8 = null;
     var password_file: ?[]const u8 = null;
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 5433;
@@ -18,8 +18,8 @@ pub fn main(init: std.process.Init) !void {
         const arg = argv[i];
         if (i + 1 >= argv.len) usage();
         const value = argv[i + 1];
-        if (std.mem.eql(u8, arg, "--db")) {
-            db_path = value;
+        if (std.mem.eql(u8, arg, "--data-dir")) {
+            data_dir = value;
         } else if (std.mem.eql(u8, arg, "--password-file")) {
             password_file = value;
         } else if (std.mem.eql(u8, arg, "--host")) {
@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
         }
         i += 1;
     }
-    const db = db_path orelse usage();
+    const dir = data_dir orelse usage();
     const pw_path = password_file orelse usage();
 
     token.check(init.io, pw_path) catch |e| {
@@ -41,20 +41,15 @@ pub fn main(init: std.process.Init) !void {
     const pw_raw = try std.Io.Dir.cwd().readFileAlloc(init.io, pw_path, init.arena.allocator(), .limited(4096));
     const password = std.mem.trimEnd(u8, pw_raw, " \r\n");
 
-    const db_z = try init.arena.allocator().allocSentinel(u8, db.len, 0);
-    @memcpy(db_z[0..db.len], db);
-    var shared = server.Shared{
-        .db = server.openDatabase(db_z) catch |e| {
-            std.debug.print("duck-pgserver: cannot open {s}: {s}\n", .{ db, @errorName(e) });
-            std.process.exit(1);
-        },
-        .password = password,
+    var shared = server.Shared.init(init.io, dir, password) catch |e| {
+        std.debug.print("duck-pgserver: cannot open the data directory {s}: {s}\n", .{ dir, @errorName(e) });
+        std.process.exit(1);
     };
 
     var listener = server.listen(init.io, host, port) catch |e| {
         std.debug.print("duck-pgserver: cannot listen on {s}:{d}: {s}\n", .{ host, port, @errorName(e) });
         std.process.exit(1);
     };
-    std.debug.print("duck-pgserver: serving {s} on {s}:{d}\n", .{ db, host, port });
+    std.debug.print("duck-pgserver: serving {s} on {s}:{d}\n", .{ dir, host, port });
     server.serveOn(init.io, &listener, &shared, null);
 }

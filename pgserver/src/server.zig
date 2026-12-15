@@ -9,10 +9,243 @@ const max_startup_len: u32 = 10_000;
 const max_password_len: u32 = 4096;
 const max_message_len: u32 = 16 << 20;
 
-pub const Shared = struct {
-    db: c.duckdb_database,
-    password: []const u8,
+pub const Database = struct {
+    handle: c.duckdb_database,
+    sessions: usize = 0,
 };
+
+pub const Shared = struct {
+    io: std.Io,
+    data_dir: []const u8,
+    password: []const u8,
+    mu: std.c.pthread_mutex_t = std.mem.zeroes(std.c.pthread_mutex_t),
+    registry: std.StringHashMapUnmanaged(*Database) = .empty,
+    catalog: c.duckdb_connection = null,
+
+    pub fn init(io: std.Io, data_dir: []const u8, password: []const u8) !Shared {
+        var s = Shared{ .io = io, .data_dir = data_dir, .password = password };
+        try s.openSystem();
+        return s;
+    }
+
+    fn lock(self: *Shared) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+    }
+
+    fn unlock(self: *Shared) void {
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    fn pathOf(self: *const Shared, a: std.mem.Allocator, name: []const u8) ![:0]u8 {
+        return std.fmt.allocPrintSentinel(a, "{s}/{s}.duckdb", .{ self.data_dir, name }, 0);
+    }
+
+    fn openSystem(self: *Shared) !void {
+        const path = try self.pathOf(gpa, "postgres");
+        defer gpa.free(path);
+        const d = try allocDatabase(path);
+        try self.registry.put(gpa, "postgres", d);
+        if (c.duckdb_connect(d.handle, &self.catalog) != c.DuckDBSuccess) return error.OpenFailed;
+        try execOk(self.catalog, "CREATE TABLE IF NOT EXISTS pg_database(oid INTEGER PRIMARY KEY, datname VARCHAR)");
+        try execOk(self.catalog, "INSERT INTO pg_database SELECT 1, 'template1' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'template1')");
+        try execOk(self.catalog, "INSERT INTO pg_database SELECT 4, 'template0' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'template0')");
+        try execOk(self.catalog, "INSERT INTO pg_database SELECT 5, 'postgres' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'postgres')");
+        for ([_][]const u8{ "template0", "template1" }) |name| {
+            const tp = try self.pathOf(gpa, name);
+            defer gpa.free(tp);
+            const t = try allocDatabase(tp);
+            try self.registry.put(gpa, name, t);
+        }
+    }
+
+    fn exists(self: *Shared, name: []const u8) !bool {
+        var a = std.heap.ArenaAllocator.init(gpa);
+        defer a.deinit();
+        const sql = try std.fmt.allocPrintSentinel(a.allocator(), "SELECT count(*) FROM pg_database WHERE datname = '{s}'", .{name}, 0);
+        var res: c.duckdb_result = undefined;
+        if (c.duckdb_query(self.catalog, sql.ptr, &res) != c.DuckDBSuccess) {
+            c.duckdb_destroy_result(&res);
+            return error.Catalog;
+        }
+        defer c.duckdb_destroy_result(&res);
+        return c.duckdb_value_int64(&res, 0, 0) > 0;
+    }
+
+    pub fn acquire(self: *Shared, name: []const u8) !*Database {
+        self.lock();
+        defer self.unlock();
+        if (!try self.exists(name)) return error.NoDatabase;
+        if (self.registry.get(name)) |d| {
+            d.sessions += 1;
+            return d;
+        }
+        const path = try self.pathOf(gpa, name);
+        defer gpa.free(path);
+        const d = try allocDatabase(path);
+        d.sessions = 1;
+        try self.registry.put(gpa, try gpa.dupe(u8, name), d);
+        return d;
+    }
+
+    pub fn release(self: *Shared, d: *Database) void {
+        self.lock();
+        defer self.unlock();
+        d.sessions -= 1;
+    }
+
+    fn create(self: *Shared, name: []const u8, template: ?[]const u8) !void {
+        if (!validName(name)) return error.InvalidName;
+        self.lock();
+        defer self.unlock();
+        if (try self.exists(name)) return error.Duplicate;
+        const path = try self.pathOf(gpa, name);
+        defer gpa.free(path);
+        if (template == null or std.mem.eql(u8, template.?, "template0")) {
+            const d = try allocDatabase(path);
+            c.duckdb_close(&d.handle);
+            gpa.destroy(d);
+        } else {
+            const tname = template.?;
+            if (!try self.exists(tname)) return error.NoDatabase;
+            const tdb = try self.handleLocked(tname);
+            var conn: c.duckdb_connection = null;
+            if (c.duckdb_connect(tdb.handle, &conn) != c.DuckDBSuccess) return error.OpenFailed;
+            defer c.duckdb_disconnect(&conn);
+            var a = std.heap.ArenaAllocator.init(gpa);
+            defer a.deinit();
+            const sql = try std.fmt.allocPrintSentinel(a.allocator(), "ATTACH '{s}' AS \"{s}\"; COPY FROM DATABASE \"{s}\" TO \"{s}\"; DETACH \"{s}\";", .{ path, name, tname, name, name }, 0);
+            try execOk(conn, sql);
+        }
+        try execOk(self.catalog, try std.fmt.allocPrintSentinel(gpa, "INSERT INTO pg_database SELECT greatest(16384, coalesce(max(oid), 16383) + 1), '{s}' FROM pg_database", .{name}, 0));
+    }
+
+    fn handleLocked(self: *Shared, name: []const u8) !*Database {
+        if (self.registry.get(name)) |d| return d;
+        const path = try self.pathOf(gpa, name);
+        defer gpa.free(path);
+        const d = try allocDatabase(path);
+        try self.registry.put(gpa, try gpa.dupe(u8, name), d);
+        return d;
+    }
+
+    fn drop(self: *Shared, name: []const u8) !void {
+        self.lock();
+        defer self.unlock();
+        if (std.mem.eql(u8, name, "postgres")) return error.Busy;
+        if (!try self.exists(name)) return error.NoDatabase;
+        if (self.registry.get(name)) |d| {
+            if (d.sessions > 0) return error.Busy;
+            c.duckdb_close(&d.handle);
+            if (self.registry.fetchRemove(name)) |kv| gpa.free(kv.key);
+            gpa.destroy(d);
+        }
+        const path = try self.pathOf(gpa, name);
+        defer gpa.free(path);
+        std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
+        const wal = try std.fmt.allocPrint(gpa, "{s}.wal", .{path});
+        defer gpa.free(wal);
+        std.Io.Dir.cwd().deleteFile(self.io, wal) catch {};
+        try execOk(self.catalog, try std.fmt.allocPrintSentinel(gpa, "DELETE FROM pg_database WHERE datname = '{s}'", .{name}, 0));
+    }
+};
+
+fn allocDatabase(path: []const u8) !*Database {
+    const z = try gpa.allocSentinel(u8, path.len, 0);
+    defer gpa.free(z);
+    @memcpy(z[0..path.len], path);
+    const d = try gpa.create(Database);
+    errdefer gpa.destroy(d);
+    if (c.duckdb_open(z.ptr, &d.handle) != c.DuckDBSuccess) return error.OpenFailed;
+    d.* = .{ .handle = d.handle, .sessions = 0 };
+    return d;
+}
+
+fn execOk(conn: c.duckdb_connection, sql: []const u8) !void {
+    const z = try gpa.allocSentinel(u8, sql.len, 0);
+    defer gpa.free(z);
+    @memcpy(z[0..sql.len], sql);
+    var res: c.duckdb_result = undefined;
+    if (c.duckdb_query(conn, z.ptr, &res) != c.DuckDBSuccess) {
+        c.duckdb_destroy_result(&res);
+        return error.Catalog;
+    }
+    c.duckdb_destroy_result(&res);
+}
+
+fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 63) return false;
+    for (name) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
+    }
+    return true;
+}
+
+fn foldName(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    if (raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"') return raw[1 .. raw.len - 1];
+    return std.ascii.allocLowerString(a, raw);
+}
+
+fn databaseCommand(a: std.mem.Allocator, out: *std.ArrayList(u8), shared: *Shared, sql: []const u8) !bool {
+    var words = std.mem.tokenizeAny(u8, sql, " \t\r\n");
+    const w1 = words.next() orelse return false;
+    const w2 = words.next() orelse return false;
+    const create = std.ascii.eqlIgnoreCase(w1, "CREATE");
+    const drop = std.ascii.eqlIgnoreCase(w1, "DROP");
+    if (!((create or drop) and std.ascii.eqlIgnoreCase(w2, "DATABASE"))) return false;
+    var next = words.next() orelse return false;
+    var if_exists = false;
+    if (drop and std.ascii.eqlIgnoreCase(next, "IF")) {
+        _ = words.next();
+        next = words.next() orelse return false;
+        if_exists = true;
+    }
+    const name = try foldName(a, next);
+    if (create) {
+        var template: ?[]const u8 = null;
+        while (words.next()) |w| {
+            if (std.ascii.eqlIgnoreCase(w, "TEMPLATE")) {
+                template = try foldName(a, words.next() orelse break);
+            }
+        }
+        shared.create(name, template) catch |e| {
+            try databaseError(out, e, name);
+            return true;
+        };
+        try wire.commandComplete(out, gpa, "CREATE DATABASE");
+        return true;
+    }
+    shared.drop(name) catch |e| {
+        if (e == error.NoDatabase and if_exists) {
+            try wire.commandComplete(out, gpa, "DROP DATABASE");
+            return true;
+        }
+        try databaseError(out, e, name);
+        return true;
+    };
+    try wire.commandComplete(out, gpa, "DROP DATABASE");
+    return true;
+}
+
+fn databaseError(out: *std.ArrayList(u8), e: anyerror, name: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    switch (e) {
+        error.NoDatabase => try wire.errorResponse(out, gpa, "3D000", try std.fmt.bufPrint(&buf, "database \"{s}\" does not exist", .{name})),
+        error.Duplicate => try wire.errorResponse(out, gpa, "42P04", try std.fmt.bufPrint(&buf, "database \"{s}\" already exists", .{name})),
+        error.Busy => try wire.errorResponse(out, gpa, "55006", try std.fmt.bufPrint(&buf, "database \"{s}\" is being accessed by other users", .{name})),
+        error.InvalidName => try wire.errorResponse(out, gpa, "42602", "invalid database name"),
+        else => try wire.errorResponse(out, gpa, "58000", "cannot run the database command"),
+    }
+}
+
+fn startupValue(body: []const u8, key: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, body, 0);
+    while (it.next()) |k| {
+        if (k.len == 0) break;
+        const v = it.next() orelse break;
+        if (std.mem.eql(u8, k, key)) return v;
+    }
+    return null;
+}
 
 pub fn openDatabase(path: [:0]const u8) !c.duckdb_database {
     var db: c.duckdb_database = null;
@@ -58,6 +291,7 @@ fn handle(fd: c_int, shared: *Shared) !void {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
 
+    var startup: []u8 = &.{};
     while (true) {
         const len = try link.takeU32();
         const code = try link.takeU32();
@@ -67,7 +301,7 @@ fn handle(fd: c_int, shared: *Shared) !void {
             continue;
         }
         if (code != wire.protocol_v3) return error.BadStartup;
-        _ = try link.take(a, len - 8);
+        startup = try link.take(a, len - 8);
         break;
     }
 
@@ -85,6 +319,19 @@ fn handle(fd: c_int, shared: *Shared) !void {
         return error.AuthFailed;
     }
 
+    const user = startupValue(startup, "user") orelse "";
+    const db_name = startupValue(startup, "database") orelse user;
+    const database = shared.acquire(db_name) catch |e| {
+        out.clearRetainingCapacity();
+        var buf: [256]u8 = undefined;
+        switch (e) {
+            error.NoDatabase => try wire.errorResponse(&out, gpa, "3D000", try std.fmt.bufPrint(&buf, "database \"{s}\" does not exist", .{db_name})),
+            else => try wire.errorResponse(&out, gpa, "58000", "cannot open the database"),
+        }
+        try link.writeAll(out.items);
+        return error.NoDatabase;
+    };
+    defer shared.release(database);
     try wire.authOk(&out, gpa);
     try wire.parameterStatus(&out, gpa, "server_version", server_version);
     try wire.parameterStatus(&out, gpa, "client_encoding", "UTF8");
@@ -97,14 +344,14 @@ fn handle(fd: c_int, shared: *Shared) !void {
     out.clearRetainingCapacity();
 
     var conn: c.duckdb_connection = null;
-    if (c.duckdb_connect(shared.db, &conn) != c.DuckDBSuccess) {
+    if (c.duckdb_connect(database.handle, &conn) != c.DuckDBSuccess) {
         try sendError(link, &out, "58000", "cannot open a session on the database");
         return error.OpenFailed;
     }
     defer c.duckdb_disconnect(&conn);
+    var sess = Session{ .shared = shared, .conn = conn, .params = Params.init() };
 
     var txn: u8 = 'I';
-    var params = Params.init();
     while (true) {
         _ = arena.reset(.retain_capacity);
         const mtag = try link.takeByte();
@@ -115,7 +362,7 @@ fn handle(fd: c_int, shared: *Shared) !void {
             'X' => return,
             'Q' => {
                 out.clearRetainingCapacity();
-                txn = try simpleQuery(a, &out, conn, &params, std.mem.sliceTo(body, 0), txn);
+                txn = try simpleQuery(a, &out, &sess, std.mem.sliceTo(body, 0), txn);
                 try wire.readyForQuery(&out, gpa, txn);
                 try link.writeAll(out.items);
             },
@@ -262,7 +509,15 @@ fn txnTag(sql: []const u8) enum { begin, end, rollback, other } {
     return .other;
 }
 
-fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), conn: c.duckdb_connection, params: *Params, sql: []const u8, txn_in: u8) !u8 {
+const Session = struct {
+    shared: *Shared,
+    conn: c.duckdb_connection,
+    params: Params,
+};
+
+fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sql: []const u8, txn_in: u8) !u8 {
+    const conn = sess.conn;
+    const params = &sess.params;
     var txn = txn_in;
     var t = std.mem.trim(u8, sql, " \t\r\n;");
     if (t.len == 0) {
@@ -290,6 +545,7 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), conn: c.duckdb_con
         return 'E';
     }
     if (try sessionCommand(a, out, params, t)) return txn;
+    if (try databaseCommand(a, out, sess.shared, t)) return txn;
 
     const z = try a.allocSentinel(u8, t.len, 0);
     @memcpy(z[0..t.len], t);
@@ -408,13 +664,15 @@ const Client = struct {
         return out.toOwnedSlice(a);
     }
 
-    fn startup(a: std.mem.Allocator, user: []const u8) ![]u8 {
+    fn startup(a: std.mem.Allocator, user: []const u8, database: []const u8) ![]u8 {
         var body: std.ArrayList(u8) = .empty;
         var vb: [4]u8 = undefined;
         std.mem.writeInt(u32, &vb, wire.protocol_v3, .big);
         try body.appendSlice(a, &vb);
         try body.appendSlice(a, "user\x00");
         try body.appendSlice(a, user);
+        try body.appendSlice(a, "\x00database\x00");
+        try body.appendSlice(a, database);
         try body.appendSlice(a, "\x00\x00");
         var out: std.ArrayList(u8) = .empty;
         var lb: [4]u8 = undefined;
@@ -440,7 +698,11 @@ fn connectTo(io: std.Io, port: u16) !tls.Link {
 }
 
 fn login(link: tls.Link, a: std.mem.Allocator, password: []const u8) !Msg {
-    try link.writeAll(try Client.startup(a, "tester"));
+    return loginDb(link, a, "postgres", password);
+}
+
+fn loginDb(link: tls.Link, a: std.mem.Allocator, database: []const u8, password: []const u8) !Msg {
+    try link.writeAll(try Client.startup(a, "tester", database));
     const ask = try readMsg(link, a);
     try std.testing.expectEqual(@as(u8, 'R'), ask.tag);
     try link.writeAll(try Client.frame(a, 'p', try std.fmt.allocPrint(a, "{s}\x00", .{password})));
@@ -472,6 +734,76 @@ fn hasTag(msgs: []const Msg, tag: u8) bool {
     return false;
 }
 
+test "CREATE DATABASE adds a database to pg_database, and DROP DATABASE removes it" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-1";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    const created = try runSimple(link, aa, "CREATE DATABASE app");
+    try std.testing.expect(!hasTag(created, 'E'));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT datname FROM pg_database WHERE datname = 'app'"), "app"));
+    const dropped = try runSimple(link, aa, "DROP DATABASE app");
+    try std.testing.expect(!hasTag(dropped, 'E'));
+    try std.testing.expect(!showed(try runSimple(link, aa, "SELECT datname FROM pg_database WHERE datname = 'app'"), "app"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "a session reaches the database named in its startup message, and an unknown one is refused" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-routing";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 4) });
+
+    const admin = try connectTo(io, port);
+    _ = try login(admin, aa, "secret");
+    _ = try runSimple(admin, aa, "CREATE DATABASE shop TEMPLATE template0");
+
+    const unknown = try connectTo(io, port);
+    const refused = try loginDb(unknown, aa, "nowhere", "secret");
+    try std.testing.expectEqual(@as(u8, 'E'), refused.tag);
+    try std.testing.expect(std.mem.indexOf(u8, refused.body, "3D000") != null);
+
+    const shop = try connectTo(io, port);
+    _ = try loginDb(shop, aa, "shop", "secret");
+    _ = try runSimple(shop, aa, "CREATE TABLE only_in_shop(x int)");
+    try std.testing.expect(!hasTag(try runSimple(shop, aa, "INSERT INTO only_in_shop VALUES (7)"), 'E'));
+
+    const other = try connectTo(io, port);
+    _ = try loginDb(other, aa, "postgres", "secret");
+    try std.testing.expect(hasTag(try runSimple(other, aa, "SELECT * FROM only_in_shop"), 'E'));
+    try std.testing.expect(hasTag(try runSimple(admin, aa, "DROP DATABASE shop"), 'E'));
+
+    try shop.writeAll(try Client.frame(aa, 'X', ""));
+    try other.writeAll(try Client.frame(aa, 'X', ""));
+    try admin.writeAll(try Client.frame(aa, 'X', ""));
+    try unknown.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
 test "a transaction can name its isolation level, and SET TRANSACTION sets it" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -479,8 +811,10 @@ test "a transaction can name its isolation level, and SET TRANSACTION sets it" {
     const aa = arena.allocator();
     const io = std.testing.io;
 
-    var shared = Shared{ .db = try openDatabase(":memory:"), .password = "secret" };
-    defer c.duckdb_close(&shared.db);
+    const dir = "pgs-test-2";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
     var server = try listen(io, "127.0.0.1", 0);
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
@@ -520,8 +854,10 @@ test "COMMIT after a failed statement ends the block as a rollback, without an e
     const aa = arena.allocator();
     const io = std.testing.io;
 
-    var shared = Shared{ .db = try openDatabase(":memory:"), .password = "secret" };
-    defer c.duckdb_close(&shared.db);
+    const dir = "pgs-test-3";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
     var server = try listen(io, "127.0.0.1", 0);
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
@@ -551,8 +887,10 @@ test "the server refuses a wrong password, and serves DDL, writes and reads over
     const aa = arena.allocator();
     const io = std.testing.io;
 
-    var shared = Shared{ .db = try openDatabase(":memory:"), .password = "secret" };
-    defer c.duckdb_close(&shared.db);
+    const dir = "pgs-test-4";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
     var server = try listen(io, "127.0.0.1", 0);
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
