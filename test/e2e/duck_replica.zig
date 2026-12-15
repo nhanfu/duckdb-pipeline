@@ -184,7 +184,40 @@ fn nowMs(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Clock.awake.now(io).nanoseconds, std.time.ns_per_ms));
 }
 
-test "synchronous commit: a commit answers once a replica has it, read-your-writes with wait_seq, and a stopped replica only delays commits" {
+/// One commit through the primary's endpoint on its own thread, so a test can see it wait.
+const BgCommit = struct {
+    c: cl.Cluster,
+    sock: []const u8,
+    sql: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    ok: std.atomic.Value(bool) = .init(false),
+
+    fn main(self: *BgCommit) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        self.c.gpa = arena.allocator();
+        defer self.done.store(true, .release);
+        const out = self.c.queryAt(self.sock, self.sql) catch return;
+        self.ok.store(std.mem.startsWith(u8, cl.lastLine(out), "C "), .release);
+    }
+
+    fn waitDone(self: *BgCommit, io: std.Io, timeout_s: usize) bool {
+        for (0..timeout_s * 10) |_| {
+            if (self.done.load(.acquire)) return true;
+            io.sleep(.fromMilliseconds(100), .awake) catch {};
+        }
+        return self.done.load(.acquire);
+    }
+};
+
+/// Sets duck.sync_replicas with ALTER SYSTEM and a reload, and waits until the primary uses it.
+fn setSyncReplicas(p: *cl.Cluster, n: u32) !void {
+    _ = try p.psql("postgres", try std.fmt.allocPrint(p.gpa, "ALTER SYSTEM SET duck.sync_replicas = {d}", .{n}));
+    _ = try p.psql("postgres", "SELECT pg_reload_conf()");
+    _ = try waitStatus(p, try std.fmt.allocPrint(p.gpa, "\"sync_replicas\":{d},", .{n}), 10);
+}
+
+test "synchronous commit: a commit answers once a replica has it, read-your-writes with wait_seq, and like Postgres a commit waits for a stopped replica until it is back or duck.sync_replicas is lowered" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -195,7 +228,9 @@ test "synchronous commit: a commit answers once a replica has it, read-your-writ
         s.deinit(failed);
         p.deinit(failed);
     }
-    try p.init_db(conf ++ "\nduck.sync_replicas = 1\nduck.sync_timeout = 2000");
+    // Like synchronous_standby_names, duck.sync_replicas is raised once the standby exists:
+    // with it set and no standby, every commit would wait.
+    try p.init_db(conf);
     try p.start();
     try p.waitListening(try p.mainSock(), 100);
     _ = try p.psql(p.db_name, "CREATE TABLE kv(k int PRIMARY KEY, v text)");
@@ -204,6 +239,7 @@ test "synchronous commit: a commit answers once a replica has it, read-your-writ
     try s.startStandby(&p, "duck.route_reads = on");
     try s.waitListening(try s.mainSock(), 600);
     try waitConverged(&p, &s, 60);
+    try setSyncReplicas(&p, 1);
 
     // Every answered commit is already in the standby's log, and wait_seq makes it readable there.
     for (0..30) |i| {
@@ -252,20 +288,33 @@ test "synchronous commit: a commit answers once a replica has it, read-your-writ
     }
     try cl.expect(live, "the standby did not come back to the restarted primary", .{});
 
-    // The standby stops: a commit waits duck.sync_timeout, warns, and goes through. Once the
-    // standby has been gone for 5 s it no longer counts and commits stop waiting.
+    // The standby stops: like Postgres with synchronous_standby_names, a commit waits for it
+    // however long it is gone, and answers once it is back.
     s.stop();
-    const c0 = nowMs(p.io);
-    _ = try p.psql(p.db_name, "INSERT INTO kv VALUES (500, 'standby down')");
-    const slow = nowMs(p.io) - c0;
-    try cl.expect(slow >= 1500 and slow < 8000, "a commit with the standby down took {d} ms, want about 2000", .{slow});
-    try cl.expect(jsonInt(try p.psql(p.db_name, "SELECT duck.replication_status()"), "sync_timeouts") >= 1, "the timeout was not counted", .{});
-    try cl.expect(std.mem.indexOf(u8, try p.readLog(), "after duck.sync_timeout") != null, "no warning in the server log", .{});
-    p.sleepSec(6);
-    const c1 = nowMs(p.io);
-    _ = try p.psql(p.db_name, "INSERT INTO kv VALUES (501, 'standby gone')");
-    const fast = nowMs(p.io) - c1;
-    try cl.expect(fast < 1000, "a commit still waited for a replica gone for 6 s: {d} ms", .{fast});
+    var w1 = BgCommit{ .c = p, .sock = try p.mainSock(), .sql = "INSERT INTO kv VALUES (500, 'standby down')" };
+    const t1 = try std.Thread.spawn(.{}, BgCommit.main, .{&w1});
+    p.sleepSec(12);
+    try cl.expect(!w1.done.load(.acquire), "a commit answered while its standby was down", .{});
+    try cl.expect(std.mem.eql(u8, endpointValue(&p, "SELECT count(*) FROM kv WHERE k = 500"), "1"), "the waiting commit should be visible on the primary", .{});
+    try s.restart();
+    try s.waitListening(try s.mainSock(), 600);
+    const back = w1.waitDone(p.io, 60);
+    t1.join();
+    try cl.expect(back and w1.ok.load(.acquire), "the commit did not answer once the standby was back", .{});
+    try waitConverged(&p, &s, 60);
+
+    // Down again: lowering duck.sync_replicas with a reload lets the waiting commit answer.
+    s.stop();
+    var w2 = BgCommit{ .c = p, .sock = try p.mainSock(), .sql = "INSERT INTO kv VALUES (501, 'standby gone')" };
+    const t2 = try std.Thread.spawn(.{}, BgCommit.main, .{&w2});
+    p.sleepSec(3);
+    try cl.expect(!w2.done.load(.acquire), "a commit answered while its standby was down", .{});
+    try setSyncReplicas(&p, 0);
+    const freed = w2.waitDone(p.io, 15);
+    t2.join();
+    try cl.expect(freed and w2.ok.load(.acquire), "lowering duck.sync_replicas did not let the waiting commit answer", .{});
+    _ = try p.psql(p.db_name, "INSERT INTO kv VALUES (502, 'async')");
+    try cl.expect(jsonInt(try p.psql(p.db_name, "SELECT duck.replication_status()"), "sync_timeouts") == 0, "no commit should have timed out", .{});
 
     // The standby comes back and catches up.
     try s.restart();
@@ -323,8 +372,7 @@ test "failover: a standby is promoted after the primary crashes, keeps every ans
         s1.deinit(failed);
         p.deinit(failed);
     }
-    // Both standbys confirm each commit, so either one can take over without losing it.
-    try p.init_db(conf ++ "\nduck.sync_replicas = 2\nduck.sync_timeout = 5000");
+    try p.init_db(conf);
     try p.start();
     try p.waitListening(try p.mainSock(), 100);
     _ = try p.psql(p.db_name, "CREATE TABLE kv(k int PRIMARY KEY, v text)");
@@ -338,6 +386,9 @@ test "failover: a standby is promoted after the primary crashes, keeps every ans
     try waitConverged(&p, &s1, 60);
     try waitConverged(&p, &s2, 60);
     _ = try waitStatus(&p, "\"live\":true},{", 30);
+    // Both standbys confirm each commit, so either one can take over without losing it. Set
+    // after the standbys were copied, so they start without it, as after a promotion.
+    try setSyncReplicas(&p, 2);
 
     // The primary crashes in the middle of a stream of commits.
     var w = AckWriter{ .c = p, .sock = try p.mainSock(), .first = 10_000 };
@@ -360,7 +411,7 @@ test "failover: a standby is promoted after the primary crashes, keeps every ans
     try cl.expect(std.mem.indexOf(u8, log1, "promoted: epoch 1 starts at log position") != null, "no promotion record in the log", .{});
     try cl.expect(std.mem.indexOf(u8, log1, "generation 1048576") != null, "the new epoch must take its own generation range", .{});
 
-    // The new primary takes writes (no other replica yet, so they do not wait).
+    // The new primary takes writes (duck.sync_replicas is 0 there, so they do not wait).
     const ins = try s1.query("INSERT INTO kv VALUES (50000, 'after failover')");
     try cl.expect(std.mem.startsWith(u8, cl.lastLine(ins), "C "), "the promoted server refused a write: {s}", .{ins});
 

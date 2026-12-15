@@ -35,6 +35,8 @@ pub const Replica = struct {
     applied: u64 = 0,
     seen_ms: u64 = 0,
     used: bool = false,
+    /// It was told to copy a new snapshot: it holds no part of this log.
+    lost: bool = false,
 
     pub fn nameSlice(self: *const Replica) []const u8 {
         return self.name[0..self.name_len];
@@ -52,13 +54,14 @@ pub fn init() void {
     g_replicas = gpa.alloc(Replica, replog.settings.max_replicas) catch @panic("duck: out of memory for the replica table");
     @memset(g_replicas, .{});
     _ = c.pthread_mutex_init(&g_rmu, null);
+    _ = c.pthread_mutex_init(&g_smu, null);
     _ = c.pthread_cond_init(&g_rcv, null);
     _ = c.pthread_mutex_init(&g_relay_mu, null);
     _ = c.pthread_mutex_init(&g_ap_mu, null);
     g_rinit = true;
 }
 
-fn noteAck(name: []const u8, flushed: u64, applied: u64) void {
+fn noteAck(name: []const u8, flushed: u64, applied: u64, lost: bool) void {
     if (name.len == 0) return;
     _ = c.pthread_mutex_lock(&g_rmu);
     defer _ = c.pthread_mutex_unlock(&g_rmu);
@@ -80,8 +83,11 @@ fn noteAck(name: []const u8, flushed: u64, applied: u64) void {
         @memcpy(r.name[0..n], name[0..n]);
         r.name_len = @intCast(n);
     }
-    if (flushed > r.flushed or r.seen_ms == 0) r.flushed = flushed;
-    if (applied > r.applied or r.seen_ms == 0) r.applied = applied;
+    // A replica's position can go back (it copied a new snapshot, or it followed another
+    // primary): take what it says now, so it never counts for commits it does not have.
+    r.flushed = flushed;
+    r.applied = applied;
+    r.lost = lost;
     r.seen_ms = now;
     _ = c.pthread_cond_broadcast(&g_rcv);
 }
@@ -93,35 +99,73 @@ var g_sync_waits: u64 = 0;
 var g_sync_timeouts: u64 = 0;
 var g_last_timeout_log_ms: u64 = 0;
 
-/// Waits until `want` live replicas (or all live ones, when fewer are connected) have the log
-/// on disk up to `pos`, or `timeout_ms` passes. A primary without replicas does not wait.
-pub fn waitReplicas(pos: u64, want: u32, timeout_ms: u32) void {
-    if (!g_rinit) return;
+/// How a wait for synchronous replicas ended.
+pub const WaitEnd = enum { done, stopping, canceled };
+
+/// Waits until `want` replicas have the log up to `pos` on disk (or duck.sync_timeout). With
+/// `cancel_fd` (a backend's session, else -1), a cancel frame ('c') from it, or the session
+/// closing, ends the wait: the backend's user canceled the commit's wait or it is going away.
+pub fn waitReplicas(pos: u64, want_start: u32, timeout_ms: u32, cancel_fd: c_int) WaitEnd {
+    const strict = replog.settings.sync_strict;
+    if (!g_rinit) {
+        if (!strict) return .done;
+        init();
+    }
     _ = c.pthread_mutex_lock(&g_rmu);
     defer _ = c.pthread_mutex_unlock(&g_rmu);
     const start = msNow();
-    const deadline = start + timeout_ms;
+    const deadline: u64 = if (timeout_ms == 0) std.math.maxInt(u64) else start + timeout_ms;
+    var want = want_start;
     g_sync_waits += 1;
     while (true) {
         const now = msNow();
+        if (strict) want = replog.syncWant();
         var live: u32 = 0;
         var have: u32 = 0;
         for (g_replicas) |*r| {
-            if (!r.used or now - r.seen_ms > live_ms) continue;
-            live += 1;
-            if (r.flushed >= pos) have += 1;
+            if (!r.used) continue;
+            const is_live = now - r.seen_ms <= live_ms;
+            if (is_live) live += 1;
+            if (r.flushed >= pos and (strict or is_live)) have += 1;
         }
-        if (have >= @min(want, live)) return;
+        if (have >= if (strict) want else @min(want, live)) return .done;
         if (now >= deadline) {
             g_sync_timeouts += 1;
             if (now - g_last_timeout_log_ms > 10_000) {
                 g_last_timeout_log_ms = now;
                 std.debug.print("duck: WARNING: a commit answered after duck.sync_timeout ({d} ms) without {d} replica(s) confirming it ({d} of {d} live replicas had it)\n", .{ timeout_ms, want, have, live });
             }
-            return;
+            return .done;
         }
-        dlog.timedWait(&g_rcv, &g_rmu, @intCast(@min(deadline - now, 1000)));
+        if (replog.stopping()) return .stopping;
+        if (cancel_fd >= 0 and canceled(cancel_fd)) return .canceled;
+        dlog.timedWait(&g_rcv, &g_rmu, @intCast(@min(deadline - now, @as(u64, if (cancel_fd >= 0) 100 else 1000))));
     }
+}
+
+/// Wakes every wait for replicas, so that one whose worker is stopping answers now.
+pub fn wakeWaits() void {
+    if (!g_rinit) return;
+    _ = c.pthread_mutex_lock(&g_rmu);
+    defer _ = c.pthread_mutex_unlock(&g_rmu);
+    _ = c.pthread_cond_broadcast(&g_rcv);
+}
+
+/// Whether the backend on `fd` sent a cancel frame or closed its end. It sends nothing else
+/// while it waits for the answer to its commit.
+fn canceled(fd: c_int) bool {
+    if (comptime @import("builtin").os.tag == .windows) return false;
+    var p = [1]c.struct_pollfd{.{ .fd = fd, .events = c.POLLIN, .revents = 0 }};
+    if (c.poll(&p, 1, 0) <= 0) return false;
+    var hdr: [5]u8 = undefined;
+    var off: usize = 0;
+    while (off < hdr.len) {
+        const n = c.read(fd, &hdr[off], hdr.len - off);
+        if (n <= 0) return true;
+        off += @intCast(n);
+    }
+    // A cancel ('c', no payload); anything else would be a backend out of step: stop too.
+    return true;
 }
 
 /// Replicas seen in the last 10 minutes hold the log they still need, as long as that keeps it
@@ -158,7 +202,7 @@ pub fn retainFrom(end: u64, max_bytes: u64) ?u64 {
     const now = msNow();
     var low: ?u64 = null;
     for (g_replicas) |*r| {
-        if (!r.used or now - r.seen_ms > retain_ms) continue;
+        if (!r.used or r.lost or now - r.seen_ms > retain_ms) continue;
         if (end -| r.flushed > max_bytes) continue;
         if (low == null or r.flushed < low.?) low = r.flushed;
     }
@@ -364,9 +408,9 @@ fn logRead(fd: c_int, src: Source, payload: []const u8, a: std.mem.Allocator, se
     const applied = r.int(u64) orelse return send(fd, 'E', "bad log read request");
     const epoch = r.int(u64) orelse return send(fd, 'E', "bad log read request");
     const name = r.str() orelse "";
-    noteAck(name, flushed, applied);
     var out: std.ArrayList(u8) = .empty;
     out.appendNTimes(a, 0, 9) catch return false;
+    var have = log.flushedPos();
     const seen = blk: {
         if (src.mu) |mu| _ = c.pthread_mutex_lock(mu);
         defer if (src.mu) |mu| {
@@ -376,17 +420,26 @@ fn logRead(fd: c_int, src: Source, payload: []const u8, a: std.mem.Allocator, se
     };
     if (!seen.allowed) {
         // A relay that does not know the reader's epoch yet may still get it: wait. Otherwise the
-        // reader's records past the fork are not in this history: a new snapshot.
-        if (src.relay and epoch > seen.current) return notReceived(fd, &out, log, send);
+        // reader is on another path (it followed an older primary, or has records this log never
+        // had): it confirms nothing of this log until it copied a new snapshot.
+        if (src.relay and epoch > seen.current) {
+            noteAck(name, @min(flushed, have), @min(applied, have), false);
+            return notReceived(fd, &out, log, send);
+        }
+        noteAck(name, 0, 0, true);
         return needSnapshot(fd, &out, log, send);
     }
-    var have = log.flushedPos();
     if (from > have) {
         // A relay whose history includes the reader's epoch has not received this far yet. A
         // primary with more than the reader's position has taken another path: a new snapshot.
-        if (src.relay) return notReceived(fd, &out, log, send);
+        if (src.relay) {
+            noteAck(name, @min(flushed, have), @min(applied, have), false);
+            return notReceived(fd, &out, log, send);
+        }
+        noteAck(name, 0, 0, true);
         return needSnapshot(fd, &out, log, send);
     }
+    noteAck(name, @min(flushed, have), @min(applied, have), false);
     if (from == have and wait_ms > 0) have = log.waitFlushed(from, @min(wait_ms, 30_000));
     log.read(from, @min(max, 64 * 1024 * 1024), &out, a) catch |e| switch (e) {
         error.Gone => return needSnapshot(fd, &out, log, send),
@@ -470,6 +523,76 @@ fn copyFile(src: []const u8, dst: []const u8) !u64 {
 
 var g_snap_seq: u64 = 0;
 
+/// Snapshot copies being read, so that the copies of replicas that never finished (they failed,
+/// stopped, or gave up waiting for snapshot_begin) are removed instead of filling the disk.
+const Snap = struct { id: [64]u8 = undefined, id_len: u8 = 0, last_ms: u64 = 0, used: bool = false };
+var g_snaps: [16]Snap = @splat(.{});
+var g_smu: c.pthread_mutex_t = undefined;
+/// A copy nobody read for this long is removed.
+const snap_idle_ms: u64 = 10 * 60 * 1000;
+/// How long snapshot_begin waits for the write lock: less than a caller waits for an answer
+/// (duck_rpc gives up after 300 s), so no copy is made for a caller that is gone.
+const snap_lock_wait_ms: u64 = 240_000;
+
+fn snapRemove(db_path: []const u8, id: []const u8) void {
+    var pb: [1100]u8 = undefined;
+    const p = std.fmt.bufPrint(&pb, "{s}.snap/{s}", .{ db_path, id }) catch return;
+    removeTree(p);
+}
+
+/// Removes the copies nobody read for snap_idle_ms, and the oldest when all slots are taken.
+fn snapSweep(now: u64) void {
+    _ = c.pthread_mutex_lock(&g_smu);
+    defer _ = c.pthread_mutex_unlock(&g_smu);
+    var free_slot = false;
+    var oldest: ?*Snap = null;
+    for (&g_snaps) |*sn| {
+        if (!sn.used) {
+            free_slot = true;
+            continue;
+        }
+        if (now - sn.last_ms > snap_idle_ms) {
+            std.debug.print("duck: removing snapshot {s}: no replica read it for {d} s\n", .{ sn.id[0..sn.id_len], (now - sn.last_ms) / 1000 });
+            snapRemove(wlog.g_db_path, sn.id[0..sn.id_len]);
+            sn.used = false;
+            free_slot = true;
+            continue;
+        }
+        if (oldest == null or sn.last_ms < oldest.?.last_ms) oldest = sn;
+    }
+    if (!free_slot) if (oldest) |sn| {
+        std.debug.print("duck: removing snapshot {s}: too many snapshots at once\n", .{sn.id[0..sn.id_len]});
+        snapRemove(wlog.g_db_path, sn.id[0..sn.id_len]);
+        sn.used = false;
+    };
+}
+
+fn snapTrack(id: []const u8, now: u64, add: bool) void {
+    _ = c.pthread_mutex_lock(&g_smu);
+    defer _ = c.pthread_mutex_unlock(&g_smu);
+    for (&g_snaps) |*sn| if (sn.used and std.mem.eql(u8, sn.id[0..sn.id_len], id)) {
+        sn.last_ms = now;
+        return;
+    };
+    if (!add) return;
+    for (&g_snaps) |*sn| if (!sn.used) {
+        const n = @min(id.len, sn.id.len);
+        @memcpy(sn.id[0..n], id[0..n]);
+        sn.id_len = @intCast(n);
+        sn.last_ms = now;
+        sn.used = true;
+        return;
+    };
+}
+
+fn snapUntrack(id: []const u8) void {
+    _ = c.pthread_mutex_lock(&g_smu);
+    defer _ = c.pthread_mutex_unlock(&g_smu);
+    for (&g_snaps) |*sn| if (sn.used and std.mem.eql(u8, sn.id[0..sn.id_len], id)) {
+        sn.used = false;
+    };
+}
+
 /// S: copies the DuckDB files while no logged transaction is open and the replicator is
 /// between groups, and answers with a manifest:
 /// "id <id>\nlsn <position>\nepoch <epoch>\nhistory <e:pos,...>\n" then "<idx>\t<size>\t<relpath>\n".
@@ -477,8 +600,9 @@ fn snapshotBegin(fd: c_int, src: Source, conn: c.duckdb_connection, a: std.mem.A
     const log = src.log;
     const owner: u64 = std.math.maxInt(u64) - 1;
     const t0 = msNow();
+    snapSweep(t0);
     while (!wlog.lockWrites(owner, 1000)) {
-        if (msNow() - t0 > 600_000) return send(fd, 'E', "snapshot: a write transaction kept the write lock for 10 minutes");
+        if (msNow() - t0 > snap_lock_wait_ms) return send(fd, 'E', "snapshot: a write transaction kept the write lock for 4 minutes");
     }
     defer wlog.unlockWrites(owner);
     dblock.lock();
@@ -490,6 +614,13 @@ fn snapshotBegin(fd: c_int, src: Source, conn: c.duckdb_connection, a: std.mem.A
     const root = snapRoot(a, src.db_path) catch return false;
     const dir = std.fmt.allocPrint(a, "{s}/{s}", .{ root, id }) catch return false;
     if (!dlog.makeDirs(dir)) return send(fd, 'E', "snapshot: cannot create the snapshot directory");
+    snapTrack(id, t0, true);
+    // Until the manifest is sent, a failure removes the copy here.
+    var sent = false;
+    defer if (!sent) {
+        snapUntrack(id);
+        removeTree(dir);
+    };
 
     var files: std.ArrayList([]const u8) = .empty;
     const main = src.db_path;
@@ -505,7 +636,9 @@ fn snapshotBegin(fd: c_int, src: Source, conn: c.duckdb_connection, a: std.mem.A
         }
     }
     const hist = src.history.text(a) catch return false;
-    return sendSnapshot(fd, src, a, id, lsn, src.history.current(), hist, dir, files.items, t0, send);
+    snapTrack(id, msNow(), false);
+    sent = sendSnapshot(fd, src, a, id, lsn, src.history.current(), hist, dir, files.items, t0, send);
+    return sent;
 }
 
 /// S on a relay: parks the applier, then copies the replica's own files: the DuckDB file, its
@@ -564,6 +697,7 @@ fn sendSnapshot(fd: c_int, src: Source, a: std.mem.Allocator, id: []const u8, ls
         man.print(a, "{d}\t{d}\t{s}\n", .{ idx, size, shown }) catch return false;
     }
     std.debug.print("duck: snapshot {s} taken at log position {d} in {d} ms\n", .{ id, lsn, msNow() - t0 });
+    snapTrack(id, msNow(), true);
     return send(fd, 'B', man.items);
 }
 
@@ -581,6 +715,7 @@ fn snapshotRead(fd: c_int, src: Source, payload: []const u8, a: std.mem.Allocato
     const off = r.int(u64) orelse return send(fd, 'E', "bad snapshot read request");
     const len = @min(r.int(u32) orelse return send(fd, 'E', "bad snapshot read request"), 32 * 1024 * 1024);
     if (!validId(id)) return send(fd, 'E', "bad snapshot id");
+    snapTrack(id, msNow(), false);
     const root = snapRoot(a, src.db_path) catch return false;
     const p = std.fmt.allocPrintSentinel(a, "{s}/{s}/{d}", .{ root, id, idx }, 0) catch return false;
     const f = c.open(p.ptr, c.O_RDONLY);
@@ -601,9 +736,8 @@ fn snapshotEnd(fd: c_int, src: Source, payload: []const u8, send: Send) bool {
     var r: Reader = .{ .b = payload };
     const id = r.str() orelse return send(fd, 'E', "bad snapshot end request");
     if (!validId(id)) return send(fd, 'E', "bad snapshot id");
-    var pb: [1100]u8 = undefined;
-    const p = std.fmt.bufPrint(&pb, "{s}.snap/{s}", .{ src.db_path, id }) catch return false;
-    removeTree(p);
+    snapUntrack(id);
+    snapRemove(src.db_path, id);
     return send(fd, 'C', "SNAPSHOT END");
 }
 
@@ -614,7 +748,7 @@ fn status(fd: c_int, src: Source, a: std.mem.Allocator, send: Send) bool {
     const end = log.flushedPos();
     const cur = historyCurrent(src);
     _ = c.pthread_mutex_lock(&g_rmu);
-    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"last_commit\":{d},\"log_start\":{d},\"log_bytes\":{d},\"sync_replicas\":{d},\"sync_waits\":{d},\"sync_timeouts\":{d},\"max_replicas\":{d},\"replicas\":[", .{ cur, end, wlog.lastCommit(), log.firstPos(), log.sizeBytes(), replog.settings.sync_replicas, g_sync_waits, g_sync_timeouts, replog.settings.max_replicas }) catch {
+    out.print(a, "{{\"role\":\"primary\",\"epoch\":{d},\"flushed\":{d},\"last_commit\":{d},\"log_start\":{d},\"log_bytes\":{d},\"sync_replicas\":{d},\"sync_waits\":{d},\"sync_timeouts\":{d},\"max_replicas\":{d},\"replicas\":[", .{ cur, end, wlog.lastCommit(), log.firstPos(), log.sizeBytes(), replog.syncWant(), g_sync_waits, g_sync_timeouts, replog.settings.max_replicas }) catch {
         _ = c.pthread_mutex_unlock(&g_rmu);
         return false;
     };

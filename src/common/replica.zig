@@ -310,6 +310,27 @@ fn connectLog() ?*c.PGconn {
     return null;
 }
 
+/// The SQL of the functions a replica calls on the primary. duck_compat has them in another
+/// schema, taking the name of the database first (`db`).
+pub const Rpc = struct {
+    snapshot_begin: [:0]const u8 = "SELECT duck.snapshot_begin()",
+    snapshot_read: [:0]const u8 = "SELECT duck.snapshot_read($1, $2::int, $3::bigint, $4::int)",
+    snapshot_end: [:0]const u8 = "SELECT duck.snapshot_end($1)::text",
+    log_read: [:0]const u8 = "SELECT duck.log_read($1::bigint, $2::int, $3::int, $4::bigint, $5::bigint, $6::bigint, $7)",
+    db: ?[:0]const u8 = null,
+};
+
+pub var g_rpc: Rpc = .{};
+
+/// callBytes for one of the functions of g_rpc: the database name goes first when it has one.
+fn callRpc(conn: *c.PGconn, sql: [:0]const u8, params: []const [:0]const u8, out: *std.ArrayList(u8), a: std.mem.Allocator) bool {
+    const db = g_rpc.db orelse return callBytes(conn, sql, params, out, a);
+    var all: [8][:0]const u8 = undefined;
+    all[0] = db;
+    for (params, 0..) |p, i| all[i + 1] = p;
+    return callBytes(conn, sql, all[0 .. params.len + 1], out, a);
+}
+
 fn connectPrimary() ?*c.PGconn {
     const info = g_primary_info;
     const conn = c.PQconnectdb(info.ptr) orelse return null;
@@ -424,7 +445,7 @@ fn copySnapshot(db_path: []const u8, should_stop: ?*const fn () bool) !State {
     defer c.PQfinish(conn);
     const t0 = msNow();
     var buf: std.ArrayList(u8) = .empty;
-    if (!callBytes(conn, "SELECT duck.snapshot_begin()", &.{}, &buf, a)) return error.Primary;
+    if (!callRpc(conn, g_rpc.snapshot_begin, &.{}, &buf, a)) return error.Primary;
     const man = try Manifest.parse(try a.dupe(u8, buf.items), a);
     const rdir = try replDir(a, db_path);
     const staging = try std.fmt.allocPrint(a, "{s}/staging", .{rdir});
@@ -432,6 +453,13 @@ fn copySnapshot(db_path: []const u8, should_stop: ?*const fn () bool) !State {
     if (!dlog.makeDirs(staging)) return error.Staging;
     var total: u64 = 0;
     const id_z = try a.dupeSentinel(u8, man.id, 0);
+    // The primary keeps a copy of its files for this snapshot until it is told the copy is no
+    // longer needed: tell it on every way out of the download, not only on success.
+    var ended = false;
+    defer if (!ended) {
+        const params = [_][:0]const u8{id_z};
+        _ = callRpc(conn, g_rpc.snapshot_end, &params, &buf, a);
+    };
     for (man.entries.items) |e| {
         const dst = try std.fmt.allocPrintSentinel(a, "{s}/{d}", .{ staging, e.idx }, 0);
         const fd = c.open(dst.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, @as(c_uint, 0o600));
@@ -442,7 +470,7 @@ fn copySnapshot(db_path: []const u8, should_stop: ?*const fn () bool) !State {
             if (should_stop) |stop| if (stop()) return error.Stopped;
             const want: u32 = @intCast(@min(@as(u64, snap_chunk), e.size - off));
             const params = [_][:0]const u8{ id_z, num(a, e.idx), num(a, off), num(a, want) };
-            if (!callBytes(conn, "SELECT duck.snapshot_read($1, $2::int, $3::bigint, $4::int)", &params, &buf, a)) return error.Primary;
+            if (!callRpc(conn, g_rpc.snapshot_read, &params, &buf, a)) return error.Primary;
             if (buf.items.len == 0) return error.ShortSnapshot;
             var w: usize = 0;
             while (w < buf.items.len) {
@@ -457,7 +485,8 @@ fn copySnapshot(db_path: []const u8, should_stop: ?*const fn () bool) !State {
     }
     {
         const params = [_][:0]const u8{id_z};
-        _ = callBytes(conn, "SELECT duck.snapshot_end($1)::text", &params, &buf, a);
+        _ = callRpc(conn, g_rpc.snapshot_end, &params, &buf, a);
+        ended = true;
     }
 
     // Install: drop what an earlier snapshot put here, then move the new files into place.
@@ -877,7 +906,7 @@ pub fn run(db_path: []const u8, key_hex: []const u8, start: State, should_stop: 
             num(a, log.flushedPos()),   num(a, appliedPos()),      num(a, recv_epoch),
             name_z,
         };
-        if (!callBytes(conn.?, "SELECT duck.log_read($1::bigint, $2::int, $3::int, $4::bigint, $5::bigint, $6::bigint, $7)", &params, &buf, gpa) or buf.items.len < 9) {
+        if (!callRpc(conn.?, g_rpc.log_read, &params, &buf, gpa) or buf.items.len < 9) {
             c.PQfinish(conn.?);
             conn = null;
             setStatus("connected", false);

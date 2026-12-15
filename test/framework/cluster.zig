@@ -49,6 +49,15 @@ pub const Cluster = struct {
         };
     }
 
+    /// Makes duck_compat loadable by this cluster (zig-out/lib/libduck_compat), for tests that
+    /// put it in shared_preload_libraries.
+    pub fn linkCompat(self: *Cluster) !void {
+        const root = try Dir.cwd().realPathFileAlloc(self.io, projectRoot(), self.gpa);
+        const lib = try std.fmt.allocPrint(self.gpa, "{s}/zig-out/lib/libduck_compat" ++ dl_suffix, .{root});
+        try Dir.cwd().access(self.io, lib, .{});
+        try Dir.cwd().symLink(self.io, lib, try std.fmt.allocPrint(self.gpa, "{s}/duck_compat" ++ dl_suffix, .{self.extlib}), .{});
+    }
+
     /// Stops the server and removes the work directory unless KEEP_WORK is set or the test failed.
     pub fn deinit(self: *Cluster, failed: bool) void {
         self.stop();
@@ -414,6 +423,16 @@ pub const Cluster = struct {
     /// Result of a psql run that may fail on purpose.
     pub const Outcome = struct { ok: bool, out: []const u8, err: []const u8 };
 
+    /// Runs a program and returns its outcome instead of failing.
+    pub fn runOutcome(self: *Cluster, argv: []const []const u8) !Outcome {
+        const r = try run(self, argv);
+        return .{ .ok = exitedOk(r.term), .out = std.mem.trim(u8, r.stdout, " \r\n\t"), .err = r.stderr };
+    }
+
+    pub fn bin(self: *Cluster, name: []const u8) []const u8 {
+        return self.pg_bin_path(name);
+    }
+
     /// Runs `sql` with psql -c and returns the outcome instead of failing.
     pub fn psqlOutcome(self: *Cluster, db: []const u8, sql: []const u8) !Outcome {
         const port = try std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port});
@@ -462,6 +481,14 @@ pub const Cluster = struct {
         const p = try self.path(name);
         try writeFile(self.io, p, data);
         return p;
+    }
+
+    /// Runs every statement of the SQL file at `file` (unaligned output with command tags), going
+    /// on after errors, and returns what psql printed on stdout and stderr.
+    pub fn psqlScript(self: *Cluster, db: []const u8, file: []const u8) !Outcome {
+        const port = try std.fmt.allocPrint(self.gpa, "{d}", .{self.pg_port});
+        const r = try run(self, &.{ "psql", "-X", "-A", "-h", self.sock, "-p", port, "-U", self.user, "-d", db, "-f", file });
+        return .{ .ok = exitedOk(r.term), .out = std.mem.trim(u8, r.stdout, " \r\n\t"), .err = r.stderr };
     }
 
     /// Runs the SQL file at `file` through psql (-f) and returns trimmed stdout.

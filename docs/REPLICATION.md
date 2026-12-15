@@ -146,15 +146,19 @@ then copies a snapshot because it has no replica state.
 
 ### Synchronous commit and read-your-writes
 
-With `duck.sync_replicas = N` (default 1), a commit on the primary answers only once N
-replicas have it in their own log on disk, or `duck.sync_timeout` (default 10 s) has passed.
-Other transactions run meanwhile; only the committing client waits. A replica that has not
-asked for the log in the last 5 s (a connected one asks at least every 500 ms) no longer
-counts, so with fewer live replicas than N a commit waits for the live ones, and with none it
-does not wait. When the timeout passes the commit still answers: the primary logs a WARNING
-in its server log (at most every 10 s) and counts it in `sync_timeouts` of
-`duck.replication_status()`. A primary that just restarted counts its replicas again from
-their next log request, so its first commits may answer before a replica has them.
+With `duck.sync_replicas = N` (default 0), a commit on the primary answers only once N
+replicas have it in their own log on disk, as Postgres does with
+`synchronous_standby_names`. Other transactions run meanwhile; only the committing client
+waits. The commit waits however long the replicas are gone, connected or not: when a replica
+is down for good, lower `duck.sync_replicas` (for example `ALTER SYSTEM SET
+duck.sync_replicas = 0` and `SELECT pg_reload_conf()`), and the waiting commits answer
+within a second. Raise it only once the standbys exist: with it set and no standby, every
+commit waits. After a promotion, set it on the new primary to the number of standbys that
+follow it.
+
+`duck.sync_timeout` (default 0: no limit) is an escape Postgres does not have: with it set, a
+commit that waited that long answers anyway, the primary logs a WARNING in its server log
+(at most every 10 s) and counts it in `sync_timeouts` of `duck.replication_status()`.
 
 Each replica receives on one thread and applies on another, so a slow apply never holds a
 commit back; applying is what `duck.wait_seq` waits for.
@@ -169,8 +173,8 @@ run `SELECT duck.wait_seq(<seq>)` on the replica before reading. Both are open t
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `duck.sync_replicas` | `1` | Replicas that must have a commit on disk before it answers. `0`: answer at once. Needs a restart. |
-| `duck.sync_timeout` | `10s` | Longest a commit waits for them. Needs a restart. |
+| `duck.sync_replicas` | `0` | Replicas that must have a commit on disk before it answers. `0`: answer at once. Changes on a reload. |
+| `duck.sync_timeout` | `0` | Longest a commit waits for them, then it answers with a warning. `0`: no limit. Needs a restart. |
 
 ### Limits of this version
 

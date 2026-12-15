@@ -12,8 +12,13 @@ pub const Settings = struct {
     lock_timeout_ms: u32 = 60_000,
     /// Replicas that must have a commit in their own log before the commit is answered.
     sync_replicas: u32 = 1,
-    /// How long a commit waits for those replicas before it answers with a warning.
+    /// How long a commit waits for those replicas before it answers with a warning
+    /// (0: no limit).
     sync_timeout_ms: u32 = 10_000,
+    /// Wait like Postgres's synchronous_standby_names: a commit waits for `sync_replicas`
+    /// replicas whether or not they are connected, until they confirm it, the number is
+    /// lowered (`sync_replicas_now`) or the server stops. Off: only live replicas count.
+    sync_strict: bool = false,
     /// This server is a hot standby: the worker replays the primary's log instead of streaming.
     standby: bool = false,
     /// libpq connection string to the primary (standby only).
@@ -39,6 +44,22 @@ pub fn applyLogSegmentEnv() void {
 /// Set by the extension: 1 while the server is a hot standby, 0 once it is promoted.
 pub var in_recovery: ?*const fn () callconv(.c) c_int = null;
 
+/// Set by the extension: the current duckpg.sync_replicas (it changes on a configuration
+/// reload), and whether the server is stopping.
+pub var sync_replicas_now: ?*const fn () callconv(.c) c_int = null;
+pub var should_stop: ?*const fn () callconv(.c) c_int = null;
+
+/// Replicas a commit waits for now.
+pub fn syncWant() u32 {
+    const f = sync_replicas_now orelse return settings.sync_replicas;
+    return @intCast(@max(f(), 0));
+}
+
+pub fn stopping() bool {
+    const f = should_stop orelse return false;
+    return f() != 0;
+}
+
 pub const Class = enum { read, write, begin, commit, rollback };
 
 fn sym(t: sqllex.Tok, s: []const u8) bool {
@@ -48,6 +69,18 @@ fn sym(t: sqllex.Tok, s: []const u8) bool {
 /// Sorts one SQL statement into read, write or transaction control. Anything that is not
 /// clearly a read counts as a write, so it is logged and replayed.
 pub fn classify(sql: []const u8) Class {
+    return classifyAs(sql, true);
+}
+
+/// True when the statement changes no data and no catalog: a read, or a read that only takes
+/// sequence values (SELECT nextval('s')). DuckDB writes a sequence's counter to its WAL only
+/// when a transaction that changed something used it, so a transaction made of such
+/// statements leaves the counter in memory only.
+pub fn pureRead(sql: []const u8) bool {
+    return classifyAs(sql, false) == .read;
+}
+
+fn classifyAs(sql: []const u8, seq_writes: bool) Class {
     var lx: sqllex.Lexer = .{ .sql = sql };
     var first: ?sqllex.Tok = null;
     var second: ?sqllex.Tok = null;
@@ -74,8 +107,9 @@ pub fn classify(sql: []const u8) Class {
         return .read;
     }
     const reads = [_][]const u8{ "SELECT", "FROM", "VALUES", "TABLE", "SHOW", "DESCRIBE", "SUMMARIZE" };
-    for (reads) |r| if (sqllex.kw(f, r)) return if (seq_fn) .write else .read;
-    if (sqllex.kw(f, "WITH")) return if (writes or seq_fn) .write else .read;
+    const seq = seq_fn and seq_writes;
+    for (reads) |r| if (sqllex.kw(f, r)) return if (seq) .write else .read;
+    if (sqllex.kw(f, "WITH")) return if (writes or seq) .write else .read;
     return .write;
 }
 
@@ -161,6 +195,15 @@ test "classify" {
     try T.expectEqual(Class.write, classify("CREATE TABLE t(a int)"));
     try T.expectEqual(Class.write, classify("PRAGMA foo"));
     try T.expectEqual(Class.read, classify("SELECT 'insert into x'"));
+}
+
+test "pureRead" {
+    const T = std.testing;
+    try T.expect(pureRead("SELECT nextval('s')"));
+    try T.expect(pureRead("WITH x AS (SELECT nextval('s') AS v) SELECT v FROM x"));
+    try T.expect(!pureRead("INSERT INTO t VALUES (nextval('s'))"));
+    try T.expect(!pureRead("COMMENT ON SEQUENCE s IS NULL"));
+    try T.expect(!pureRead("BEGIN"));
 }
 
 test "nondeterministic" {
