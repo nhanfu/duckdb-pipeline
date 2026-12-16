@@ -1297,6 +1297,7 @@ fn alterAddConstraint(out: *std.ArrayList(u8), sess: *Session, conn: c.duckdb_co
     for (dep_indexes.items) |ix| {
         if (failure == null) failure = try execMessage(al, conn, ix);
     }
+    if (failure == null and fks.len > 0) failure = try fkValidate(al, conn, table, fks);
     if (txn == 'I') {
         if (failure != null) {
             _ = try execMessage(al, conn, "ROLLBACK");
@@ -1682,10 +1683,7 @@ fn registerForeignKeys(a: std.mem.Allocator, conn: c.duckdb_connection, child: [
     if (execMessage(a, conn, "CREATE TABLE IF NOT EXISTS _pg_fk(child VARCHAR, child_col VARCHAR, parent VARCHAR, parent_col VARCHAR, action VARCHAR)") catch null) |msg| return msg;
     for (fks) |fk0| {
         var fk = fk0;
-        if (fk.parent_col.len == 0) {
-            const pk = (try firstCell(a, conn, try std.fmt.allocPrint(a, "SELECT array_to_string(constraint_column_names, ',') FROM duckdb_constraints() WHERE constraint_type = 'PRIMARY KEY' AND table_name = '{s}'", .{fk.parent}))) orelse return try std.fmt.allocPrint(a, "there is no unique constraint matching given keys for referenced table \"{s}\"", .{fk.parent});
-            fk.parent_col = pk;
-        }
+        fk.parent_col = (try resolvedParentCol(a, conn, fk.parent, fk.parent_col)) orelse return try std.fmt.allocPrint(a, "there is no unique constraint matching given keys for referenced table \"{s}\"", .{fk.parent});
         if (try execMessage(a, conn, try std.fmt.allocPrint(a, "INSERT INTO _pg_fk VALUES ('{s}', '{s}', '{s}', '{s}', '{s}')", .{ child, fk.child_col, fk.parent, fk.parent_col, fk.action }))) |msg| return msg;
     }
     return null;
@@ -1861,18 +1859,67 @@ fn fkInvolved(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8
     return as_parent.len > 0;
 }
 
-fn fkViolation(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8, is_update: bool) !?[]const u8 {
+fn isIdentByte(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+fn mentionsColumn(text: []const u8, col: []const u8) bool {
+    if (col.len == 0) return false;
+    var i: usize = 0;
+    while (std.ascii.findIgnoreCasePos(text, i, col)) |p| {
+        const before_ok = p == 0 or !isIdentByte(text[p - 1]);
+        const after = p + col.len;
+        const after_ok = after >= text.len or !isIdentByte(text[after]);
+        if (before_ok and after_ok) return true;
+        i = p + 1;
+    }
+    return false;
+}
+
+fn setClauseOf(sql: []const u8) []const u8 {
+    const start = std.ascii.findIgnoreCase(sql, " SET ") orelse return sql;
+    const end = std.ascii.findIgnoreCasePos(sql, start, " WHERE ") orelse sql.len;
+    return sql[start..end];
+}
+
+fn maxRowid(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8) i64 {
+    const cell = (firstCell(a, conn, std.fmt.allocPrint(a, "SELECT coalesce(max(rowid), -1)::varchar FROM \"{s}\"", .{table}) catch return -1) catch return -1) orelse return -1;
+    return std.fmt.parseInt(i64, cell, 10) catch -1;
+}
+
+fn resolvedParentCol(a: std.mem.Allocator, conn: c.duckdb_connection, parent: []const u8, col: []const u8) !?[]const u8 {
+    if (col.len > 0) return col;
+    return try firstCell(a, conn, try std.fmt.allocPrint(a, "SELECT array_to_string(constraint_column_names, ',') FROM duckdb_constraints() WHERE constraint_type = 'PRIMARY KEY' AND table_name = '{s}'", .{parent}));
+}
+
+fn orphanCount(a: std.mem.Allocator, conn: c.duckdb_connection, r: FkRow, since: i64) !?[]const u8 {
+    const pc = (try resolvedParentCol(a, conn, r.parent, r.parent_col)) orelse return null;
+    const filter = if (since >= 0) try std.fmt.allocPrint(a, " AND x.rowid > {d}", .{since}) else "";
+    return try firstCell(a, conn, try std.fmt.allocPrint(a, "SELECT count(*)::varchar FROM \"{s}\" x WHERE x.\"{s}\" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM \"{s}\" y WHERE y.\"{s}\" = x.\"{s}\"){s}", .{ r.child, r.child_col, r.parent, pc, r.child_col, filter }));
+}
+
+fn fkViolation(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8, is_update: bool, since: i64, set_text: []const u8) !?[]const u8 {
     for (try fkRowsWhere(a, conn, "child", table)) |r| {
-        const sql = try std.fmt.allocPrint(a, "SELECT count(*)::varchar FROM \"{s}\" x WHERE x.\"{s}\" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM \"{s}\" y WHERE y.\"{s}\" = x.\"{s}\")", .{ r.child, r.child_col, r.parent, r.parent_col, r.child_col });
-        const cell = (try firstCell(a, conn, sql)) orelse continue;
-        if (!std.mem.eql(u8, cell, "0")) return try std.fmt.allocPrint(a, "insert or update on table \"{s}\" violates foreign key constraint", .{r.child});
+        if (is_update and !mentionsColumn(set_text, r.child_col)) continue;
+        const bad = (try orphanCount(a, conn, r, if (is_update) -1 else since)) orelse return try std.fmt.allocPrint(a, "could not check the foreign key on table \"{s}\"", .{table});
+        if (!std.mem.eql(u8, bad, "0")) return try std.fmt.allocPrint(a, "insert or update on table \"{s}\" violates foreign key constraint", .{r.child});
     }
     if (is_update) {
         for (try fkRowsWhere(a, conn, "parent", table)) |r| {
-            const sql = try std.fmt.allocPrint(a, "SELECT count(*)::varchar FROM \"{s}\" x WHERE x.\"{s}\" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM \"{s}\" y WHERE y.\"{s}\" = x.\"{s}\")", .{ r.child, r.child_col, r.parent, r.parent_col, r.child_col });
-            const cell = (try firstCell(a, conn, sql)) orelse continue;
-            if (!std.mem.eql(u8, cell, "0")) return try std.fmt.allocPrint(a, "update or delete on table \"{s}\" violates foreign key constraint on table \"{s}\"", .{ table, r.child });
+            if (!mentionsColumn(set_text, r.parent_col)) continue;
+            const bad = (try orphanCount(a, conn, r, -1)) orelse return try std.fmt.allocPrint(a, "could not check the foreign key on table \"{s}\"", .{table});
+            if (!std.mem.eql(u8, bad, "0")) return try std.fmt.allocPrint(a, "update or delete on table \"{s}\" violates foreign key constraint on table \"{s}\"", .{ table, r.child });
         }
+    }
+    return null;
+}
+
+fn fkValidate(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8, fks: []const FkDef) !?[]const u8 {
+    for (fks) |fk| {
+        const pc = (try resolvedParentCol(a, conn, fk.parent, fk.parent_col)) orelse return try std.fmt.allocPrint(a, "there is no unique constraint matching given keys for referenced table \"{s}\"", .{fk.parent});
+        const r = FkRow{ .child = table, .child_col = fk.child_col, .parent = fk.parent, .parent_col = pc, .action = fk.action };
+        const bad = (try orphanCount(a, conn, r, -1)) orelse return try std.fmt.allocPrint(a, "could not check the foreign key on table \"{s}\"", .{table});
+        if (!std.mem.eql(u8, bad, "0")) return try std.fmt.allocPrint(a, "insert or update on table \"{s}\" violates foreign key constraint", .{table});
     }
     return null;
 }
@@ -1890,16 +1937,15 @@ fn simpleChecked(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, 
     const before = out.items.len;
     const auto = txn == 'I';
     if (auto) _ = try execMessage(a, conn, "BEGIN TRANSACTION");
+    const since: i64 = if (is_insert) maxRowid(a, conn, table) else -1;
     const new_txn = try simpleOne(a, out, sess, part, txn);
     if (hasErrorIn(out.items[before..])) {
         if (auto) _ = try execMessage(a, conn, "ROLLBACK");
         return new_txn;
     }
-    if (try fkViolation(a, conn, table, is_update)) |msg| {
+    if (try fkViolation(a, conn, table, is_update, since, setClauseOf(part))) |msg| {
         out.shrinkRetainingCapacity(before);
-        if (auto) {
-            _ = try execMessage(a, conn, "ROLLBACK");
-        }
+        if (auto) _ = try execMessage(a, conn, "ROLLBACK");
         try wire.errorResponse(out, gpa, "23503", msg);
         return if (auto) 'I' else failed(new_txn);
     }
@@ -3414,6 +3460,35 @@ test "a column-level REFERENCES without a column list keeps the columns after it
     try std.testing.expect(std.mem.indexOf(u8, missing[0].body, "C23503\x00") != null or std.mem.indexOf(u8, missing[1].body, "C23503\x00") != null);
     _ = try runSimple(link, aa, "DELETE FROM nl_cat WHERE id = 1");
     try std.testing.expect(showed(try runSimple(link, aa, "SELECT parent_id FROM nl_mod WHERE id = 5"), ""));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "ALTER TABLE ADD FOREIGN KEY is refused while a row refers to a missing parent, as in Postgres" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-fk-validate";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE vf_p(id int PRIMARY KEY)");
+    _ = try runSimple(link, aa, "CREATE TABLE vf_c(id int PRIMARY KEY, pid int)");
+    _ = try runSimple(link, aa, "INSERT INTO vf_c VALUES (1, 99)");
+    const add = try runSimple(link, aa, "ALTER TABLE vf_c ADD CONSTRAINT vf_c_pid_fk FOREIGN KEY (pid) REFERENCES vf_p(id)");
+    try std.testing.expect(hasTag(add, 'E'));
+    try std.testing.expect(std.mem.indexOf(u8, add[0].body, "C23503\x00") != null or std.mem.indexOf(u8, add[1].body, "C23503\x00") != null);
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM vf_c"), "1"));
 
     try link.writeAll(try Client.frame(aa, 'X', ""));
     thread.join();
