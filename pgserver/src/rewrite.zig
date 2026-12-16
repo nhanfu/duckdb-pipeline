@@ -198,10 +198,72 @@ pub fn rewriteJsonMerge(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
     return cur;
 }
 
+fn unnestArgsEnd(sql: []const u8, open: usize) ?usize {
+    var depth: usize = 0;
+    var i = open;
+    var quote: u8 = 0;
+    while (i < sql.len) : (i += 1) {
+        const ch = sql[i];
+        if (quote != 0) {
+            if (ch == quote) quote = 0;
+            continue;
+        }
+        switch (ch) {
+            '\'', '"' => quote = ch,
+            '(', '[' => depth += 1,
+            ')', ']' => {
+                depth -= 1;
+                if (depth == 0) return i;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn rewriteUnnestFrom(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    var cur: []const u8 = sql;
+    while (std.ascii.findIgnoreCasePos(cur, 0, "FROM UNNEST(")) |at| {
+        const open = at + "FROM UNNEST".len;
+        const close = unnestArgsEnd(cur, open) orelse break;
+        var parts: std.ArrayList(u8) = .empty;
+        var depth: usize = 0;
+        var quote: u8 = 0;
+        var arg_start = open + 1;
+        var n: usize = 0;
+        var i = open + 1;
+        while (i <= close) : (i += 1) {
+            const ch = cur[i];
+            if (quote != 0) {
+                if (ch == quote) quote = 0;
+                continue;
+            }
+            if (i == close or (ch == ',' and depth == 0)) {
+                const arg = std.mem.trim(u8, cur[arg_start..i], " \t\r\n");
+                if (n > 0) try parts.appendSlice(a, ", ");
+                try parts.appendSlice(a, try std.fmt.allocPrint(a, "unnest({s}) AS c{d}", .{ arg, n + 1 }));
+                n += 1;
+                arg_start = i + 1;
+                continue;
+            }
+            switch (ch) {
+                '\'', '"' => quote = ch,
+                '(', '[' => depth += 1,
+                ')', ']' => depth -= 1,
+                else => {},
+            }
+        }
+        const replaced = try std.fmt.allocPrint(a, "FROM (SELECT {s}) AS u{s}", .{ parts.items, cur[close + 1 ..] });
+        cur = try std.fmt.allocPrint(a, "{s}{s}", .{ cur[0..at], replaced });
+    }
+    return cur;
+}
+
 pub fn rewriteStatement(a: std.mem.Allocator, conn: c.duckdb_connection, sql: []const u8) ![]const u8 {
     const serial = try rewriteSerial(a, conn, sql);
     const typed = try rewriteTypes(a, serial);
     const json = try replaceWordOutsideQuotes(a, typed, "jsonb", "JSON");
     const merged = try rewriteJsonMerge(a, json);
-    return nameUnnamedIndex(a, merged);
+    const unnest = try rewriteUnnestFrom(a, merged);
+    return nameUnnamedIndex(a, unnest);
 }

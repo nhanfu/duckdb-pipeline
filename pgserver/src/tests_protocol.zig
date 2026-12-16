@@ -483,3 +483,30 @@ test "the server refuses a wrong password, and serves DDL, writes and reads over
     try good.writeAll(try ts.Client.frame(aa, 'X', ""));
     thread.join();
 }
+
+test "UNNEST of several arrays in FROM inserts one row per position, as in Postgres" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-unnest";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try ts.connectTo(io, port);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE un_t(id int, name varchar)");
+    _ = try ts.runSimple(link, aa, "INSERT INTO un_t(id, name) SELECT * FROM UNNEST(ARRAY[1, 2], ARRAY['x', 'y'])");
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM un_t"), "2"));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT name FROM un_t WHERE id = 2"), "y"));
+
+    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
+    thread.join();
+}
