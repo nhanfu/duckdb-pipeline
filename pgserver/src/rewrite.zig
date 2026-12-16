@@ -259,11 +259,23 @@ fn rewriteUnnestFrom(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
     return cur;
 }
 
+fn dropBtreeUsing(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    if (!std.ascii.startsWithIgnoreCase(sql, "CREATE") or std.ascii.findIgnoreCase(sql, " INDEX ") == null) return sql;
+    var cur: []const u8 = sql;
+    while (std.ascii.findIgnoreCasePos(cur, 0, " USING btree")) |at| {
+        const end = at + " USING btree".len;
+        if (end < cur.len and common.isIdentChar(cur[end])) break;
+        cur = try std.fmt.allocPrint(a, "{s}{s}", .{ cur[0..at], cur[end..] });
+    }
+    return cur;
+}
+
 pub fn rewriteStatement(a: std.mem.Allocator, conn: c.duckdb_connection, sql: []const u8) ![]const u8 {
     const serial = try rewriteSerial(a, conn, sql);
     const typed = try rewriteTypes(a, serial);
     const json = try replaceWordOutsideQuotes(a, typed, "jsonb", "JSON");
     const merged = try rewriteJsonMerge(a, json);
     const unnest = try rewriteUnnestFrom(a, merged);
-    return nameUnnamedIndex(a, unnest);
+    const btree = try dropBtreeUsing(a, unnest);
+    return nameUnnamedIndex(a, btree);
 }

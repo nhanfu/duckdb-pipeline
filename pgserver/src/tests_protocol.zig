@@ -510,3 +510,30 @@ test "UNNEST of several arrays in FROM inserts one row per position, as in Postg
     try link.writeAll(try ts.Client.frame(aa, 'X', ""));
     thread.join();
 }
+
+test "CREATE INDEX ... USING btree is accepted, and the index exists" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-btree";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try ts.connectTo(io, port);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE bt_t(id int, code varchar)");
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE INDEX bt_ix ON bt_t USING btree (code)"), 'E'));
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE UNIQUE INDEX bt_uq ON bt_t USING BTREE (id)"), 'E'));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM duckdb_indexes() WHERE index_name IN ('bt_ix', 'bt_uq')"), "2"));
+
+    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
+    thread.join();
+}
