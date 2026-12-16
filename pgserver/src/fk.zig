@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("duckc");
 const wire = @import("wire");
 const common = @import("common.zig");
+const db = @import("db.zig");
 const savepoint = @import("savepoint.zig");
 const session = @import("session.zig");
 
@@ -77,6 +78,7 @@ pub fn registerForeignKeys(a: std.mem.Allocator, conn: c.duckdb_connection, chil
         fk.parent_col = (try resolvedParentCol(a, conn, fk.parent, fk.parent_col)) orelse return try std.fmt.allocPrint(a, "there is no unique constraint matching given keys for referenced table \"{s}\"", .{fk.parent});
         if (try common.execMessage(a, conn, try std.fmt.allocPrint(a, "INSERT INTO _pg_fk VALUES ('{s}', '{s}', '{s}', '{s}', '{s}')", .{ child, fk.child_col, fk.parent, fk.parent_col, fk.action }))) |msg| return msg;
     }
+    try db.refreshFkCatalog(conn);
     return null;
 }
 
@@ -140,7 +142,10 @@ pub fn createWithForeignKeys(out: *std.ArrayList(u8), sess: *session.Session, co
         try wire.errorResponse(out, common.gpa, common.sqlStateOf(msg), common.messageOf(common.sqlStateOf(msg), msg));
         return common.failed(txn);
     }
-    if (txn == 'T') try sess.sp.ddl.append(al, .{ .sql = stripped });
+    if (txn == 'T') {
+        try session.logNextvalSequences(sess, stripped);
+        try sess.sp.ddl.append(al, .{ .sql = stripped });
+    }
     try wire.commandComplete(out, common.gpa, "CREATE TABLE");
     return txn;
 }
@@ -226,7 +231,7 @@ pub fn stripForeignKeys(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
         while (start > 0 and cur[start - 1] == ' ') start -= 1;
         cur = try std.fmt.allocPrint(a, "{s}{s}", .{ cur[0..start], cur[end..] });
     }
-    return cur;
+    return try a.dupe(u8, cur);
 }
 
 pub fn fkInvolved(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8, is_update: bool) bool {
@@ -325,4 +330,49 @@ pub fn simpleChecked(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *sessi
     }
     if (auto) _ = try common.execMessage(a, conn, "COMMIT");
     return new_txn;
+}
+
+pub fn dropForeignKey(out: *std.ArrayList(u8), sess: *session.Session, conn: c.duckdb_connection, sql: []const u8, txn: u8) !?u8 {
+    var w = std.mem.tokenizeAny(u8, sql, " \t\r\n;");
+    if (!std.ascii.eqlIgnoreCase(w.next() orelse "", "ALTER")) return null;
+    if (!std.ascii.eqlIgnoreCase(w.next() orelse "", "TABLE")) return null;
+    const child = std.mem.trim(u8, w.next() orelse return null, "\"");
+    if (!std.ascii.eqlIgnoreCase(w.next() orelse "", "DROP")) return null;
+    if (!std.ascii.eqlIgnoreCase(w.next() orelse "", "CONSTRAINT")) return null;
+    var name_tok = w.next() orelse return null;
+    var if_exists = false;
+    if (std.ascii.eqlIgnoreCase(name_tok, "IF")) {
+        if_exists = true;
+        _ = w.next();
+        name_tok = w.next() orelse return null;
+    }
+    const cname = std.mem.trim(u8, name_tok, "\"");
+    const al = sess.ext.alloc();
+    const prefix = try std.fmt.allocPrint(al, "{s}_", .{child});
+    const suffix = "_fkey";
+    if (!std.mem.startsWith(u8, cname, prefix) or !std.mem.endsWith(u8, cname, suffix) or cname.len <= prefix.len + suffix.len) return null;
+    const col = cname[prefix.len .. cname.len - suffix.len];
+    if (!common.tableExistsNow(al, conn, "_pg_fk")) {
+        if (if_exists) return try commandOk(out, txn);
+        try wire.errorResponse(out, common.gpa, "42704", try std.fmt.allocPrint(al, "constraint \"{s}\" of relation \"{s}\" does not exist", .{ cname, child }));
+        return common.failed(txn);
+    }
+    const found = try common.firstCell(al, conn, try std.fmt.allocPrint(al, "SELECT count(*)::varchar FROM _pg_fk WHERE child = '{s}' AND child_col = '{s}'", .{ child, col })) orelse "0";
+    if (std.mem.eql(u8, found, "0")) {
+        if (if_exists) return try commandOk(out, txn);
+        try wire.errorResponse(out, common.gpa, "42704", try std.fmt.allocPrint(al, "constraint \"{s}\" of relation \"{s}\" does not exist", .{ cname, child }));
+        return common.failed(txn);
+    }
+    if (txn == 'T') try savepoint.trackTable(sess, conn, "_pg_fk");
+    if (try common.execMessage(al, conn, try std.fmt.allocPrint(al, "DELETE FROM _pg_fk WHERE child = '{s}' AND child_col = '{s}'", .{ child, col }))) |msg| {
+        try wire.errorResponse(out, common.gpa, common.sqlStateOf(msg), common.messageOf(common.sqlStateOf(msg), msg));
+        return common.failed(txn);
+    }
+    try db.refreshFkCatalog(conn);
+    return try commandOk(out, txn);
+}
+
+fn commandOk(out: *std.ArrayList(u8), txn: u8) !u8 {
+    try wire.commandComplete(out, common.gpa, "ALTER TABLE");
+    return txn;
 }

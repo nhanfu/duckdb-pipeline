@@ -4,6 +4,7 @@ const wire = @import("wire");
 const alter = @import("alter.zig");
 const common = @import("common.zig");
 const fk = @import("fk.zig");
+const rewrite = @import("rewrite.zig");
 const savepoint = @import("savepoint.zig");
 const session = @import("session.zig");
 
@@ -54,6 +55,10 @@ pub fn baseOf(a: std.mem.Allocator, conn: c.duckdb_connection, name: []const u8)
 }
 
 pub fn rebuildParentView(a: std.mem.Allocator, conn: c.duckdb_connection, parent: []const u8) !?[]const u8 {
+    return common.execMessage(a, conn, try parentViewSql(a, conn, parent));
+}
+
+pub fn parentViewSql(a: std.mem.Allocator, conn: c.duckdb_connection, parent: []const u8) ![]const u8 {
     const base = try std.fmt.allocPrint(a, "{s}__base", .{parent});
     const cols = try columnNames(a, conn, base);
     var list: std.ArrayList(u8) = .empty;
@@ -66,7 +71,7 @@ pub fn rebuildParentView(a: std.mem.Allocator, conn: c.duckdb_connection, parent
     for (try childrenOf(a, conn, parent)) |child| {
         try sql.print(a, " UNION ALL SELECT {s} FROM \"{s}\"", .{ list.items, child });
     }
-    return common.execMessage(a, conn, sql.items);
+    return sql.items;
 }
 
 pub fn targetsOf(a: std.mem.Allocator, conn: c.duckdb_connection, name: []const u8) ![][]const u8 {
@@ -188,8 +193,9 @@ pub fn alterInheritedParent(out: *std.ArrayList(u8), sess: *session.Session, con
     if (constraintAfterAdd(sql)) {
         const start = tableTokenStart(sql, &.{ "ALTER", "TABLE" }) orelse return null;
         const rewritten = try replaceTable(al, sql, start, try std.fmt.allocPrint(al, "{s}__base", .{name}));
-        return alter.alterAddConstraint(out, sess, conn, rewritten, txn);
+        return alter.alterAddConstraintAs(out, sess, conn, rewritten, txn, name);
     }
+    if (std.ascii.findIgnoreCase(sql, "ALTER COLUMN") != null) return alterColumnOnParent(out, sess, conn, name, sql, txn);
     if (!std.ascii.eqlIgnoreCase(w.next() orelse "", "ADD")) {
         try wire.errorResponse(out, common.gpa, "0A000", "this ALTER TABLE is not supported on an inheritance parent");
         return common.failed(txn);
@@ -200,10 +206,18 @@ pub fn alterInheritedParent(out: *std.ArrayList(u8), sess: *session.Session, con
         _ = try common.execMessage(al, conn, "BEGIN TRANSACTION");
     }
     var failure: ?[]const u8 = null;
+    var logged: std.ArrayList([]const u8) = .empty;
     for (try targetsOf(al, conn, name)) |target| {
-        if (failure == null) failure = try common.execMessage(al, conn, try std.fmt.allocPrint(al, "ALTER TABLE \"{s}\" ADD COLUMN {s}", .{ target, def }));
+        const stmt = try std.fmt.allocPrint(al, "ALTER TABLE \"{s}\" ADD COLUMN {s}", .{ target, def });
+        if (failure == null) failure = try common.execMessage(al, conn, stmt);
+        try logged.append(al, stmt);
     }
-    if (failure == null) failure = try rebuildParentView(al, conn, name);
+    const view = try parentViewSql(al, conn, name);
+    if (failure == null) failure = try common.execMessage(al, conn, view);
+    try logged.append(al, view);
+    if (failure == null and txn == 'T') {
+        for (logged.items) |stmt| try sess.sp.ddl.append(al, .{ .sql = stmt });
+    }
     if (txn == 'I') {
         _ = try common.execMessage(al, conn, if (failure == null) "COMMIT" else "ROLLBACK");
     }
@@ -230,9 +244,14 @@ pub fn createInherits(out: *std.ArrayList(u8), sess: *session.Session, conn: c.d
     if (txn == 'I') {
         _ = try common.execMessage(al, conn, "BEGIN TRANSACTION");
     }
-    var failure: ?[]const u8 = try common.execMessage(al, conn, "CREATE TABLE IF NOT EXISTS _pg_inherits(child VARCHAR, parent VARCHAR)");
+    const registry = "CREATE TABLE IF NOT EXISTS _pg_inherits(child VARCHAR, parent VARCHAR)";
+    var failure: ?[]const u8 = try common.execMessage(al, conn, registry);
+    var logged: std.ArrayList([]const u8) = .empty;
+    try logged.append(al, registry);
     if (failure == null and !isParent(al, conn, parent)) {
-        failure = try common.execMessage(al, conn, try std.fmt.allocPrint(al, "ALTER TABLE \"{s}\" RENAME TO \"{s}__base\"", .{ parent, parent }));
+        const rename = try std.fmt.allocPrint(al, "ALTER TABLE \"{s}\" RENAME TO \"{s}__base\"", .{ parent, parent });
+        failure = try common.execMessage(al, conn, rename);
+        try logged.append(al, rename);
     }
     const base = try std.fmt.allocPrint(al, "{s}__base", .{parent});
     if (failure == null) {
@@ -241,11 +260,20 @@ pub fn createInherits(out: *std.ArrayList(u8), sess: *session.Session, conn: c.d
             const body = if (own.len > 0) try std.fmt.allocPrint(al, "{s}, {s}", .{ d, own }) else d;
             const create = try std.fmt.allocPrint(al, "CREATE TABLE \"{s}\" ({s})", .{ child, body });
             failure = try common.execMessage(al, conn, create);
+            try logged.append(al, create);
             if (failure == null) {
-                failure = try common.execMessage(al, conn, try std.fmt.allocPrint(al, "INSERT INTO _pg_inherits VALUES ('{s}', '{s}')", .{ child, parent }));
+                const link_row = try std.fmt.allocPrint(al, "INSERT INTO _pg_inherits VALUES ('{s}', '{s}')", .{ child, parent });
+                failure = try common.execMessage(al, conn, link_row);
+                try logged.append(al, link_row);
             }
-            if (failure == null) failure = try rebuildParentView(al, conn, parent);
-            if (failure == null and txn == 'T') try sess.sp.ddl.append(al, .{ .sql = create });
+            if (failure == null) {
+                const view = try parentViewSql(al, conn, parent);
+                failure = try common.execMessage(al, conn, view);
+                try logged.append(al, view);
+            }
+            if (failure == null and txn == 'T') {
+                for (logged.items) |stmt| try sess.sp.ddl.append(al, .{ .sql = stmt });
+            }
         } else {
             failure = try al.dupe(u8, "cannot read the columns of the parent table");
         }
@@ -258,5 +286,42 @@ pub fn createInherits(out: *std.ArrayList(u8), sess: *session.Session, conn: c.d
         return common.failed(txn);
     }
     try wire.commandComplete(out, common.gpa, "CREATE TABLE");
+    return txn;
+}
+
+fn alterColumnOnParent(out: *std.ArrayList(u8), sess: *session.Session, conn: c.duckdb_connection, name: []const u8, sql: []const u8, txn: u8) !?u8 {
+    const al = sess.ext.alloc();
+    if (txn == 'I') _ = try common.execMessage(al, conn, "BEGIN TRANSACTION");
+    var failure: ?[]const u8 = null;
+    var logged: std.ArrayList(savepoint.DdlEntry) = .empty;
+    const targets = try targetsOf(al, conn, name);
+    for (try rewrite.alterStatements(al, sql)) |stmt| {
+        const at = std.ascii.findIgnoreCase(stmt, "ALTER COLUMN") orelse {
+            failure = try al.dupe(u8, "this ALTER TABLE is not supported on an inheritance parent");
+            break;
+        };
+        for (targets) |target| {
+            const each = try std.fmt.allocPrint(al, "ALTER TABLE \"{s}\" {s}", .{ target, stmt[at..] });
+            if (failure == null) {
+                const r = try alter.alterKeepingIndexes(al, conn, target, each, &logged);
+                if (r.applied) {
+                    failure = r.failure;
+                } else {
+                    failure = try common.execMessage(al, conn, each);
+                    if (failure == null) try logged.append(al, .{ .sql = each });
+                }
+            }
+        }
+    }
+    const view = try parentViewSql(al, conn, name);
+    if (failure == null) failure = try common.execMessage(al, conn, view);
+    try logged.append(al, .{ .sql = view });
+    if (txn == 'I') _ = try common.execMessage(al, conn, if (failure == null) "COMMIT" else "ROLLBACK");
+    if (failure) |msg| {
+        try wire.errorResponse(out, common.gpa, common.sqlStateOf(msg), common.messageOf(common.sqlStateOf(msg), msg));
+        return common.failed(txn);
+    }
+    if (txn == 'T') for (logged.items) |entry| try sess.sp.ddl.append(al, entry);
+    try wire.commandComplete(out, common.gpa, "ALTER TABLE");
     return txn;
 }

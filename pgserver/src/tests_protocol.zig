@@ -18,8 +18,10 @@ test "CREATE DATABASE adds a database to pg_database, and DROP DATABASE removes 
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     const created = try ts.runSimple(link, aa, "CREATE DATABASE app");
     try std.testing.expect(!ts.hasTag(created, 'E'));
@@ -28,8 +30,6 @@ test "CREATE DATABASE adds a database to pg_database, and DROP DATABASE removes 
     try std.testing.expect(!ts.hasTag(dropped, 'E'));
     try std.testing.expect(!ts.showed(try ts.runSimple(link, aa, "SELECT datname FROM pg_database WHERE datname = 'app'"), "app"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "a session reaches the database named in its startup message, and an unknown one is refused" {
@@ -46,31 +46,31 @@ test "a session reaches the database named in its startup message, and an unknow
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 4) });
+    defer thread.join();
 
     const admin = try ts.connectTo(io, port);
+    defer ts.terminate(admin, aa);
     _ = try ts.login(admin, aa, "secret");
     _ = try ts.runSimple(admin, aa, "CREATE DATABASE shop TEMPLATE template0");
 
     const unknown = try ts.connectTo(io, port);
+    defer ts.terminate(unknown, aa);
     const refused = try ts.loginDb(unknown, aa, "nowhere", "secret");
     try std.testing.expectEqual(@as(u8, 'E'), refused.tag);
     try std.testing.expect(std.mem.indexOf(u8, refused.body, "3D000") != null);
 
     const shop = try ts.connectTo(io, port);
+    defer ts.terminate(shop, aa);
     _ = try ts.loginDb(shop, aa, "shop", "secret");
     _ = try ts.runSimple(shop, aa, "CREATE TABLE only_in_shop(x int)");
     try std.testing.expect(!ts.hasTag(try ts.runSimple(shop, aa, "INSERT INTO only_in_shop VALUES (7)"), 'E'));
 
     const other = try ts.connectTo(io, port);
+    defer ts.terminate(other, aa);
     _ = try ts.loginDb(other, aa, "postgres", "secret");
     try std.testing.expect(ts.hasTag(try ts.runSimple(other, aa, "SELECT * FROM only_in_shop"), 'E'));
     try std.testing.expect(ts.hasTag(try ts.runSimple(admin, aa, "DROP DATABASE shop"), 'E'));
 
-    try shop.writeAll(try ts.Client.frame(aa, 'X', ""));
-    try other.writeAll(try ts.Client.frame(aa, 'X', ""));
-    try admin.writeAll(try ts.Client.frame(aa, 'X', ""));
-    try unknown.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "an UPDATE waits for the transaction that holds its row, then fails with 40001 under repeatable read" {
@@ -87,13 +87,16 @@ test "an UPDATE waits for the transaction that holds its row, then fails with 40
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 3) });
+    defer thread.join();
 
     const admin = try ts.connectTo(io, port);
+    defer ts.terminate(admin, aa);
     _ = try ts.login(admin, aa, "secret");
     _ = try ts.runSimple(admin, aa, "CREATE TABLE acc(id int PRIMARY KEY, bal int)");
     _ = try ts.runSimple(admin, aa, "INSERT INTO acc VALUES (1, 100), (2, 100)");
 
     const holder = try ts.connectTo(io, port);
+    defer ts.terminate(holder, aa);
     _ = try ts.login(holder, aa, "secret");
     _ = try ts.runSimple(holder, aa, "BEGIN");
     _ = try ts.runSimple(holder, aa, "UPDATE acc SET bal = 1 WHERE id = 1");
@@ -107,9 +110,6 @@ test "an UPDATE waits for the transaction that holds its row, then fails with 40
     try std.testing.expect(probe.ok);
     try std.testing.expect(probe.waited_ms >= 250);
 
-    try holder.writeAll(try ts.Client.frame(aa, 'X', ""));
-    try admin.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "extended query: Parse, Bind, Describe, Execute and Sync run a statement with a parameter" {
@@ -126,8 +126,10 @@ test "extended query: Parse, Bind, Describe, Execute and Sync run a statement wi
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE kv(k bigint, v varchar)");
 
@@ -166,8 +168,6 @@ test "extended query: Parse, Bind, Describe, Execute and Sync run a statement wi
     try std.testing.expectEqualStrings("12nCZ", try ts.tagSeq(msgs, aa));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT v FROM kv WHERE k = 7"), "one"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "extended query: after an error, the messages are skipped until Sync" {
@@ -184,8 +184,10 @@ test "extended query: after an error, the messages are skipped until Sync" {
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
 
     var body: std.ArrayList(u8) = .empty;
@@ -206,8 +208,6 @@ test "extended query: after an error, the messages are skipped until Sync" {
     try std.testing.expectEqualStrings("EZ", try ts.tagSeq(msgs, aa));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT 5"), "5"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "an UPDATE with $n parameters waits for the row another transaction holds" {
@@ -224,13 +224,16 @@ test "an UPDATE with $n parameters waits for the row another transaction holds" 
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 3) });
+    defer thread.join();
 
     const admin = try ts.connectTo(io, port);
+    defer ts.terminate(admin, aa);
     _ = try ts.login(admin, aa, "secret");
     _ = try ts.runSimple(admin, aa, "CREATE TABLE acc(id int PRIMARY KEY, bal int)");
     _ = try ts.runSimple(admin, aa, "INSERT INTO acc VALUES (1, 100), (2, 100)");
 
     const holder = try ts.connectTo(io, port);
+    defer ts.terminate(holder, aa);
     _ = try ts.login(holder, aa, "secret");
     _ = try ts.runSimple(holder, aa, "BEGIN");
     _ = try ts.runSimple(holder, aa, "UPDATE acc SET bal = 1 WHERE id = 1");
@@ -244,9 +247,6 @@ test "an UPDATE with $n parameters waits for the row another transaction holds" 
     try std.testing.expect(probe.ok);
     try std.testing.expect(probe.waited_ms >= 250);
 
-    try holder.writeAll(try ts.Client.frame(aa, 'X', ""));
-    try admin.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "statements Odoo sends at install time are accepted: no-op transaction ends, DISCARD, GRANT, CREATE EXTENSION, COMMENT ON" {
@@ -263,8 +263,10 @@ test "statements Odoo sends at install time are accepted: no-op transaction ends
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE commented(id int)");
     const stmts = [_][]const u8{
@@ -282,8 +284,6 @@ test "statements Odoo sends at install time are accepted: no-op transaction ends
             return error.TestUnexpectedResult;
         }
     }
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "SERIAL columns get a sequence default, and inserts without the column number the rows" {
@@ -300,15 +300,15 @@ test "SERIAL columns get a sequence default, and inserts without the column numb
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE TABLE serial_t (id SERIAL PRIMARY KEY, name varchar)"), 'E'));
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO serial_t (name) VALUES ('a')"), 'E'));
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO serial_t (name) VALUES ('b')"), 'E'));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT max(id) FROM serial_t"), "2"));
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "type names Postgres accepts are mapped, and an index without a name gets one" {
@@ -325,16 +325,16 @@ test "type names Postgres accepts are mapped, and an index without a name gets o
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE TABLE typed (id int8, doc jsonb, raw bytea, f float8)"), 'E'));
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO typed VALUES (1, '{\"a\": 5}', NULL, 2.5)"), 'E'));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT doc->>'a' FROM typed"), "5"));
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE INDEX ON typed (id)"), 'E'));
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE UNIQUE INDEX ON typed (id, f)"), 'E'));
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "a value DuckDB cannot write as text is an error, and the server keeps serving" {
@@ -351,19 +351,19 @@ test "a value DuckDB cannot write as text is an error, and the server keeps serv
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 2) });
+    defer thread.join();
 
     const first = try ts.connectTo(io, port);
+    defer ts.terminate(first, aa);
     _ = try ts.login(first, aa, "secret");
     const msgs = try ts.runSimple(first, aa, "SELECT ARRAY_AGG(x ORDER BY x) FROM (VALUES (1),(2)) t(x)");
     try std.testing.expect(ts.hasTag(msgs, 'Z'));
 
     const second = try ts.connectTo(io, port);
+    defer ts.terminate(second, aa);
     _ = try ts.login(second, aa, "secret");
     try std.testing.expect(ts.showed(try ts.runSimple(second, aa, "SELECT 42"), "42"));
 
-    try first.writeAll(try ts.Client.frame(aa, 'X', ""));
-    try second.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "a transaction can name its isolation level, and SET TRANSACTION sets it" {
@@ -381,8 +381,10 @@ test "a transaction can name its isolation level, and SET TRANSACTION sets it" {
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     const begin = try ts.runSimple(link, aa, "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE");
     try std.testing.expect(!ts.hasTag(begin, 'E'));
@@ -398,8 +400,6 @@ test "a transaction can name its isolation level, and SET TRANSACTION sets it" {
     try std.testing.expect(ts.hasTag(bad, 'E'));
     _ = try ts.runSimple(link, aa, "ROLLBACK");
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "COMMIT after a failed statement ends the block as a rollback, without an error" {
@@ -417,8 +417,10 @@ test "COMMIT after a failed statement ends the block as a rollback, without an e
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "BEGIN");
     const failed_msgs = try ts.runSimple(link, aa, "SELECT * FROM no_such_table");
@@ -431,8 +433,6 @@ test "COMMIT after a failed statement ends the block as a rollback, without an e
     }
     try std.testing.expect(rolled_back);
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "the server refuses a wrong password, and serves DDL, writes and reads over TCP" {
@@ -450,12 +450,14 @@ test "the server refuses a wrong password, and serves DDL, writes and reads over
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 2) });
+    defer thread.join();
 
     const bad = try ts.connectTo(io, port);
     const refused = try ts.login(bad, aa, "wrong");
     try std.testing.expectEqual(@as(u8, 'E'), refused.tag);
 
     const good = try ts.connectTo(io, port);
+    defer ts.terminate(good, aa);
     const ready = try ts.login(good, aa, "secret");
     try std.testing.expectEqual(@as(u8, 'Z'), ready.tag);
 
@@ -480,8 +482,6 @@ test "the server refuses a wrong password, and serves DDL, writes and reads over
     }
     try std.testing.expect(shown);
 
-    try good.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "UNNEST of several arrays in FROM inserts one row per position, as in Postgres" {
@@ -499,16 +499,16 @@ test "UNNEST of several arrays in FROM inserts one row per position, as in Postg
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE un_t(id int, name varchar)");
     _ = try ts.runSimple(link, aa, "INSERT INTO un_t(id, name) SELECT * FROM UNNEST(ARRAY[1, 2], ARRAY['x', 'y'])");
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM un_t"), "2"));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT name FROM un_t WHERE id = 2"), "y"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "CREATE INDEX ... USING btree is accepted, and the index exists" {
@@ -526,8 +526,10 @@ test "CREATE INDEX ... USING btree is accepted, and the index exists" {
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE bt_t(id int, code varchar)");
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE INDEX bt_ix ON bt_t USING btree (code)"), 'E'));
@@ -535,6 +537,32 @@ test "CREATE INDEX ... USING btree is accepted, and the index exists" {
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE INDEX \"bt_qq\" ON \"bt_t\" USING \"btree\" (\"code\")"), 'E'));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM duckdb_indexes() WHERE index_name IN ('bt_ix', 'bt_uq', 'bt_qq')"), "3"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
+}
+
+test "INSERT with RETURNING sends its row, so the client can fetch the new id" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-insert-returning";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE rt_t(id int PRIMARY KEY)");
+    const out = try ts.runSimple(link, aa, "INSERT INTO rt_t VALUES (42) RETURNING id");
+    try std.testing.expect(ts.hasTag(out, 'T'));
+    try std.testing.expect(ts.hasTag(out, 'D'));
+    try std.testing.expect(ts.showed(out, "42"));
+
 }

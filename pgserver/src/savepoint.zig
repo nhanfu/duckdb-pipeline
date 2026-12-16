@@ -42,7 +42,7 @@ pub fn snapshotTable(sess: *session.Session, conn: c.duckdb_connection, table: [
         if (hasSnap(f, table)) continue;
         sess.sp.snap_seq += 1;
         const path = try std.fmt.allocPrint(al, "{s}/{d}.parquet", .{ try scratchDir(sess), sess.sp.snap_seq });
-        try db.execOk(conn, try std.fmt.allocPrint(al, "COPY (SELECT * FROM \"{s}\") TO '{s}' (FORMAT PARQUET)", .{ table, path }));
+        try db.execOk(conn, try std.fmt.allocPrint(al, "COPY (SELECT {s} FROM \"{s}\") TO '{s}' (FORMAT PARQUET)", .{ try plainColumns(al, conn, table), table, path }));
         try f.snaps.append(al, .{ .table = try al.dupe(u8, table), .path = path });
     }
 }
@@ -74,7 +74,10 @@ pub fn writeTarget(sql: []const u8) ?[]const u8 {
 pub fn trackWrite(sess: *session.Session, conn: c.duckdb_connection, sql: []const u8, txn: u8) !void {
     if (txn != 'T') return;
     const table = writeTarget(sql) orelse return;
-    for (try inherit.targetsOf(sess.ext.alloc(), conn, table)) |t| try trackTable(sess, conn, t);
+    for (try inherit.targetsOf(sess.ext.alloc(), conn, table)) |t| {
+        if (!common.tableExistsNow(sess.ext.alloc(), conn, t)) continue;
+        try trackTable(sess, conn, t);
+    }
 }
 
 pub fn findFrame(sess: *session.Session, name: []const u8) ?usize {
@@ -162,11 +165,16 @@ pub fn savepointCommand(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *se
     return false;
 }
 
+pub fn plainColumns(al: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8) ![]const u8 {
+    const cols = (try common.firstCell(al, conn, try std.fmt.allocPrint(al, "SELECT string_agg('\"' || column_name || '\"', ', ') FROM duckdb_columns() WHERE table_name = '{s}' AND column_name NOT LIKE '\\_\\_pu\\_%' ESCAPE '\\'", .{table}))) orelse return "*";
+    return cols;
+}
+
 pub fn snapshotIntoFrame(sess: *session.Session, conn: c.duckdb_connection, frame: *Frame, table: []const u8) !void {
     const al = sess.ext.alloc();
     sess.sp.snap_seq += 1;
     const path = try std.fmt.allocPrint(al, "{s}/{d}.parquet", .{ try scratchDir(sess), sess.sp.snap_seq });
-    try db.execOk(conn, try std.fmt.allocPrint(al, "COPY (SELECT * FROM \"{s}\") TO '{s}' (FORMAT PARQUET)", .{ table, path }));
+    try db.execOk(conn, try std.fmt.allocPrint(al, "COPY (SELECT {s} FROM \"{s}\") TO '{s}' (FORMAT PARQUET)", .{ try plainColumns(al, conn, table), table, path }));
     try frame.snaps.append(al, .{ .table = try al.dupe(u8, table), .path = path });
 }
 
@@ -181,7 +189,8 @@ pub fn rollbackToFrame(sess: *session.Session, conn: c.duckdb_connection, i: usi
     }
     for (frame.snaps.items) |sn| {
         if (try common.execMessage(al, conn, try std.fmt.allocPrint(al, "DELETE FROM \"{s}\"", .{sn.table}))) |msg| return msg;
-        if (try common.execMessage(al, conn, try std.fmt.allocPrint(al, "INSERT INTO \"{s}\" SELECT * FROM read_parquet('{s}')", .{ sn.table, sn.path }))) |msg| return msg;
+        const cols = try plainColumns(al, conn, sn.table);
+        if (try common.execMessage(al, conn, try std.fmt.allocPrint(al, "INSERT INTO \"{s}\" ({s}) SELECT {s} FROM read_parquet('{s}')", .{ sn.table, cols, cols, sn.path }))) |msg| return msg;
     }
     sess.sp.ddl.shrinkRetainingCapacity(frame.ddl_count);
     sess.sp.frames.shrinkRetainingCapacity(i + 1);

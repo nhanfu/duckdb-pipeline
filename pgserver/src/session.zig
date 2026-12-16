@@ -2,10 +2,13 @@ const std = @import("std");
 const c = @import("duckc");
 const wire = @import("wire");
 const alter = @import("alter.zig");
+const coltype = @import("coltype.zig");
 const common = @import("common.zig");
 const db = @import("db.zig");
 const ext = @import("ext.zig");
 const fk = @import("fk.zig");
+const listout = @import("listout.zig");
+const partial_unique = @import("partial_unique.zig");
 const inherit = @import("inherit.zig");
 const rewrite = @import("rewrite.zig");
 const savepoint = @import("savepoint.zig");
@@ -188,7 +191,9 @@ pub fn lockWrites(a: std.mem.Allocator, sess: *Session, t: []const u8, oids: []c
     } else return;
     if (!common.validName(table)) return;
 
-    const pk = common.primaryKey(a, sess.conn, table) catch return;
+    const is_update = std.ascii.startsWithIgnoreCase(t, "UPDATE");
+    const joined = (is_update and std.ascii.findIgnoreCase(t, " FROM ") != null) or std.ascii.findIgnoreCase(t, " USING ") != null;
+    const pk = if (joined) null else common.primaryKey(a, sess.conn, table) catch return;
     if (pk == null) {
         try sess.shared.locks.lock(common.gpa, sess.txid, try std.fmt.allocPrint(a, "{s}\x1f*", .{table}));
         return;
@@ -319,7 +324,10 @@ pub fn simpleOne(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, 
     }
     if (try sessionCommand(a, out, params, t)) return txn;
     if (try db.databaseCommand(a, out, sess.shared, t)) return txn;
+    if (try alter.commentOnConstraint(out, sess, conn, t, txn)) |new_txn| return new_txn;
     if (try noopCommand(a, out, sess, t)) return txn;
+    if (try partial_unique.createNullsNotDistinct(out, sess, conn, t, txn)) |new_txn| return new_txn;
+    coltype.record(conn, a, t);
     t = try rewrite.rewriteStatement(a, conn, t);
     t = try inherit.redirectInsert(a, conn, t);
     if (try inherit.createInherits(out, sess, conn, t, txn)) |new_txn| return new_txn;
@@ -330,8 +338,13 @@ pub fn simpleOne(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, 
     }
     if (try inherit.inheritedWrite(out, sess, conn, t, txn)) |new_txn| return new_txn;
     if (try inherit.alterInheritedParent(out, sess, conn, t, txn)) |new_txn| return new_txn;
+    if (try fk.dropForeignKey(out, sess, conn, t, txn)) |new_txn| return new_txn;
+    if (try alter.dropCheckConstraint(out, sess, conn, t, txn)) |new_txn| return new_txn;
     if (try alter.alterAddConstraint(out, sess, conn, t, txn)) |new_txn| return new_txn;
+    if (try alter.alterTypeKeepingIndexes(out, sess, conn, t, txn)) |new_txn| return new_txn;
+    if (try partial_unique.createPartialUnique(out, sess, conn, t, txn)) |new_txn| return new_txn;
     try savepoint.trackWrite(sess, conn, t, txn);
+    t = try rewrite.orderedUpsertReturning(a, t);
     try lockWrites(a, sess, t, &.{}, &.{});
 
     const z = try a.allocSentinel(u8, t.len, 0);
@@ -353,35 +366,62 @@ pub fn simpleOne(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, 
         defer c.duckdb_destroy_prepare(&stmt);
         if (c.duckdb_prepare_extracted_statement(conn, ex, @intCast(i), &stmt) != c.DuckDBSuccess) {
             const msg = try a.dupe(u8, std.mem.span(c.duckdb_prepare_error(stmt)));
-            try wire.errorResponse(out, common.gpa, "42000", msg);
+            try wire.errorResponse(out, common.gpa, common.sqlStateOf(msg), common.messageOf(common.sqlStateOf(msg), msg));
             return common.failed(txn);
         }
         const kind = c.duckdb_prepared_statement_type(stmt);
         var res: c.duckdb_result = undefined;
-        if (c.duckdb_execute_prepared(stmt, &res) != c.DuckDBSuccess) {
+        const streamed = listout.hasList(stmt);
+        if (listout.execute(stmt, &res) != c.DuckDBSuccess) {
             const msg = try a.dupe(u8, std.mem.span(c.duckdb_result_error(&res)));
             c.duckdb_destroy_result(&res);
             try wire.errorResponse(out, common.gpa, common.sqlStateOf(msg), common.messageOf(common.sqlStateOf(msg), msg));
             return common.failed(txn);
         }
         defer c.duckdb_destroy_result(&res);
-        try writeResult(a, out, &res, kind, t, true);
+        try writeResult(a, out, &res, kind, t, true, streamed);
         if (count == 1) switch (tag) {
             .begin => txn = 'T',
             .end, .rollback => txn = 'I',
             .other => {},
         };
     }
-    if (count == 1 and txn == 'T' and std.ascii.startsWithIgnoreCase(t, "CREATE TABLE")) {
+    if (count == 1 and txn == 'T' and isDdl(t)) {
+        try logNextvalSequences(sess, t);
         try sess.sp.ddl.append(sess.ext.alloc(), .{ .sql = try sess.ext.alloc().dupe(u8, t) });
     }
     return txn;
 }
 
-pub fn writeResult(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_result, kind: anytype, sql: []const u8, describe: bool) !void {
+fn isDdl(t: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(t, "CREATE ") or std.ascii.startsWithIgnoreCase(t, "ALTER ") or std.ascii.startsWithIgnoreCase(t, "DROP ");
+}
+
+pub fn logNextvalSequences(sess: *Session, t: []const u8) !void {
+    const al = sess.ext.alloc();
+    const marker = "nextval('";
+    var rest = t;
+    while (std.mem.indexOf(u8, rest, marker)) |at| {
+        const start = at + marker.len;
+        const end = std.mem.indexOfScalarPos(u8, rest, start, '\'') orelse break;
+        try sess.sp.ddl.append(al, .{ .sql = try std.fmt.allocPrint(al, "CREATE SEQUENCE IF NOT EXISTS \"{s}\"", .{rest[start..end]}) });
+        rest = rest[end..];
+    }
+}
+
+fn columnOid(res: *c.duckdb_result, i: usize) u32 {
+    var lt = c.duckdb_column_logical_type(res, @intCast(i));
+    defer c.duckdb_destroy_logical_type(&lt);
+    return common.logicalOid(lt, c.duckdb_column_type(res, @intCast(i)));
+}
+
+pub fn writeResult(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb_result, kind: anytype, sql: []const u8, describe: bool, streamed: bool) !void {
     const ncols: usize = @intCast(c.duckdb_column_count(res));
-    const nrows: usize = @intCast(c.duckdb_row_count(res));
-    if (kind != c.DUCKDB_STATEMENT_TYPE_SELECT or ncols == 0) {
+    var nrows: usize = @intCast(c.duckdb_row_count(res));
+    const dml = kind == c.DUCKDB_STATEMENT_TYPE_INSERT or kind == c.DUCKDB_STATEMENT_TYPE_UPDATE or kind == c.DUCKDB_STATEMENT_TYPE_DELETE;
+    const returning = dml and ncols > 0 and std.ascii.findIgnoreCase(sql, "RETURNING") != null;
+    const upsert_returning = kind == c.DUCKDB_STATEMENT_TYPE_SELECT and std.mem.startsWith(u8, sql, "WITH src AS (SELECT * FROM (VALUES") and std.mem.indexOf(u8, sql, "ins AS (INSERT INTO ") != null;
+    if (ncols == 0 or (kind != c.DUCKDB_STATEMENT_TYPE_SELECT and !returning)) {
         const changed: usize = @intCast(c.duckdb_rows_changed(res));
         var buf: [128]u8 = undefined;
         const tag = switch (kind) {
@@ -396,28 +436,47 @@ pub fn writeResult(a: std.mem.Allocator, out: *std.ArrayList(u8), res: *c.duckdb
         const cols = try a.alloc(wire.Column, ncols);
         for (cols, 0..) |*col, i| col.* = .{
             .name = std.mem.span(c.duckdb_column_name(res, @intCast(i))),
-            .oid = common.oidOf(c.duckdb_column_type(res, @intCast(i))),
+            .oid = columnOid(res, i),
         };
         try wire.rowDescription(out, common.gpa, cols);
     }
     const vals = try a.alloc(?[]const u8, ncols);
+    var cells: []?[]const u8 = undefined;
+    if (streamed) {
+        const got = try listout.collect(a, res, ncols);
+        nrows = got.nrows;
+        cells = got.cells;
+    } else {
+        cells = try a.alloc(?[]const u8, nrows * ncols);
+        for (0..nrows) |row| {
+            for (0..ncols) |col| {
+                const idx = row * ncols + col;
+                if (c.duckdb_value_is_null(res, @intCast(col), @intCast(row))) {
+                    cells[idx] = null;
+                } else {
+                    const v = c.duckdb_value_varchar(res, @intCast(col), @intCast(row));
+                    defer c.duckdb_free(v);
+                    if (v == null) {
+                        try wire.errorResponse(out, common.gpa, "0A000", "a value of this type cannot be sent as text yet");
+                        return;
+                    }
+                    cells[idx] = try a.dupe(u8, std.mem.span(v));
+                }
+            }
+        }
+    }
     for (0..nrows) |row| {
         for (0..ncols) |col| {
-            if (c.duckdb_value_is_null(res, @intCast(col), @intCast(row))) {
-                vals[col] = null;
-            } else {
-                const v = c.duckdb_value_varchar(res, @intCast(col), @intCast(row));
-                defer c.duckdb_free(v);
-                if (v == null) {
-                    try wire.errorResponse(out, common.gpa, "0A000", "a value of this type cannot be sent as text yet");
-                    return;
-                }
-                vals[col] = try a.dupe(u8, std.mem.span(v));
-            }
+            vals[col] = cells[row * ncols + col];
         }
         try wire.dataRow(out, common.gpa, vals);
     }
     var buf: [32]u8 = undefined;
-    const tag = try std.fmt.bufPrint(&buf, "SELECT {d}", .{nrows});
+    const tag = switch (kind) {
+        c.DUCKDB_STATEMENT_TYPE_INSERT => try std.fmt.bufPrint(&buf, "INSERT 0 {d}", .{nrows}),
+        c.DUCKDB_STATEMENT_TYPE_UPDATE => try std.fmt.bufPrint(&buf, "UPDATE {d}", .{nrows}),
+        c.DUCKDB_STATEMENT_TYPE_DELETE => try std.fmt.bufPrint(&buf, "DELETE {d}", .{nrows}),
+        else => if (upsert_returning) try std.fmt.bufPrint(&buf, "INSERT 0 {d}", .{nrows}) else try std.fmt.bufPrint(&buf, "SELECT {d}", .{nrows}),
+    };
     try wire.commandComplete(out, common.gpa, tag);
 }

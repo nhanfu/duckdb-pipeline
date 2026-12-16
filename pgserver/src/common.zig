@@ -112,8 +112,26 @@ pub fn txnTag(sql: []const u8) enum { begin, end, rollback, other } {
     return .other;
 }
 
+fn whereKeywordOutsideQuotes(t: []const u8) ?usize {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < t.len) : (i += 1) {
+        const ch = t[i];
+        if (quote != 0) {
+            if (ch == quote) quote = 0;
+            continue;
+        }
+        if (ch == '\'' or ch == '"') {
+            quote = ch;
+            continue;
+        }
+        if (i + " where ".len <= t.len and std.ascii.eqlIgnoreCase(t[i .. i + " where ".len], " where ")) return i;
+    }
+    return null;
+}
+
 pub fn whereOf(t: []const u8) []const u8 {
-    const at = std.ascii.findIgnoreCase(t, " where ") orelse return "TRUE";
+    const at = whereKeywordOutsideQuotes(t) orelse return "TRUE";
     var rest = t[at + " where ".len ..];
     if (std.ascii.findIgnoreCase(rest, " returning ")) |r| rest = rest[0..r];
     return std.mem.trim(u8, rest, " \t\r\n;");
@@ -147,6 +165,33 @@ pub fn hasErrorIn(bytes: []const u8) bool {
         i += 1 + mlen;
     }
     return false;
+}
+
+pub fn logicalOid(lt: c.duckdb_logical_type, t: anytype) u32 {
+    const alias = c.duckdb_logical_type_get_alias(lt);
+    if (alias != null) {
+        defer c.duckdb_free(alias);
+        if (std.mem.eql(u8, std.mem.span(alias), "JSON")) return 3802;
+    }
+    if (@as(u32, @intCast(t)) == @as(u32, @intCast(c.DUCKDB_TYPE_LIST))) {
+        const child = c.duckdb_list_type_child_type(lt);
+        defer c.duckdb_destroy_logical_type(@constCast(&child));
+        return arrayOf(oidOf(c.duckdb_get_type_id(child)));
+    }
+    return oidOf(t);
+}
+
+fn arrayOf(elem: u32) u32 {
+    return switch (elem) {
+        16 => 1000,
+        21 => 1005,
+        23 => 1007,
+        20 => 1016,
+        700 => 1021,
+        701 => 1022,
+        1700 => 1231,
+        else => 1009,
+    };
 }
 
 pub fn oidOf(t: anytype) u32 {

@@ -2,6 +2,7 @@ const std = @import("std");
 const db = @import("db.zig");
 const srv = @import("server.zig");
 const ts = @import("test_support.zig");
+const fk = @import("fk.zig");
 
 test "a savepoint undoes the writes after it, after a unique violation, and keeps the writes before it" {
     const a = std.testing.allocator;
@@ -17,8 +18,10 @@ test "a savepoint undoes the writes after it, after a unique violation, and keep
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE sp(id int PRIMARY KEY, v varchar)");
     _ = try ts.runSimple(link, aa, "BEGIN");
@@ -34,8 +37,6 @@ test "a savepoint undoes the writes after it, after a unique violation, and keep
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM sp"), "2"));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT string_agg(v, ',' ORDER BY id) FROM sp"), "before,after"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "nested savepoints: ROLLBACK TO the inner one keeps the outer writes, RELEASE keeps the writes, and a table created inside is dropped" {
@@ -52,8 +53,10 @@ test "nested savepoints: ROLLBACK TO the inner one keeps the outer writes, RELEA
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE nest(id int PRIMARY KEY)");
     _ = try ts.runSimple(link, aa, "BEGIN");
@@ -69,8 +72,6 @@ test "nested savepoints: ROLLBACK TO the inner one keeps the outer writes, RELEA
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT string_agg(id::varchar, ',') FROM nest"), "1"));
     try std.testing.expect(!ts.showed(try ts.runSimple(link, aa, "SELECT string_agg(id::varchar, ',') FROM nest"), "2"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "a unique violation is reported with SQLSTATE 23505" {
@@ -87,8 +88,10 @@ test "a unique violation is reported with SQLSTATE 23505" {
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE uq(id int PRIMARY KEY)");
     _ = try ts.runSimple(link, aa, "INSERT INTO uq VALUES (1)");
@@ -99,8 +102,6 @@ test "a unique violation is reported with SQLSTATE 23505" {
     }
     try std.testing.expect(code_ok);
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "ALTER TABLE ADD CONSTRAINT UNIQUE and CHECK apply to the rows written afterwards" {
@@ -117,8 +118,10 @@ test "ALTER TABLE ADD CONSTRAINT UNIQUE and CHECK apply to the rows written afte
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE cn(id int PRIMARY KEY, code varchar)");
     _ = try ts.runSimple(link, aa, "INSERT INTO cn VALUES (1, 'a')");
@@ -129,8 +132,6 @@ test "ALTER TABLE ADD CONSTRAINT UNIQUE and CHECK apply to the rows written afte
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO cn VALUES (3, 'c')"), 'E'));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM cn"), "2"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "an ALTER TABLE ADD CONSTRAINT inside a savepoint is undone by ROLLBACK TO" {
@@ -147,8 +148,10 @@ test "an ALTER TABLE ADD CONSTRAINT inside a savepoint is undone by ROLLBACK TO"
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE cs(id int PRIMARY KEY, code varchar)");
     _ = try ts.runSimple(link, aa, "INSERT INTO cs VALUES (1, 'a')");
@@ -160,8 +163,6 @@ test "an ALTER TABLE ADD CONSTRAINT inside a savepoint is undone by ROLLBACK TO"
     _ = try ts.runSimple(link, aa, "COMMIT");
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM cs"), "2"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "a table created INHERITS another: the parent reads its own rows and the child's, and writes through it reach the child" {
@@ -178,8 +179,10 @@ test "a table created INHERITS another: the parent reads its own rows and the ch
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE inh_p(id int PRIMARY KEY, name varchar)");
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE TABLE inh_c(extra int, PRIMARY KEY (id)) INHERITS (inh_p)"), 'E'));
@@ -193,8 +196,6 @@ test "a table created INHERITS another: the parent reads its own rows and the ch
     try std.testing.expect(ts.commandTagIs(try ts.runSimple(link, aa, "DELETE FROM inh_p WHERE id = 2"), "DELETE 1"));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM inh_p"), "1"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "a column added to an inheritance parent is added to its children, and the parent reads it" {
@@ -211,8 +212,10 @@ test "a column added to an inheritance parent is added to its children, and the 
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE col_p(id int PRIMARY KEY)");
     _ = try ts.runSimple(link, aa, "CREATE TABLE col_c(extra int) INHERITS (col_p)");
@@ -221,8 +224,6 @@ test "a column added to an inheritance parent is added to its children, and the 
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO col_c (id, note, extra) VALUES (2, 'n2', 5)"), 'E'));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT string_agg(note, ',' ORDER BY id) FROM col_p"), "n1,n2"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "a simple query with several statements runs them in order, and stops at the first error" {
@@ -239,8 +240,10 @@ test "a simple query with several statements runs them in order, and stops at th
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     const script = "CREATE TABLE ms1(id int PRIMARY KEY); INSERT INTO ms1 VALUES (1); CREATE TABLE ms2(x int) INHERITS (ms1); INSERT INTO ms1 VALUES (2); SELECT count(*) FROM ms1; SELECT * FROM no_such_table; INSERT INTO ms1 VALUES (3)";
     const msgs = try ts.runSimple(link, aa, script);
@@ -250,8 +253,6 @@ test "a simple query with several statements runs them in order, and stops at th
     try std.testing.expect(!ts.commandTagIs(msgs, "INSERT 0 3"));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM ms1"), "2"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "comments before a statement are ignored, so SERIAL is still rewritten" {
@@ -268,15 +269,15 @@ test "comments before a statement are ignored, so SERIAL is still rewritten" {
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "-- Pure SQL\n/* block */ CREATE TABLE cm(id serial primary key, v varchar)"), 'E'));
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO cm (v) VALUES ('a')"), 'E'));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT max(id) FROM cm"), "1"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "ON DELETE CASCADE removes the referencing rows, SET NULL clears them, and the cascade goes on down the chain" {
@@ -293,8 +294,10 @@ test "ON DELETE CASCADE removes the referencing rows, SET NULL clears them, and 
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE fk_p(id int PRIMARY KEY)");
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE TABLE fk_c(id int PRIMARY KEY, pid int, FOREIGN KEY (pid) REFERENCES fk_p(id) ON DELETE CASCADE)"), 'E'));
@@ -309,8 +312,6 @@ test "ON DELETE CASCADE removes the referencing rows, SET NULL clears them, and 
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM fk_g"), "0"));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM fk_s WHERE pid IS NULL"), "1"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "a column-level REFERENCES with ON DELETE CASCADE is registered too" {
@@ -327,8 +328,10 @@ test "a column-level REFERENCES with ON DELETE CASCADE is registered too" {
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE cl_p(id int PRIMARY KEY)");
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE TABLE IF NOT EXISTS cl_c(id serial primary key, pid integer not null REFERENCES cl_p(id) ON DELETE CASCADE, name varchar)"), 'E'));
@@ -337,8 +340,6 @@ test "a column-level REFERENCES with ON DELETE CASCADE is registered too" {
     try std.testing.expect(ts.commandTagIs(try ts.runSimple(link, aa, "DELETE FROM cl_p WHERE id = 1"), "DELETE 1"));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM cl_c"), "1"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "ALTER TABLE ADD UNIQUE and ADD FOREIGN KEY without a name, and a constraint on an inheritance parent" {
@@ -355,8 +356,10 @@ test "ALTER TABLE ADD UNIQUE and ADD FOREIGN KEY without a name, and a constrain
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE un_p(id int PRIMARY KEY, code varchar)");
     _ = try ts.runSimple(link, aa, "CREATE TABLE un_c(id int PRIMARY KEY, pid int, code varchar)");
@@ -373,8 +376,6 @@ test "ALTER TABLE ADD UNIQUE and ADD FOREIGN KEY without a name, and a constrain
     _ = try ts.runSimple(link, aa, "INSERT INTO un_ip VALUES (1, 'a')");
     try std.testing.expect(ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO un_ip VALUES (2, 'a')"), 'E'));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "ALTER TABLE ADD CONSTRAINT on a table that a foreign key references keeps the references and the rows" {
@@ -391,8 +392,10 @@ test "ALTER TABLE ADD CONSTRAINT on a table that a foreign key references keeps 
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE rf_p(id int PRIMARY KEY, code varchar)");
     _ = try ts.runSimple(link, aa, "CREATE TABLE rf_c(id int PRIMARY KEY, pid int REFERENCES rf_p(id))");
@@ -404,8 +407,6 @@ test "ALTER TABLE ADD CONSTRAINT on a table that a foreign key references keeps 
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM rf_c"), "1"));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM rf_p"), "1"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "DELETE through an inheritance parent also cascades to a foreign key of the child" {
@@ -422,8 +423,10 @@ test "DELETE through an inheritance parent also cascades to a foreign key of the
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE ifk_p(id int PRIMARY KEY, name varchar)");
     _ = try ts.runSimple(link, aa, "CREATE TABLE ifk_c(extra int, PRIMARY KEY (id)) INHERITS (ifk_p)");
@@ -434,8 +437,6 @@ test "DELETE through an inheritance parent also cascades to a foreign key of the
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM ifk_ref"), "1"));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM ifk_p"), "1"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "ON DELETE RESTRICT refuses the delete, and ON UPDATE clauses are accepted" {
@@ -452,8 +453,10 @@ test "ON DELETE RESTRICT refuses the delete, and ON UPDATE clauses are accepted"
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE rs_p(id int PRIMARY KEY)");
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE TABLE rs_c(id int PRIMARY KEY, pid int, FOREIGN KEY (pid) REFERENCES rs_p(id) ON DELETE RESTRICT ON UPDATE CASCADE)"), 'E'));
@@ -463,8 +466,6 @@ test "ON DELETE RESTRICT refuses the delete, and ON UPDATE clauses are accepted"
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM rs_p"), "1"));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM rs_c"), "1"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "an index survives the rebuild of its table by ALTER TABLE ADD CONSTRAINT, and literals keep -- and ; inside them" {
@@ -481,8 +482,10 @@ test "an index survives the rebuild of its table by ALTER TABLE ADD CONSTRAINT, 
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE ix_t(id int PRIMARY KEY, code varchar)");
     _ = try ts.runSimple(link, aa, "CREATE INDEX ix_code ON ix_t(code)");
@@ -492,8 +495,6 @@ test "an index survives the rebuild of its table by ALTER TABLE ADD CONSTRAINT, 
     _ = try ts.runSimple(link, aa, "INSERT INTO ix_t VALUES (1, 'a -- b; c')");
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT code FROM ix_t WHERE id = 1"), "a -- b; c"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "a savepoint that drops a table is not undone for the drop, and SAVEPOINT is refused in the extended protocol" {
@@ -510,8 +511,10 @@ test "a savepoint that drops a table is not undone for the drop, and SAVEPOINT i
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE dl_t(id int)");
     _ = try ts.runSimple(link, aa, "BEGIN");
@@ -522,8 +525,6 @@ test "a savepoint that drops a table is not undone for the drop, and SAVEPOINT i
     const ext = try ts.extendedExec(link, aa, "SAVEPOINT x", &.{});
     try std.testing.expect(ts.hasTag(ext, 'E'));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "foreign keys are checked by the server: a cascade works inside BEGIN, and violations are SQLSTATE 23503" {
@@ -540,8 +541,10 @@ test "foreign keys are checked by the server: a cascade works inside BEGIN, and 
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE fs_p(id int PRIMARY KEY)");
     _ = try ts.runSimple(link, aa, "CREATE TABLE fs_c(id int PRIMARY KEY, pid int, FOREIGN KEY (pid) REFERENCES fs_p(id) ON DELETE CASCADE)");
@@ -565,8 +568,6 @@ test "foreign keys are checked by the server: a cascade works inside BEGIN, and 
     try std.testing.expect(std.mem.indexOf(u8, restricted[0].body, "C23503\x00") != null or std.mem.indexOf(u8, restricted[1].body, "C23503\x00") != null);
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM fs_p"), "1"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "a column-level REFERENCES without a column list keeps the columns after it, and is enforced on the parent's key" {
@@ -583,8 +584,10 @@ test "a column-level REFERENCES without a column list keeps the columns after it
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE nl_cat(id int PRIMARY KEY)");
     _ = try ts.runSimple(link, aa, "CREATE TABLE nl_mod(id int NOT NULL, parent_id int REFERENCES nl_cat ON DELETE SET NULL, description varchar, active boolean DEFAULT (1 = 1), PRIMARY KEY (id))");
@@ -597,8 +600,6 @@ test "a column-level REFERENCES without a column list keeps the columns after it
     _ = try ts.runSimple(link, aa, "DELETE FROM nl_cat WHERE id = 1");
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT parent_id FROM nl_mod WHERE id = 5"), ""));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "ALTER TABLE ADD FOREIGN KEY is refused while a row refers to a missing parent, as in Postgres" {
@@ -615,8 +616,10 @@ test "ALTER TABLE ADD FOREIGN KEY is refused while a row refers to a missing par
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE vf_p(id int PRIMARY KEY)");
     _ = try ts.runSimple(link, aa, "CREATE TABLE vf_c(id int PRIMARY KEY, pid int)");
@@ -626,8 +629,6 @@ test "ALTER TABLE ADD FOREIGN KEY is refused while a row refers to a missing par
     try std.testing.expect(std.mem.indexOf(u8, add[0].body, "C23503\x00") != null or std.mem.indexOf(u8, add[1].body, "C23503\x00") != null);
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM vf_c"), "1"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
 }
 
 test "jsonb casts in DML work, and ON CONFLICT merges the keys of a jsonb column as Postgres does" {
@@ -644,14 +645,396 @@ test "jsonb casts in DML work, and ON CONFLICT merges the keys of a jsonb column
     defer server.deinit(io);
     const port = server.socket.address.ip4.port;
     const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
 
     const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
     _ = try ts.login(link, aa, "secret");
     _ = try ts.runSimple(link, aa, "CREATE TABLE jb(id int PRIMARY KEY, name jsonb)");
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO jb (id, name) VALUES (1, '{\"en_US\": \"Base\"}'::jsonb)"), 'E'));
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO jb (id, name) VALUES (1, '{\"fr_FR\": \"Co so\"}'::jsonb) ON CONFLICT (id) DO UPDATE SET name = COALESCE(\"jb\".\"name\", '{}'::jsonb) || EXCLUDED.\"name\""), 'E'));
     try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT json_extract_string(name, '$.en_US') || '|' || json_extract_string(name, '$.fr_FR') FROM jb WHERE id = 1"), "Base|Co so"));
 
-    try link.writeAll(try ts.Client.frame(aa, 'X', ""));
-    thread.join();
+}
+
+test "ROLLBACK TO after an error keeps the table, its column and its index created before the savepoint" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-rollback-ddl";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "BEGIN");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE rk_t(id int PRIMARY KEY)");
+    _ = try ts.runSimple(link, aa, "ALTER TABLE rk_t ADD COLUMN note varchar");
+    _ = try ts.runSimple(link, aa, "CREATE INDEX rk_ix ON rk_t(note)");
+    _ = try ts.runSimple(link, aa, "SAVEPOINT s1");
+    _ = try ts.runSimple(link, aa, "INSERT INTO rk_t VALUES (1, 'a')");
+    try std.testing.expect(ts.hasTag(try ts.runSimple(link, aa, "SELECT nosuch_fn(1)"), 'E'));
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "ROLLBACK TO SAVEPOINT s1"), 'E'));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM rk_t"), "0"));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'rk_t' AND column_name = 'note'"), "1"));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'rk_ix'"), "1"));
+    _ = try ts.runSimple(link, aa, "COMMIT");
+
+}
+
+test "ROLLBACK TO replays the sequence of a SERIAL column created before the savepoint" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-rollback-serial";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "BEGIN");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE rs_t(id SERIAL PRIMARY KEY, note varchar)");
+    _ = try ts.runSimple(link, aa, "SAVEPOINT s1");
+    try std.testing.expect(ts.hasTag(try ts.runSimple(link, aa, "SELECT nosuch_fn(1)"), 'E'));
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "ROLLBACK TO SAVEPOINT s1"), 'E'));
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO rs_t(note) VALUES ('a')"), 'E'));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM rs_t"), "1"));
+    _ = try ts.runSimple(link, aa, "COMMIT");
+
+}
+
+test "ROLLBACK TO replays the sequence of a SERIAL column in a table with a foreign key" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-rollback-serial-fk";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "BEGIN");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE rs_t(id SERIAL PRIMARY KEY, parent_id int REFERENCES rs_t(id))");
+    _ = try ts.runSimple(link, aa, "SAVEPOINT s1");
+    try std.testing.expect(ts.hasTag(try ts.runSimple(link, aa, "SELECT nosuch_fn(1)"), 'E'));
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "ROLLBACK TO SAVEPOINT s1"), 'E'));
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO rs_t(parent_id) VALUES (NULL)"), 'E'));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM rs_t"), "1"));
+    _ = try ts.runSimple(link, aa, "COMMIT");
+
+}
+
+test "ALTER TABLE with several actions separated by commas runs each action" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-multi-alter";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE ma_t(c varchar DEFAULT 'x', n int)");
+    _ = try ts.runSimple(link, aa, "INSERT INTO ma_t VALUES ('5', 1)");
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "ALTER TABLE ma_t ALTER COLUMN c DROP DEFAULT, ALTER COLUMN c TYPE varchar USING c::varchar"), 'E'));
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "ALTER TABLE ma_t ADD COLUMN x int, ALTER COLUMN n SET DEFAULT 7, ALTER COLUMN c SET NOT NULL"), 'E'));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM ma_t WHERE c = '5'"), "1"));
+
+}
+
+test "an unbounded numeric column keeps small fractions such as 0.0001" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-numeric-scale";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE nm_t(x numeric, y numeric(12,6))");
+    _ = try ts.runSimple(link, aa, "INSERT INTO nm_t VALUES (0.0001, 0.0001)");
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM nm_t WHERE x = 0.0001"), "1"));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM nm_t WHERE y = 0.0001"), "1"));
+}
+
+test "ALTER COLUMN TYPE on a table with an index keeps the index" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-alter-type-index";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE ati_t(a int, n varchar)");
+    _ = try ts.runSimple(link, aa, "CREATE INDEX ati_t_a ON ati_t(a)");
+    _ = try ts.runSimple(link, aa, "INSERT INTO ati_t VALUES (1, 'x')");
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "ALTER TABLE ati_t ALTER COLUMN n TYPE varchar"), 'E'));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM duckdb_indexes() WHERE table_name = 'ati_t'"), "1"));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM ati_t WHERE a = 1"), "1"));
+}
+
+test "ALTER COLUMN TYPE inside a transaction on a table with an index succeeds" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-alter-type-txn-index";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE attx_t(id int PRIMARY KEY, n varchar DEFAULT 'x')");
+    _ = try ts.runSimple(link, aa, "CREATE INDEX attx_t_n ON attx_t(n)");
+    _ = try ts.runSimple(link, aa, "INSERT INTO attx_t(id, n) VALUES (1, 'a')");
+    _ = try ts.runSimple(link, aa, "BEGIN");
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "ALTER TABLE attx_t ALTER COLUMN n DROP DEFAULT, ALTER COLUMN n TYPE JSON USING CASE WHEN n IS NOT NULL THEN json_object('en_US', n::varchar) END"), 'E'));
+    _ = try ts.runSimple(link, aa, "COMMIT");
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM duckdb_indexes() WHERE table_name = 'attx_t'"), "1"));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM attx_t WHERE id = 1"), "1"));
+}
+
+test "ALTER COLUMN TYPE on an INHERITS child keeps the parent view working" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-alter-type-child";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE atc_p(id int PRIMARY KEY, n varchar DEFAULT 'x')");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE atc_c(primary key(id)) INHERITS (atc_p)");
+    _ = try ts.runSimple(link, aa, "CREATE INDEX atc_c_n ON atc_c(n)");
+    _ = try ts.runSimple(link, aa, "INSERT INTO atc_c(id, n) VALUES (1, 'a')");
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "ALTER TABLE atc_c ALTER COLUMN n DROP DEFAULT, ALTER COLUMN n TYPE JSON USING json_object('en_US', n::varchar)"), 'E'));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM atc_p"), "1"));
+}
+
+test "SET NOT NULL on a table with an index keeps the index and enforces the constraint" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-set-not-null-index";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE snn_t(id int, n varchar)");
+    _ = try ts.runSimple(link, aa, "CREATE INDEX snn_t_id ON snn_t(id)");
+    _ = try ts.runSimple(link, aa, "INSERT INTO snn_t VALUES (1, 'a')");
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "ALTER TABLE snn_t ALTER COLUMN n SET NOT NULL"), 'E'));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM duckdb_indexes() WHERE table_name = 'snn_t'"), "1"));
+    try std.testing.expect(ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO snn_t VALUES (2, NULL)"), 'E'));
+}
+
+test "SET NOT NULL on an INHERITS parent reaches an indexed child" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-parent-not-null-index";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE pnn_p(id int PRIMARY KEY, n varchar)");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE pnn_c(primary key(id)) INHERITS (pnn_p)");
+    _ = try ts.runSimple(link, aa, "CREATE INDEX pnn_c_n ON pnn_c(n)");
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "ALTER TABLE pnn_p ALTER COLUMN n SET NOT NULL"), 'E'));
+    try std.testing.expect(ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO pnn_p(id, n) VALUES (9, NULL)"), 'E'));
+}
+
+test "ALTER COLUMN TYPE on a column with a CHECK constraint keeps the check" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-alter-type-check";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE atk_t(id int, n varchar CHECK (n <> ''))");
+    _ = try ts.runSimple(link, aa, "INSERT INTO atk_t VALUES (1, 'a')");
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "ALTER TABLE atk_t ALTER COLUMN n TYPE TEXT USING n::text"), 'E'));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM atk_t"), "1"));
+    try std.testing.expect(ts.hasTag(try ts.runSimple(link, aa, "INSERT INTO atk_t VALUES (2, '')"), 'E'));
+}
+
+test "a multi-column non-unique partial index with WHERE revoked IS NOT TRUE is accepted" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-partial-composite-index";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE rdl(session_identifier varchar, ip_address varchar, user_agent varchar, id int, revoked boolean)");
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE INDEX rdl_composite ON rdl (session_identifier, ip_address, user_agent, id) WHERE revoked IS NOT TRUE"), 'E'));
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE INDEX rdl_revoked ON rdl (revoked) WHERE revoked IS NOT TRUE"), 'E'));
+}
+
+test "converting an indexed text column holding XML to a translated jsonb keeps the XML" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+
+    const dir = "pgs-test-convert-xml-jsonb";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try db.Shared.init(io, dir, "secret");
+    var server = try srv.listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, srv.serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+    defer thread.join();
+
+    const link = try ts.connectTo(io, port);
+    defer ts.terminate(link, aa);
+    _ = try ts.login(link, aa, "secret");
+    _ = try ts.runSimple(link, aa, "CREATE TABLE cxj(id int PRIMARY KEY, name varchar, arch varchar)");
+    _ = try ts.runSimple(link, aa, "CREATE INDEX cxj_name ON cxj(name)");
+    _ = try ts.runSimple(link, aa, "INSERT INTO cxj VALUES (1, 'v', '<data><field name=\"x\">a &amp; b</field></data>')");
+    _ = try ts.runSimple(link, aa, "ALTER TABLE cxj ALTER COLUMN arch DROP DEFAULT, ALTER COLUMN arch TYPE JSON USING CASE WHEN arch IS NOT NULL THEN jsonb_build_object('en_US', arch::varchar) END");
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT arch->>'en_US' FROM cxj WHERE id = 1"), "<data><field name=\"x\">a &amp; b</field></data>"));
+}
+
+test "stripping a CREATE TABLE with no foreign key returns a copy the caller owns" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const sql = try aa.dupe(u8, "CREATE TABLE plain_t (id int PRIMARY KEY, name varchar)");
+    const stripped = try fk.stripForeignKeys(aa, sql);
+    try std.testing.expectEqualStrings(sql, stripped);
+    try std.testing.expect(stripped.ptr != sql.ptr);
 }

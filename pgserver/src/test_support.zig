@@ -233,3 +233,8 @@ pub fn showed(msgs: []const Msg, value: []const u8) bool {
     }
     return false;
 }
+
+pub fn terminate(link: tls.Link, a: std.mem.Allocator) void {
+    const f = Client.frame(a, 'X', "") catch return;
+    link.writeAll(f) catch {};
+}

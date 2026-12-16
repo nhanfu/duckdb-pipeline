@@ -235,3 +235,76 @@ pub fn openDatabase(path: [:0]const u8) !c.duckdb_database {
     if (c.duckdb_open(path.ptr, &db) != c.DuckDBSuccess) return error.OpenFailed;
     return db;
 }
+
+pub fn installCompatMacros(conn: c.duckdb_connection) !void {
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_advisory_lock(k) AS NULL");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_advisory_unlock(k) AS true");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_advisory_xact_lock(k) AS NULL");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_advisory_lock_shared(k) AS NULL");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_advisory_unlock_shared(k) AS true");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_advisory_xact_lock_shared(k) AS NULL");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_try_advisory_lock(k) AS true");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_try_advisory_lock_shared(k) AS true");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_try_advisory_xact_lock(k) AS true");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_try_advisory_xact_lock_shared(k) AS true");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_current_snapshot() AS '1:1:'");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_current_xact_id_if_assigned() AS NULL");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_notify(channel, payload) AS NULL");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO to_jsonb(v) AS to_json(v)");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO hashtext(x) AS (hash(x) & 2147483647)::INTEGER");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY VIEW pg_depend AS SELECT CAST(NULL AS BIGINT) AS classid, CAST(NULL AS BIGINT) AS objid, CAST(NULL AS INTEGER) AS objsubid, CAST(NULL AS BIGINT) AS refclassid, CAST(NULL AS BIGINT) AS refobjid, CAST(NULL AS INTEGER) AS refobjsubid, CAST(NULL AS VARCHAR) AS deptype WHERE FALSE");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY VIEW pg_rewrite AS SELECT CAST(NULL AS BIGINT) AS oid, CAST(NULL AS BIGINT) AS ev_class, CAST(NULL AS VARCHAR) AS rulename WHERE FALSE");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY VIEW pg_type AS SELECT * FROM pg_catalog.pg_type UNION ALL BY NAME SELECT CAST(3802 AS BIGINT) AS oid, 'jsonb' AS typname UNION ALL BY NAME SELECT CAST(25 AS BIGINT) AS oid, 'text' AS typname");
+    try execOk(conn, "CREATE TABLE IF NOT EXISTS _pg_coltype(child VARCHAR, col VARCHAR, pgtype VARCHAR)");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY VIEW pg_attribute AS SELECT a.* REPLACE (CASE WHEN j.column_name IS NOT NULL THEN CAST(3802 AS BIGINT) WHEN x.col IS NOT NULL THEN CAST(25 AS BIGINT) ELSE a.atttypid END AS atttypid) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid LEFT JOIN (SELECT DISTINCT table_name, column_name FROM duckdb_columns() WHERE data_type = 'JSON') j ON j.table_name = c.relname AND j.column_name = a.attname LEFT JOIN _pg_coltype x ON x.child = c.relname AND x.col = a.attname WHERE NOT starts_with(a.attname, '__pu_')");
+    try execOk(conn, "CREATE TABLE IF NOT EXISTS _pg_cname(child VARCHAR, conname VARCHAR, kind VARCHAR, def VARCHAR, expr VARCHAR)");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO pg_get_constraintdef(o) AS NULL");
+    try refreshFkCatalog(conn);
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO jsonb_path_query_first(j, p) AS json_extract(j, '$.' || json_keys(j)[1])");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO jsonb_path_query_array(j, p) AS to_json(list_transform(json_keys(j), lambda k: json_extract(j, '$.' || k)))");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO jsonb_build_object(k, v) AS json_object(CAST(k AS VARCHAR), v)");
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY MACRO jsonb_typeof(j) AS CASE json_type(j) WHEN 'OBJECT' THEN 'object' WHEN 'ARRAY' THEN 'array' WHEN 'VARCHAR' THEN 'string' WHEN 'BOOLEAN' THEN 'boolean' WHEN 'NULL' THEN 'null' ELSE 'number' END");
+}
+
+const fk_catalog_union =
+    \\UNION ALL BY NAME
+    \\SELECT
+    \\  child || '_' || child_col || '_fkey' AS conname,
+    \\  'f' AS contype,
+    \\  (SELECT oid FROM pg_catalog.pg_class WHERE relname = child LIMIT 1) AS conrelid,
+    \\  (SELECT oid FROM pg_catalog.pg_class WHERE relname = parent LIMIT 1) AS confrelid,
+    \\  [(SELECT a.attnum FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid = c.oid WHERE c.relname = child AND a.attname = child_col)] AS conkey,
+    \\  [(SELECT a.attnum FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid = c.oid WHERE c.relname = parent AND a.attname = parent_col)] AS confkey,
+    \\  CASE upper(action) WHEN 'CASCADE' THEN 'c' WHEN 'SET NULL' THEN 'n' WHEN 'SET DEFAULT' THEN 'd' WHEN 'RESTRICT' THEN 'r' ELSE 'a' END AS confdeltype,
+    \\  TRUE AS convalidated
+    \\FROM _pg_fk
+;
+
+const check_catalog_union =
+    \\UNION ALL BY NAME
+    \\SELECT
+    \\  conname,
+    \\  kind AS contype,
+    \\  CAST(hash(child || '.' || conname) >> 1 AS BIGINT) AS oid,
+    \\  (SELECT oid FROM pg_catalog.pg_class WHERE relname = child LIMIT 1) AS conrelid,
+    \\  TRUE AS convalidated
+    \\FROM _pg_cname
+    \\WHERE kind IN ('c', 'u')
+;
+
+fn tableCount(al: std.mem.Allocator, conn: c.duckdb_connection, name: []const u8) !usize {
+    const n = (try common.firstCell(al, conn, try std.fmt.allocPrint(al, "SELECT count(*)::varchar FROM duckdb_tables() WHERE table_name = '{s}'", .{name}))) orelse return 0;
+    return std.fmt.parseInt(usize, n, 10) catch 0;
+}
+
+pub fn refreshFkCatalog(conn: c.duckdb_connection) !void {
+    var arena = std.heap.ArenaAllocator.init(common.gpa);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var sql: std.ArrayList(u8) = .empty;
+    try sql.appendSlice(al, "CREATE OR REPLACE TEMPORARY VIEW pg_constraint AS SELECT * FROM pg_catalog.pg_constraint ");
+    if (try tableCount(al, conn, "_pg_fk") > 0) try sql.appendSlice(al, " " ++ fk_catalog_union);
+    if (try tableCount(al, conn, "_pg_cname") > 0) try sql.appendSlice(al, " " ++ check_catalog_union);
+    try execOk(conn, try std.fmt.allocPrintSentinel(al, "{s}", .{sql.items}, 0));
+    try execOk(conn, "CREATE OR REPLACE TEMPORARY VIEW pg_description AS SELECT CAST(hash(child || '.' || conname) >> 1 AS BIGINT) AS objoid, def AS description FROM _pg_cname WHERE def IS NOT NULL");
+}

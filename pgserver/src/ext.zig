@@ -3,6 +3,7 @@ const c = @import("duckc");
 const wire = @import("wire");
 const common = @import("common.zig");
 const session = @import("session.zig");
+const listout = @import("listout.zig");
 
 pub const Reader = struct {
     b: []const u8,
@@ -175,7 +176,7 @@ pub fn extDescribe(a: std.mem.Allocator, sess: *session.Session, out: *std.Array
     var stmt: c.duckdb_prepared_statement = null;
     defer c.duckdb_destroy_prepare(&stmt);
     const perr = try prepareText(a, sess.conn, sql, &stmt);
-    if (perr.len > 0) return extFail(sess, out, txn, "42000", perr);
+    if (perr.len > 0) return extFail(sess, out, txn, common.sqlStateOf(perr), common.messageOf(common.sqlStateOf(perr), perr));
 
     if (kind == 'S') {
         const n: usize = @intCast(c.duckdb_nparams(stmt));
@@ -194,7 +195,7 @@ pub fn extDescribe(a: std.mem.Allocator, sess: *session.Session, out: *std.Array
     const cols = try a.alloc(wire.Column, ncols);
     for (cols, 0..) |*col, i| col.* = .{
         .name = std.mem.span(c.duckdb_prepared_statement_column_name(stmt, @intCast(i))),
-        .oid = common.oidOf(c.duckdb_prepared_statement_column_type(stmt, @intCast(i))),
+        .oid = preparedOid(stmt, i),
     };
     try wire.rowDescription(out, common.gpa, cols);
     return txn;
@@ -243,7 +244,7 @@ pub fn extExecute(a: std.mem.Allocator, sess: *session.Session, out: *std.ArrayL
     var stmt: c.duckdb_prepared_statement = null;
     defer c.duckdb_destroy_prepare(&stmt);
     const perr = try prepareText(a, sess.conn, portal.sql, &stmt);
-    if (perr.len > 0) return extFail(sess, out, txn, "42000", perr);
+    if (perr.len > 0) return extFail(sess, out, txn, common.sqlStateOf(perr), common.messageOf(common.sqlStateOf(perr), perr));
 
     if (c.duckdb_nparams(stmt) != portal.params.len) return extFail(sess, out, txn, "08P01", "wrong number of parameters");
     if (bindParams(stmt, portal.oids, portal.params)) |e| return extFail(sess, out, txn, e.code, e.msg);
@@ -258,13 +259,14 @@ pub fn extExecute(a: std.mem.Allocator, sess: *session.Session, out: *std.ArrayL
     try session.lockWrites(a, sess, portal.sql, portal.oids, portal.params);
     const kind = c.duckdb_prepared_statement_type(stmt);
     var res: c.duckdb_result = undefined;
-    if (c.duckdb_execute_prepared(stmt, &res) != c.DuckDBSuccess) {
+    const streamed = listout.hasList(stmt);
+    if (listout.execute(stmt, &res) != c.DuckDBSuccess) {
         const msg = try a.dupe(u8, std.mem.span(c.duckdb_result_error(&res)));
         c.duckdb_destroy_result(&res);
         return extFail(sess, out, txn, common.sqlStateOf(msg), common.messageOf(common.sqlStateOf(msg), msg));
     }
     defer c.duckdb_destroy_result(&res);
-    try session.writeResult(a, out, &res, kind, portal.sql, false);
+    try session.writeResult(a, out, &res, kind, portal.sql, false, streamed);
     switch (tag) {
         .begin => txn = 'T',
         .end, .rollback => txn = 'I',
@@ -284,4 +286,10 @@ pub fn extClose(sess: *session.Session, out: *std.ArrayList(u8), txn: u8, body: 
     }
     try emptyMsg(out, '3');
     return txn;
+}
+
+fn preparedOid(stmt: c.duckdb_prepared_statement, i: usize) u32 {
+    var lt = c.duckdb_prepared_statement_column_logical_type(stmt, @intCast(i));
+    defer c.duckdb_destroy_logical_type(&lt);
+    return common.logicalOid(lt, c.duckdb_prepared_statement_column_type(stmt, @intCast(i)));
 }

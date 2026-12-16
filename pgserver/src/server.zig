@@ -17,6 +17,11 @@ pub fn listen(io: std.Io, host: []const u8, port: u16) !std.Io.net.Server {
 
 pub fn serveOn(io: std.Io, server: *std.Io.net.Server, shared: *db.Shared, max_clients: ?usize) void {
     var accepted: usize = 0;
+    var clients: std.ArrayList(std.Thread) = .empty;
+    defer if (max_clients != null) {
+        for (clients.items) |t| t.join();
+        clients.deinit(common.gpa);
+    };
     while (max_clients == null or accepted < max_clients.?) {
         const stream = server.accept(io) catch continue;
         accepted += 1;
@@ -24,13 +29,17 @@ pub fn serveOn(io: std.Io, server: *std.Io.net.Server, shared: *db.Shared, max_c
             stream.close(io);
             continue;
         };
-        t.detach();
+        if (max_clients == null) {
+            t.detach();
+        } else {
+            clients.append(common.gpa, t) catch t.detach();
+        }
     }
 }
 
 pub fn clientMain(io: std.Io, stream: std.Io.net.Stream, shared: *db.Shared) void {
     defer stream.close(io);
-    handle(stream.socket.handle, shared) catch {};
+    handle(stream.socket.handle, shared) catch |e| std.debug.print("duck-pgserver: connection ended: {s}\n", .{@errorName(e)});
 }
 
 pub fn handle(fd: c_int, shared: *db.Shared) !void {
@@ -99,6 +108,7 @@ pub fn handle(fd: c_int, shared: *db.Shared) !void {
         return error.OpenFailed;
     }
     defer c.duckdb_disconnect(&conn);
+    try db.installCompatMacros(conn);
     var sess = session.Session{ .shared = shared, .conn = conn, .params = session.Params.init(), .txid = shared.locks.begin(), .ext = ext.Ext.init() };
     defer sess.ext.deinit();
     defer shared.locks.releaseAll(common.gpa, sess.txid);
@@ -115,7 +125,11 @@ pub fn handle(fd: c_int, shared: *db.Shared) !void {
             'X' => return,
             'Q' => {
                 out.clearRetainingCapacity();
-                txn = try session.simpleQuery(a, &out, &sess, std.mem.sliceTo(body, 0), txn);
+                txn = session.simpleQuery(a, &out, &sess, std.mem.sliceTo(body, 0), txn) catch |e| blk: {
+                    out.clearRetainingCapacity();
+                    try wire.errorResponse(&out, common.gpa, "XX000", @errorName(e));
+                    break :blk common.failed(txn);
+                };
                 if (txn == 'I') {
                     shared.locks.releaseAll(common.gpa, sess.txid);
                     savepoint.endSavepoints(&sess);
@@ -160,4 +174,6 @@ pub fn handle(fd: c_int, shared: *db.Shared) !void {
 test {
     _ = @import("tests_protocol.zig");
     _ = @import("tests_schema.zig");
+    _ = @import("tests_catalog.zig");
+    _ = @import("tests_constraints.zig");
 }
