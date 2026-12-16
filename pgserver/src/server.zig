@@ -957,10 +957,66 @@ fn nameUnnamedIndex(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{s} INDEX \"{s}\" ON {s}", .{ sql[0..at], name, after });
 }
 
+fn replaceWordOutsideQuotes(a: std.mem.Allocator, sql: []const u8, word: []const u8, repl: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    var quote: u8 = 0;
+    while (i < sql.len) {
+        const ch = sql[i];
+        if (quote != 0) {
+            try out.append(a, ch);
+            if (ch == quote) quote = 0;
+            i += 1;
+            continue;
+        }
+        if (ch == '\'' or ch == '"') {
+            quote = ch;
+            try out.append(a, ch);
+            i += 1;
+            continue;
+        }
+        if (i + word.len <= sql.len and std.ascii.eqlIgnoreCase(sql[i .. i + word.len], word) and
+            (i == 0 or !isIdentByte(sql[i - 1])) and
+            (i + word.len == sql.len or !isIdentByte(sql[i + word.len])))
+        {
+            try out.appendSlice(a, repl);
+            i += word.len;
+            continue;
+        }
+        try out.append(a, ch);
+        i += 1;
+    }
+    return out.items;
+}
+
+fn rewriteJsonMerge(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    const op = "'{}'::JSON) || ";
+    var cur: []const u8 = sql;
+    while (std.ascii.findIgnoreCasePos(cur, 0, op)) |at| {
+        const start = std.ascii.findIgnoreCasePos(cur, 0, "COALESCE(") orelse break;
+        var last = start;
+        while (std.ascii.findIgnoreCasePos(cur, last + 1, "COALESCE(")) |n| {
+            if (n > at) break;
+            last = n;
+        }
+        const left_end = at + op.len;
+        const left = cur[last .. at + "'{}'::JSON)".len];
+        var r = left_end;
+        while (r < cur.len and (std.ascii.isAlphanumeric(cur[r]) or cur[r] == '_' or cur[r] == '.' or cur[r] == '"')) r += 1;
+        if (r == left_end) break;
+        const right = cur[left_end..r];
+        const merged = try std.fmt.allocPrint(a, "{s}json_merge_patch({s}, {s}){s}", .{ cur[0..last], left, right, cur[r..] });
+        cur = merged;
+    }
+    return cur;
+}
+
 fn rewriteStatement(a: std.mem.Allocator, conn: c.duckdb_connection, sql: []const u8) ![]const u8 {
     const serial = try rewriteSerial(a, conn, sql);
     const typed = try rewriteTypes(a, serial);
-    return nameUnnamedIndex(a, typed);
+    const json = try replaceWordOutsideQuotes(a, typed, "jsonb", "JSON");
+    const merged = try rewriteJsonMerge(a, json);
+    return nameUnnamedIndex(a, merged);
 }
 
 fn noopCommand(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sql: []const u8) !bool {
@@ -3489,6 +3545,32 @@ test "ALTER TABLE ADD FOREIGN KEY is refused while a row refers to a missing par
     try std.testing.expect(hasTag(add, 'E'));
     try std.testing.expect(std.mem.indexOf(u8, add[0].body, "C23503\x00") != null or std.mem.indexOf(u8, add[1].body, "C23503\x00") != null);
     try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM vf_c"), "1"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "jsonb casts in DML work, and ON CONFLICT merges the keys of a jsonb column as Postgres does" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-jsonb";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE jb(id int PRIMARY KEY, name jsonb)");
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "INSERT INTO jb (id, name) VALUES (1, '{\"en_US\": \"Base\"}'::jsonb)"), 'E'));
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "INSERT INTO jb (id, name) VALUES (1, '{\"fr_FR\": \"Co so\"}'::jsonb) ON CONFLICT (id) DO UPDATE SET name = COALESCE(\"jb\".\"name\", '{}'::jsonb) || EXCLUDED.\"name\""), 'E'));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT json_extract_string(name, '$.en_US') || '|' || json_extract_string(name, '$.fr_FR') FROM jb WHERE id = 1"), "Base|Co so"));
 
     try link.writeAll(try Client.frame(aa, 'X', ""));
     thread.join();
