@@ -262,10 +262,12 @@ fn rewriteUnnestFrom(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
 fn dropBtreeUsing(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
     if (!std.ascii.startsWithIgnoreCase(sql, "CREATE") or std.ascii.findIgnoreCase(sql, " INDEX ") == null) return sql;
     var cur: []const u8 = sql;
-    while (std.ascii.findIgnoreCasePos(cur, 0, " USING btree")) |at| {
-        const end = at + " USING btree".len;
-        if (end < cur.len and common.isIdentChar(cur[end])) break;
-        cur = try std.fmt.allocPrint(a, "{s}{s}", .{ cur[0..at], cur[end..] });
+    for ([_][]const u8{ " USING btree", " USING \"btree\"" }) |word| {
+        while (std.ascii.findIgnoreCasePos(cur, 0, word)) |at| {
+            const end = at + word.len;
+            if (end < cur.len and common.isIdentChar(cur[end])) break;
+            cur = try std.fmt.allocPrint(a, "{s}{s}", .{ cur[0..at], cur[end..] });
+        }
     }
     return cur;
 }

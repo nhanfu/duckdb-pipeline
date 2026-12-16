@@ -532,7 +532,8 @@ test "CREATE INDEX ... USING btree is accepted, and the index exists" {
     _ = try ts.runSimple(link, aa, "CREATE TABLE bt_t(id int, code varchar)");
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE INDEX bt_ix ON bt_t USING btree (code)"), 'E'));
     try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE UNIQUE INDEX bt_uq ON bt_t USING BTREE (id)"), 'E'));
-    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM duckdb_indexes() WHERE index_name IN ('bt_ix', 'bt_uq')"), "2"));
+    try std.testing.expect(!ts.hasTag(try ts.runSimple(link, aa, "CREATE INDEX \"bt_qq\" ON \"bt_t\" USING \"btree\" (\"code\")"), 'E'));
+    try std.testing.expect(ts.showed(try ts.runSimple(link, aa, "SELECT count(*) FROM duckdb_indexes() WHERE index_name IN ('bt_ix', 'bt_uq', 'bt_qq')"), "3"));
 
     try link.writeAll(try ts.Client.frame(aa, 'X', ""));
     thread.join();
