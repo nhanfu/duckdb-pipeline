@@ -1182,6 +1182,7 @@ fn rollbackToFrame(sess: *Session, conn: c.duckdb_connection, i: usize) !?[]cons
 }
 
 fn sqlStateOf(msg: []const u8) []const u8 {
+    if (std.mem.indexOf(u8, msg, "violates foreign key constraint") != null) return "23503";
     if (std.ascii.findIgnoreCase(msg, "duplicate key") != null or std.ascii.findIgnoreCase(msg, "constraint violation") != null) return "23505";
     if (std.mem.indexOf(u8, msg, "Conflict on") != null) return "40001";
     if (std.mem.indexOf(u8, msg, "Table with name") != null and std.mem.indexOf(u8, msg, "does not exist") != null) return "42P01";
@@ -1243,8 +1244,8 @@ fn alterAddConstraint(out: *std.ArrayList(u8), sess: *Session, conn: c.duckdb_co
     const head = std.mem.indexOfScalar(u8, create, '(') orelse return null;
     const close = std.mem.lastIndexOfScalar(u8, create, ')') orelse return null;
     const fks = try parseForeignKeys(al, try std.fmt.allocPrint(al, "CREATE TABLE x ({s})", .{rest}));
-    const rest_clean = try stripActions(al, rest);
-    const body = try std.fmt.allocPrint(al, "{s}, {s}{s}", .{ create[head..close], rest_clean, create[close..] });
+    const is_fk = std.ascii.startsWithIgnoreCase(rest, "FOREIGN KEY");
+    const body = if (is_fk) create[head..] else try std.fmt.allocPrint(al, "{s}, {s}{s}", .{ create[head..close], try stripActions(al, rest), create[close..] });
     const new_t = try std.fmt.allocPrint(al, "CREATE TABLE \"{s}\"{s}", .{ table, body });
     const index_list = try queryStrings(al, conn, try std.fmt.allocPrint(al, "SELECT sql FROM duckdb_indexes() WHERE table_name = '{s}'", .{table}));
 
@@ -1631,11 +1632,11 @@ fn parseForeignKeys(a: std.mem.Allocator, sql: []const u8) ![]FkDef {
     const head = std.mem.indexOfScalar(u8, sql, '(') orelse 0;
     var pos: usize = 0;
     while (std.ascii.findIgnoreCasePos(sql, pos, "REFERENCES")) |ref| {
-        pos = ref + "REFERENCES".len;
-        const paren = std.mem.indexOfScalarPos(u8, sql, pos, '(') orelse continue;
-        const parent = std.mem.trim(u8, sql[pos..paren], " \t\r\n\"");
-        if (parent.len == 0 or std.mem.indexOfAny(u8, parent, ",)") != null) continue;
-        const parent_col = between(sql, paren, '(', ')') orelse continue;
+        const r = refClause(sql, ref) orelse {
+            pos = ref + "REFERENCES".len;
+            continue;
+        };
+        pos = r.end;
         const item_start = blk: {
             const last_comma = std.mem.lastIndexOfScalar(u8, sql[0..ref], ',');
             const from = if (last_comma) |lc| lc + 1 else head + 1;
@@ -1649,12 +1650,7 @@ fn parseForeignKeys(a: std.mem.Allocator, sql: []const u8) ![]FkDef {
             const end = std.mem.indexOfAny(u8, t, " \t\r\n") orelse t.len;
             break :blk std.mem.trim(u8, t[0..end], "\"");
         };
-        var action: []const u8 = "NO ACTION";
-        const seg_end = std.mem.indexOfScalarPos(u8, sql, paren, ',') orelse sql.len;
-        if (std.ascii.findIgnoreCasePos(sql[0..seg_end], paren, "ON DELETE ")) |od| {
-            if (actionAt(sql, od + "ON DELETE ".len)) |act| action = act.text;
-        }
-        try out.append(a, .{ .child_col = child_col, .parent = parent, .parent_col = parent_col, .action = action });
+        try out.append(a, .{ .child_col = child_col, .parent = r.parent, .parent_col = r.parent_col, .action = r.action });
     }
     return out.items;
 }
@@ -1684,8 +1680,12 @@ fn stripActions(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
 fn registerForeignKeys(a: std.mem.Allocator, conn: c.duckdb_connection, child: []const u8, fks: []const FkDef) !?[]const u8 {
     if (fks.len == 0) return null;
     if (execMessage(a, conn, "CREATE TABLE IF NOT EXISTS _pg_fk(child VARCHAR, child_col VARCHAR, parent VARCHAR, parent_col VARCHAR, action VARCHAR)") catch null) |msg| return msg;
-    for (fks) |fk| {
-        if (!std.mem.eql(u8, fk.action, "CASCADE") and !std.mem.eql(u8, fk.action, "SET NULL")) continue;
+    for (fks) |fk0| {
+        var fk = fk0;
+        if (fk.parent_col.len == 0) {
+            const pk = (try firstCell(a, conn, try std.fmt.allocPrint(a, "SELECT array_to_string(constraint_column_names, ',') FROM duckdb_constraints() WHERE constraint_type = 'PRIMARY KEY' AND table_name = '{s}'", .{fk.parent}))) orelse return try std.fmt.allocPrint(a, "there is no unique constraint matching given keys for referenced table \"{s}\"", .{fk.parent});
+            fk.parent_col = pk;
+        }
         if (try execMessage(a, conn, try std.fmt.allocPrint(a, "INSERT INTO _pg_fk VALUES ('{s}', '{s}', '{s}', '{s}', '{s}')", .{ child, fk.child_col, fk.parent, fk.parent_col, fk.action }))) |msg| return msg;
     }
     return null;
@@ -1710,7 +1710,13 @@ fn fkDelete(sess: *Session, conn: c.duckdb_connection, table: []const u8, where:
         const parent_col = cells[2];
         const action = cells[3];
         const cond = try std.fmt.allocPrint(al, "\"{s}\" IN (SELECT \"{s}\" FROM \"{s}\" WHERE {s})", .{ child_col, parent_col, table, where });
-        if (std.mem.eql(u8, action, "CASCADE")) {
+        if (std.mem.eql(u8, action, "RESTRICT") or std.mem.eql(u8, action, "NO ACTION")) {
+            const left = (try firstCell(al, conn, try std.fmt.allocPrint(al, "SELECT count(*)::varchar FROM \"{s}\" WHERE {s}", .{ child, cond }))) orelse "0";
+            if (!std.mem.eql(u8, left, "0")) return try std.fmt.allocPrint(al, "update or delete on table \"{s}\" violates foreign key constraint on table \"{s}\"", .{ table, child });
+        } else if (std.mem.eql(u8, action, "SET DEFAULT")) {
+            if (txn == 'T') try trackTable(sess, conn, child);
+            if (try execMessage(al, conn, try std.fmt.allocPrint(al, "UPDATE \"{s}\" SET \"{s}\" = DEFAULT WHERE {s}", .{ child, child_col, cond }))) |msg| return msg;
+        } else if (std.mem.eql(u8, action, "CASCADE")) {
             if (try fkDelete(sess, conn, child, cond, txn, depth + 1)) |msg| return msg;
             if (txn == 'T') try trackTable(sess, conn, child);
             if (try execMessage(al, conn, try std.fmt.allocPrint(al, "DELETE FROM \"{s}\" WHERE {s}", .{ child, cond }))) |msg| return msg;
@@ -1736,7 +1742,7 @@ fn createWithForeignKeys(out: *std.ArrayList(u8), sess: *Session, conn: c.duckdb
     const al = sess.ext.alloc();
     const child = createdTable(sql) orelse return null;
     const fks = try parseForeignKeys(al, sql);
-    const stripped = try stripActions(al, sql);
+    const stripped = try stripForeignKeys(al, sql);
     if (txn == 'I') _ = try execMessage(al, conn, "BEGIN TRANSACTION");
     var failure = try execMessage(al, conn, stripped);
     if (failure == null) failure = try registerForeignKeys(al, conn, child, fks);
@@ -1760,6 +1766,145 @@ fn endSavepoints(sess: *Session) void {
         std.Io.Dir.cwd().deleteTree(sess.shared.io, dir) catch {};
         sess.sp.scratch_made = false;
     }
+}
+
+
+const FkRow = struct { child: []const u8, child_col: []const u8, parent: []const u8, parent_col: []const u8, action: []const u8 };
+
+fn fkRowsWhere(a: std.mem.Allocator, conn: c.duckdb_connection, column: []const u8, value: []const u8) ![]FkRow {
+    if (!tableExistsNow(a, conn, "_pg_fk")) return &.{};
+    var res = (try queryRows(a, conn, try std.fmt.allocPrint(a, "SELECT child, child_col, parent, parent_col, action FROM _pg_fk WHERE {s} = '{s}'", .{ column, value }))) orelse return &.{};
+    defer c.duckdb_destroy_result(&res);
+    const n: usize = @intCast(c.duckdb_row_count(&res));
+    const out = try a.alloc(FkRow, n);
+    for (0..n) |row| {
+        var cells: [5][]const u8 = undefined;
+        for (0..5) |col| {
+            const v = c.duckdb_value_varchar(&res, @intCast(col), @intCast(row));
+            defer c.duckdb_free(v);
+            cells[col] = try a.dupe(u8, std.mem.span(v));
+        }
+        out[row] = .{ .child = cells[0], .child_col = cells[1], .parent = cells[2], .parent_col = cells[3], .action = cells[4] };
+    }
+    return out;
+}
+
+const RefClause = struct { parent: []const u8, parent_col: []const u8, action: []const u8, end: usize };
+
+fn refClause(sql: []const u8, ref: usize) ?RefClause {
+    var pos = ref + "REFERENCES".len;
+    while (pos < sql.len and sql[pos] == ' ') pos += 1;
+    const name_start = pos;
+    while (pos < sql.len and std.mem.indexOfScalar(u8, " \t\r\n(,)", sql[pos]) == null) pos += 1;
+    const parent = std.mem.trim(u8, sql[name_start..pos], "\"");
+    if (parent.len == 0) return null;
+    while (pos < sql.len and (sql[pos] == ' ' or sql[pos] == '\n' or sql[pos] == '\t')) pos += 1;
+    var parent_col: []const u8 = "";
+    if (pos < sql.len and sql[pos] == '(') {
+        const close = std.mem.indexOfScalarPos(u8, sql, pos, ')') orelse return null;
+        parent_col = std.mem.trim(u8, sql[pos + 1 .. close], " \t\r\n\"");
+        pos = close + 1;
+    }
+    var action: []const u8 = "NO ACTION";
+    var end = pos;
+    while (true) {
+        var i = end;
+        while (i < sql.len and (sql[i] == ' ' or sql[i] == '\n' or sql[i] == '\t')) i += 1;
+        if (std.ascii.startsWithIgnoreCase(sql[i..], "ON DELETE ")) {
+            const act = actionAt(sql, i + "ON DELETE ".len) orelse break;
+            action = act.text;
+            end = act.end;
+        } else if (std.ascii.startsWithIgnoreCase(sql[i..], "ON UPDATE ")) {
+            const act = actionAt(sql, i + "ON UPDATE ".len) orelse break;
+            end = act.end;
+        } else break;
+    }
+    return .{ .parent = parent, .parent_col = parent_col, .action = action, .end = end };
+}
+
+fn fkClauseEnd(sql: []const u8, from: usize) ?usize {
+    const ref = std.ascii.findIgnoreCasePos(sql, from, "REFERENCES") orelse return null;
+    return (refClause(sql, ref) orelse return null).end;
+}
+
+fn stripForeignKeys(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    var cur: []const u8 = sql;
+    while (std.ascii.findIgnoreCase(cur, "FOREIGN KEY")) |f| {
+        const end0 = fkClauseEnd(cur, f) orelse break;
+        var start = f;
+        var b = f;
+        while (b > 0 and (cur[b - 1] == ' ' or cur[b - 1] == '\n' or cur[b - 1] == '\t' or cur[b - 1] == '\r')) b -= 1;
+        var end = end0;
+        if (b > 0 and cur[b - 1] == ',') {
+            start = b - 1;
+        } else {
+            var e = end0;
+            while (e < cur.len and (cur[e] == ' ' or cur[e] == '\n' or cur[e] == '\t' or cur[e] == '\r')) e += 1;
+            if (e < cur.len and cur[e] == ',') end = e + 1;
+        }
+        cur = try std.fmt.allocPrint(a, "{s}{s}", .{ cur[0..start], cur[end..] });
+    }
+    while (std.ascii.findIgnoreCase(cur, "REFERENCES")) |ref| {
+        const end = fkClauseEnd(cur, ref) orelse break;
+        var start = ref;
+        while (start > 0 and cur[start - 1] == ' ') start -= 1;
+        cur = try std.fmt.allocPrint(a, "{s}{s}", .{ cur[0..start], cur[end..] });
+    }
+    return cur;
+}
+
+fn fkInvolved(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8, is_update: bool) bool {
+    const as_child = fkRowsWhere(a, conn, "child", table) catch return false;
+    if (as_child.len > 0) return true;
+    if (!is_update) return false;
+    const as_parent = fkRowsWhere(a, conn, "parent", table) catch return false;
+    return as_parent.len > 0;
+}
+
+fn fkViolation(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8, is_update: bool) !?[]const u8 {
+    for (try fkRowsWhere(a, conn, "child", table)) |r| {
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*)::varchar FROM \"{s}\" x WHERE x.\"{s}\" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM \"{s}\" y WHERE y.\"{s}\" = x.\"{s}\")", .{ r.child, r.child_col, r.parent, r.parent_col, r.child_col });
+        const cell = (try firstCell(a, conn, sql)) orelse continue;
+        if (!std.mem.eql(u8, cell, "0")) return try std.fmt.allocPrint(a, "insert or update on table \"{s}\" violates foreign key constraint", .{r.child});
+    }
+    if (is_update) {
+        for (try fkRowsWhere(a, conn, "parent", table)) |r| {
+            const sql = try std.fmt.allocPrint(a, "SELECT count(*)::varchar FROM \"{s}\" x WHERE x.\"{s}\" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM \"{s}\" y WHERE y.\"{s}\" = x.\"{s}\")", .{ r.child, r.child_col, r.parent, r.parent_col, r.child_col });
+            const cell = (try firstCell(a, conn, sql)) orelse continue;
+            if (!std.mem.eql(u8, cell, "0")) return try std.fmt.allocPrint(a, "update or delete on table \"{s}\" violates foreign key constraint on table \"{s}\"", .{ table, r.child });
+        }
+    }
+    return null;
+}
+
+fn simpleChecked(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, part: []const u8, txn: u8) !u8 {
+    var w = std.mem.tokenizeAny(u8, part, " \t\r\n");
+    const verb = w.next() orelse return simpleOne(a, out, sess, part, txn);
+    const is_insert = std.ascii.eqlIgnoreCase(verb, "INSERT");
+    const is_update = std.ascii.eqlIgnoreCase(verb, "UPDATE");
+    if (!is_insert and !is_update) return simpleOne(a, out, sess, part, txn);
+    const table = writeTarget(part) orelse return simpleOne(a, out, sess, part, txn);
+    const conn = sess.conn;
+    if (!fkInvolved(a, conn, table, is_update)) return simpleOne(a, out, sess, part, txn);
+
+    const before = out.items.len;
+    const auto = txn == 'I';
+    if (auto) _ = try execMessage(a, conn, "BEGIN TRANSACTION");
+    const new_txn = try simpleOne(a, out, sess, part, txn);
+    if (hasErrorIn(out.items[before..])) {
+        if (auto) _ = try execMessage(a, conn, "ROLLBACK");
+        return new_txn;
+    }
+    if (try fkViolation(a, conn, table, is_update)) |msg| {
+        out.shrinkRetainingCapacity(before);
+        if (auto) {
+            _ = try execMessage(a, conn, "ROLLBACK");
+        }
+        try wire.errorResponse(out, gpa, "23503", msg);
+        return if (auto) 'I' else failed(new_txn);
+    }
+    if (auto) _ = try execMessage(a, conn, "COMMIT");
+    return new_txn;
 }
 
 fn failed(txn: u8) u8 {
@@ -1915,11 +2060,11 @@ fn stripComments(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
 fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sql_raw: []const u8, txn_in: u8) !u8 {
     const sql = try stripComments(a, sql_raw);
     const parts = try splitStatements(a, sql);
-    if (parts.len <= 1) return simpleOne(a, out, sess, sql, txn_in);
+    if (parts.len <= 1) return simpleChecked(a, out, sess, sql, txn_in);
     var txn = txn_in;
     for (parts) |part| {
         const before = out.items.len;
-        txn = try simpleOne(a, out, sess, part, txn);
+        txn = try simpleChecked(a, out, sess, part, txn);
         if (hasErrorIn(out.items[before..])) break;
     }
     return txn;
@@ -3194,6 +3339,81 @@ test "a savepoint that drops a table is not undone for the drop, and SAVEPOINT i
     _ = try runSimple(link, aa, "COMMIT");
     const ext = try extendedExec(link, aa, "SAVEPOINT x", &.{});
     try std.testing.expect(hasTag(ext, 'E'));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "foreign keys are checked by the server: a cascade works inside BEGIN, and violations are SQLSTATE 23503" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-fk-server";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE fs_p(id int PRIMARY KEY)");
+    _ = try runSimple(link, aa, "CREATE TABLE fs_c(id int PRIMARY KEY, pid int, FOREIGN KEY (pid) REFERENCES fs_p(id) ON DELETE CASCADE)");
+    _ = try runSimple(link, aa, "CREATE TABLE fs_r(id int PRIMARY KEY, pid int, FOREIGN KEY (pid) REFERENCES fs_p(id) ON DELETE RESTRICT)");
+    _ = try runSimple(link, aa, "INSERT INTO fs_p VALUES (1), (2)");
+    _ = try runSimple(link, aa, "INSERT INTO fs_c VALUES (10, 1)");
+    _ = try runSimple(link, aa, "INSERT INTO fs_r VALUES (20, 2)");
+
+    const missing = try runSimple(link, aa, "INSERT INTO fs_c VALUES (11, 99)");
+    try std.testing.expect(hasTag(missing, 'E'));
+    try std.testing.expect(std.mem.indexOf(u8, missing[0].body, "C23503\x00") != null or std.mem.indexOf(u8, missing[1].body, "C23503\x00") != null);
+    _ = try runSimple(link, aa, "ROLLBACK");
+
+    _ = try runSimple(link, aa, "BEGIN");
+    try std.testing.expect(commandTagIs(try runSimple(link, aa, "DELETE FROM fs_p WHERE id = 1"), "DELETE 1"));
+    _ = try runSimple(link, aa, "COMMIT");
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM fs_c"), "0"));
+
+    const restricted = try runSimple(link, aa, "DELETE FROM fs_p WHERE id = 2");
+    try std.testing.expect(hasTag(restricted, 'E'));
+    try std.testing.expect(std.mem.indexOf(u8, restricted[0].body, "C23503\x00") != null or std.mem.indexOf(u8, restricted[1].body, "C23503\x00") != null);
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM fs_p"), "1"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "a column-level REFERENCES without a column list keeps the columns after it, and is enforced on the parent's key" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-fk-nolist";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE nl_cat(id int PRIMARY KEY)");
+    _ = try runSimple(link, aa, "CREATE TABLE nl_mod(id int NOT NULL, parent_id int REFERENCES nl_cat ON DELETE SET NULL, description varchar, active boolean DEFAULT (1 = 1), PRIMARY KEY (id))");
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'nl_mod' AND column_name = 'description'"), "1"));
+    _ = try runSimple(link, aa, "INSERT INTO nl_cat VALUES (1)");
+    _ = try runSimple(link, aa, "INSERT INTO nl_mod (id, parent_id, description) VALUES (5, 1, 'd')");
+    const missing = try runSimple(link, aa, "INSERT INTO nl_mod (id, parent_id) VALUES (6, 42)");
+    try std.testing.expect(hasTag(missing, 'E'));
+    try std.testing.expect(std.mem.indexOf(u8, missing[0].body, "C23503\x00") != null or std.mem.indexOf(u8, missing[1].body, "C23503\x00") != null);
+    _ = try runSimple(link, aa, "DELETE FROM nl_cat WHERE id = 1");
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT parent_id FROM nl_mod WHERE id = 5"), ""));
 
     try link.writeAll(try Client.frame(aa, 'X', ""));
     thread.join();
