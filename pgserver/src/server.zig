@@ -1452,7 +1452,8 @@ fn inheritedWrite(out: *std.ArrayList(u8), sess: *Session, conn: c.duckdb_connec
     if (!isParent(al, conn, name)) return null;
 
     const targets = try targetsOf(al, conn, name);
-    if (txn == 'I') {
+    const wrap = txn == 'I' and !is_delete;
+    if (wrap) {
         if (try execMessage(al, conn, "BEGIN TRANSACTION")) |msg| {
             try wire.errorResponse(out, gpa, sqlStateOf(msg), msg);
             return 'I';
@@ -1482,7 +1483,7 @@ fn inheritedWrite(out: *std.ArrayList(u8), sess: *Session, conn: c.duckdb_connec
         }
         c.duckdb_destroy_result(&res);
     }
-    if (txn == 'I') {
+    if (wrap) {
         _ = try execMessage(al, conn, if (failure == null) "COMMIT" else "ROLLBACK");
     }
     if (failure) |msg| {
@@ -3075,6 +3076,124 @@ test "ALTER TABLE ADD CONSTRAINT on a table that a foreign key references keeps 
     try std.testing.expect(hasTag(try runSimple(link, aa, "INSERT INTO rf_c VALUES (11, 99)"), 'E'));
     try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM rf_c"), "1"));
     try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM rf_p"), "1"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "DELETE through an inheritance parent also cascades to a foreign key of the child" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-inherit-fk";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE ifk_p(id int PRIMARY KEY, name varchar)");
+    _ = try runSimple(link, aa, "CREATE TABLE ifk_c(extra int, PRIMARY KEY (id)) INHERITS (ifk_p)");
+    _ = try runSimple(link, aa, "CREATE TABLE ifk_ref(id int PRIMARY KEY, pid int REFERENCES ifk_c(id) ON DELETE CASCADE)");
+    _ = try runSimple(link, aa, "INSERT INTO ifk_c (id, name, extra) VALUES (1, 'a', 1), (2, 'b', 2)");
+    _ = try runSimple(link, aa, "INSERT INTO ifk_ref VALUES (10, 1), (11, 2)");
+    try std.testing.expect(commandTagIs(try runSimple(link, aa, "DELETE FROM ifk_p WHERE id = 1"), "DELETE 1"));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM ifk_ref"), "1"));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM ifk_p"), "1"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "ON DELETE RESTRICT refuses the delete, and ON UPDATE clauses are accepted" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-fk-restrict";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE rs_p(id int PRIMARY KEY)");
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "CREATE TABLE rs_c(id int PRIMARY KEY, pid int, FOREIGN KEY (pid) REFERENCES rs_p(id) ON DELETE RESTRICT ON UPDATE CASCADE)"), 'E'));
+    _ = try runSimple(link, aa, "INSERT INTO rs_p VALUES (1)");
+    _ = try runSimple(link, aa, "INSERT INTO rs_c VALUES (5, 1)");
+    try std.testing.expect(hasTag(try runSimple(link, aa, "DELETE FROM rs_p WHERE id = 1"), 'E'));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM rs_p"), "1"));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM rs_c"), "1"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "an index survives the rebuild of its table by ALTER TABLE ADD CONSTRAINT, and literals keep -- and ; inside them" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-index-literal";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE ix_t(id int PRIMARY KEY, code varchar)");
+    _ = try runSimple(link, aa, "CREATE INDEX ix_code ON ix_t(code)");
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "ALTER TABLE ix_t ADD CONSTRAINT ix_t_code_uq UNIQUE (code)"), 'E'));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'ix_code'"), "1"));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM duckdb_constraints() WHERE table_name = 'ix_t' AND constraint_type = 'UNIQUE'"), "1"));
+    _ = try runSimple(link, aa, "INSERT INTO ix_t VALUES (1, 'a -- b; c')");
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT code FROM ix_t WHERE id = 1"), "a -- b; c"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "a savepoint that drops a table is not undone for the drop, and SAVEPOINT is refused in the extended protocol" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-savepoint-limits";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE dl_t(id int)");
+    _ = try runSimple(link, aa, "BEGIN");
+    _ = try runSimple(link, aa, "SAVEPOINT s");
+    _ = try runSimple(link, aa, "DROP TABLE dl_t");
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "ROLLBACK TO SAVEPOINT s"), 'E'));
+    _ = try runSimple(link, aa, "COMMIT");
+    const ext = try extendedExec(link, aa, "SAVEPOINT x", &.{});
+    try std.testing.expect(hasTag(ext, 'E'));
 
     try link.writeAll(try Client.frame(aa, 'X', ""));
     thread.join();
