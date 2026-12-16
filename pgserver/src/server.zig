@@ -1067,12 +1067,7 @@ fn writeTarget(sql: []const u8) ?[]const u8 {
 fn trackWrite(sess: *Session, conn: c.duckdb_connection, sql: []const u8, txn: u8) !void {
     if (txn != 'T') return;
     const table = writeTarget(sql) orelse return;
-    var known = false;
-    for (sess.sp.touched.items) |t| {
-        if (std.mem.eql(u8, t, table)) known = true;
-    }
-    if (!known) try sess.sp.touched.append(sess.ext.alloc(), try sess.ext.alloc().dupe(u8, table));
-    try snapshotTable(sess, conn, table);
+    for (try targetsOf(sess.ext.alloc(), conn, table)) |t| try trackTable(sess, conn, t);
 }
 
 fn findFrame(sess: *Session, name: []const u8) ?usize {
@@ -1303,6 +1298,252 @@ fn queryStrings(a: std.mem.Allocator, conn: c.duckdb_connection, sql: []const u8
     return out;
 }
 
+
+fn isParent(a: std.mem.Allocator, conn: c.duckdb_connection, name: []const u8) bool {
+    const registry_cell = firstCell(a, conn, "SELECT count(*)::varchar FROM duckdb_tables() WHERE table_name = '_pg_inherits'") catch return false;
+    const registry = registry_cell orelse return false;
+    if (std.mem.eql(u8, registry, "0")) return false;
+    const n = firstCell(a, conn, std.fmt.allocPrint(a, "SELECT count(*)::varchar FROM _pg_inherits WHERE parent = '{s}'", .{name}) catch return false) catch return false;
+    const v = n orelse return false;
+    return !std.mem.eql(u8, v, "0");
+}
+
+fn childrenOf(a: std.mem.Allocator, conn: c.duckdb_connection, parent: []const u8) ![][]const u8 {
+    return queryStrings(a, conn, try std.fmt.allocPrint(a, "SELECT child FROM _pg_inherits WHERE parent = '{s}' ORDER BY child", .{parent}));
+}
+
+fn columnNames(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8) ![][]const u8 {
+    return queryStrings(a, conn, try std.fmt.allocPrint(a, "SELECT column_name FROM duckdb_columns() WHERE table_name = '{s}' ORDER BY column_index", .{table}));
+}
+
+fn columnDefs(a: std.mem.Allocator, conn: c.duckdb_connection, table: []const u8) ![]const u8 {
+    var res = (try queryRows(a, conn, try std.fmt.allocPrint(a, "SELECT column_name, data_type, column_default, is_nullable FROM duckdb_columns() WHERE table_name = '{s}' ORDER BY column_index", .{table}))) orelse return error.Catalog;
+    defer c.duckdb_destroy_result(&res);
+    var out: std.ArrayList(u8) = .empty;
+    const n: usize = @intCast(c.duckdb_row_count(&res));
+    for (0..n) |row| {
+        if (row > 0) try out.appendSlice(a, ", ");
+        const name = c.duckdb_value_varchar(&res, 0, @intCast(row));
+        defer c.duckdb_free(name);
+        const ty = c.duckdb_value_varchar(&res, 1, @intCast(row));
+        defer c.duckdb_free(ty);
+        try out.print(a, "\"{s}\" {s}", .{ std.mem.span(name), std.mem.span(ty) });
+        if (!c.duckdb_value_is_null(&res, 2, @intCast(row))) {
+            const def = c.duckdb_value_varchar(&res, 2, @intCast(row));
+            defer c.duckdb_free(def);
+            try out.print(a, " DEFAULT {s}", .{std.mem.span(def)});
+        }
+        const nullable = c.duckdb_value_varchar(&res, 3, @intCast(row));
+        defer c.duckdb_free(nullable);
+        if (std.mem.eql(u8, std.mem.span(nullable), "false")) try out.appendSlice(a, " NOT NULL");
+    }
+    return out.items;
+}
+
+fn baseOf(a: std.mem.Allocator, conn: c.duckdb_connection, name: []const u8) ![]const u8 {
+    if (isParent(a, conn, name)) return std.fmt.allocPrint(a, "{s}__base", .{name});
+    return name;
+}
+
+fn rebuildParentView(a: std.mem.Allocator, conn: c.duckdb_connection, parent: []const u8) !?[]const u8 {
+    const base = try std.fmt.allocPrint(a, "{s}__base", .{parent});
+    const cols = try columnNames(a, conn, base);
+    var list: std.ArrayList(u8) = .empty;
+    for (cols, 0..) |col, i| {
+        if (i > 0) try list.appendSlice(a, ", ");
+        try list.print(a, "\"{s}\"", .{col});
+    }
+    var sql: std.ArrayList(u8) = .empty;
+    try sql.print(a, "CREATE OR REPLACE VIEW \"{s}\" AS SELECT {s} FROM \"{s}\"", .{ parent, list.items, base });
+    for (try childrenOf(a, conn, parent)) |child| {
+        try sql.print(a, " UNION ALL SELECT {s} FROM \"{s}\"", .{ list.items, child });
+    }
+    return execMessage(a, conn, sql.items);
+}
+
+fn targetsOf(a: std.mem.Allocator, conn: c.duckdb_connection, name: []const u8) ![][]const u8 {
+    if (!isParent(a, conn, name)) {
+        const one = try a.alloc([]const u8, 1);
+        one[0] = name;
+        return one;
+    }
+    const kids = try childrenOf(a, conn, name);
+    const all = try a.alloc([]const u8, kids.len + 1);
+    all[0] = try std.fmt.allocPrint(a, "{s}__base", .{name});
+    @memcpy(all[1..], kids);
+    return all;
+}
+
+fn replaceTable(a: std.mem.Allocator, sql: []const u8, start: usize, new_name: []const u8) ![]const u8 {
+    var end = start;
+    while (end < sql.len and sql[end] != ' ' and sql[end] != '\t' and sql[end] != '\n' and sql[end] != '\r') end += 1;
+    return std.fmt.allocPrint(a, "{s}\"{s}\"{s}", .{ sql[0..start], new_name, sql[end..] });
+}
+
+fn tableTokenStart(sql: []const u8, prefix_words: []const []const u8) ?usize {
+    var i: usize = 0;
+    for (prefix_words) |w| {
+        while (i < sql.len and (sql[i] == ' ' or sql[i] == '\t' or sql[i] == '\n' or sql[i] == '\r')) i += 1;
+        if (i + w.len > sql.len or !std.ascii.eqlIgnoreCase(sql[i .. i + w.len], w)) return null;
+        i += w.len;
+    }
+    while (i < sql.len and (sql[i] == ' ' or sql[i] == '\t' or sql[i] == '\n' or sql[i] == '\r')) i += 1;
+    return if (i < sql.len) i else null;
+}
+
+fn redirectInsert(a: std.mem.Allocator, conn: c.duckdb_connection, sql: []const u8) ![]const u8 {
+    if (!std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, sql, " \t\r\n"), "INSERT")) return sql;
+    const start = tableTokenStart(sql, &.{ "INSERT", "INTO" }) orelse return sql;
+    var end = start;
+    while (end < sql.len and sql[end] != ' ' and sql[end] != '\t' and sql[end] != '(' and sql[end] != '\n') end += 1;
+    const name = std.mem.trim(u8, sql[start..end], "\"");
+    if (!isParent(a, conn, name)) return sql;
+    return replaceTable(a, sql, start, try std.fmt.allocPrint(a, "{s}__base", .{name}));
+}
+
+fn inheritedWrite(out: *std.ArrayList(u8), sess: *Session, conn: c.duckdb_connection, sql: []const u8, txn: u8) !?u8 {
+    const al = sess.ext.alloc();
+    var w = std.mem.tokenizeAny(u8, sql, " \t\r\n");
+    const verb = w.next() orelse return null;
+    if (std.ascii.eqlIgnoreCase(verb, "INSERT")) return null;
+    const is_update = std.ascii.eqlIgnoreCase(verb, "UPDATE");
+    const is_delete = std.ascii.eqlIgnoreCase(verb, "DELETE");
+    if (!is_update and !is_delete) return null;
+    const start = (if (is_update) tableTokenStart(sql, &.{"UPDATE"}) else tableTokenStart(sql, &.{ "DELETE", "FROM" })) orelse return null;
+    var end = start;
+    while (end < sql.len and sql[end] != ' ' and sql[end] != '\t' and sql[end] != '\n' and sql[end] != '\r') end += 1;
+    const name = std.mem.trim(u8, sql[start..end], "\"");
+    if (!isParent(al, conn, name)) return null;
+
+    const targets = try targetsOf(al, conn, name);
+    if (txn == 'I') {
+        if (try execMessage(al, conn, "BEGIN TRANSACTION")) |msg| {
+            try wire.errorResponse(out, gpa, sqlStateOf(msg), msg);
+            return 'I';
+        }
+    }
+    var total: u64 = 0;
+    var failure: ?[]const u8 = null;
+    for (targets) |target| {
+        if (failure != null) break;
+        if (txn == 'T') {
+            try trackTable(sess, conn, target);
+        }
+        const one = try replaceTable(al, sql, start, target);
+        const z = try al.allocSentinel(u8, one.len, 0);
+        @memcpy(z[0..one.len], one);
+        var res: c.duckdb_result = undefined;
+        if (c.duckdb_query(conn, z.ptr, &res) != c.DuckDBSuccess) {
+            failure = try al.dupe(u8, std.mem.span(c.duckdb_result_error(&res)));
+        } else {
+            total += @intCast(c.duckdb_rows_changed(&res));
+        }
+        c.duckdb_destroy_result(&res);
+    }
+    if (txn == 'I') {
+        _ = try execMessage(al, conn, if (failure == null) "COMMIT" else "ROLLBACK");
+    }
+    if (failure) |msg| {
+        try wire.errorResponse(out, gpa, sqlStateOf(msg), messageOf(sqlStateOf(msg), msg));
+        return failed(txn);
+    }
+    var buf: [64]u8 = undefined;
+    try wire.commandComplete(out, gpa, try std.fmt.bufPrint(&buf, "{s} {d}", .{ if (is_update) "UPDATE" else "DELETE", total }));
+    return txn;
+}
+
+fn alterInheritedParent(out: *std.ArrayList(u8), sess: *Session, conn: c.duckdb_connection, sql: []const u8, txn: u8) !?u8 {
+    var w = std.mem.tokenizeAny(u8, sql, " \t\r\n");
+    if (!std.ascii.eqlIgnoreCase(w.next() orelse "", "ALTER")) return null;
+    if (!std.ascii.eqlIgnoreCase(w.next() orelse "", "TABLE")) return null;
+    const name = std.mem.trim(u8, w.next() orelse return null, "\"");
+    const al = sess.ext.alloc();
+    if (!isParent(al, conn, name)) return null;
+    if (std.ascii.findIgnoreCase(sql, " ADD CONSTRAINT ") != null) {
+        try wire.errorResponse(out, gpa, "0A000", "constraints on an inheritance parent are not supported yet");
+        return failed(txn);
+    }
+    if (!std.ascii.eqlIgnoreCase(w.next() orelse "", "ADD")) {
+        try wire.errorResponse(out, gpa, "0A000", "this ALTER TABLE is not supported on an inheritance parent");
+        return failed(txn);
+    }
+    var def = std.mem.trim(u8, w.rest(), " \t\r\n;");
+    if (std.ascii.startsWithIgnoreCase(def, "COLUMN ")) def = std.mem.trimStart(u8, def["COLUMN ".len..], " \t\r\n");
+    if (txn == 'I') {
+        _ = try execMessage(al, conn, "BEGIN TRANSACTION");
+    }
+    var failure: ?[]const u8 = null;
+    for (try targetsOf(al, conn, name)) |target| {
+        if (failure == null) failure = try execMessage(al, conn, try std.fmt.allocPrint(al, "ALTER TABLE \"{s}\" ADD COLUMN {s}", .{ target, def }));
+    }
+    if (failure == null) failure = try rebuildParentView(al, conn, name);
+    if (txn == 'I') {
+        _ = try execMessage(al, conn, if (failure == null) "COMMIT" else "ROLLBACK");
+    }
+    if (failure) |msg| {
+        try wire.errorResponse(out, gpa, sqlStateOf(msg), messageOf(sqlStateOf(msg), msg));
+        return failed(txn);
+    }
+    try wire.commandComplete(out, gpa, "ALTER TABLE");
+    return txn;
+}
+
+fn trackTable(sess: *Session, conn: c.duckdb_connection, table: []const u8) !void {
+    const al = sess.ext.alloc();
+    var known = false;
+    for (sess.sp.touched.items) |t| {
+        if (std.mem.eql(u8, t, table)) known = true;
+    }
+    if (!known) try sess.sp.touched.append(al, try al.dupe(u8, table));
+    try snapshotTable(sess, conn, table);
+}
+
+fn createInherits(out: *std.ArrayList(u8), sess: *Session, conn: c.duckdb_connection, sql: []const u8, txn: u8) !?u8 {
+    if (!std.ascii.startsWithIgnoreCase(sql, "CREATE TABLE")) return null;
+    const at = std.ascii.findIgnoreCase(sql, " INHERITS (") orelse return null;
+    const al = sess.ext.alloc();
+    const child = createdTable(sql) orelse return null;
+    const close_paren = std.mem.indexOfScalarPos(u8, sql, at + " INHERITS (".len, ')') orelse return null;
+    const parent = std.mem.trim(u8, sql[at + " INHERITS (".len .. close_paren], " \t\r\n\"");
+    if (!validName(child) or !validName(parent)) return null;
+    const head = std.mem.indexOfScalar(u8, sql, '(') orelse return null;
+    const close = std.mem.lastIndexOfScalar(u8, sql[0..at], ')') orelse return null;
+    const own = std.mem.trim(u8, sql[head + 1 .. close], " \t\r\n");
+
+    if (txn == 'I') {
+        _ = try execMessage(al, conn, "BEGIN TRANSACTION");
+    }
+    var failure: ?[]const u8 = try execMessage(al, conn, "CREATE TABLE IF NOT EXISTS _pg_inherits(child VARCHAR, parent VARCHAR)");
+    if (failure == null and !isParent(al, conn, parent)) {
+        failure = try execMessage(al, conn, try std.fmt.allocPrint(al, "ALTER TABLE \"{s}\" RENAME TO \"{s}__base\"", .{ parent, parent }));
+    }
+    const base = try std.fmt.allocPrint(al, "{s}__base", .{parent});
+    if (failure == null) {
+        const defs = columnDefs(al, conn, base) catch null;
+        if (defs) |d| {
+            const body = if (own.len > 0) try std.fmt.allocPrint(al, "{s}, {s}", .{ d, own }) else d;
+            const create = try std.fmt.allocPrint(al, "CREATE TABLE \"{s}\" ({s})", .{ child, body });
+            failure = try execMessage(al, conn, create);
+            if (failure == null) {
+                failure = try execMessage(al, conn, try std.fmt.allocPrint(al, "INSERT INTO _pg_inherits VALUES ('{s}', '{s}')", .{ child, parent }));
+            }
+            if (failure == null) failure = try rebuildParentView(al, conn, parent);
+            if (failure == null and txn == 'T') try sess.sp.ddl.append(al, .{ .sql = create });
+        } else {
+            failure = try al.dupe(u8, "cannot read the columns of the parent table");
+        }
+    }
+    if (txn == 'I') {
+        _ = try execMessage(al, conn, if (failure == null) "COMMIT" else "ROLLBACK");
+    }
+    if (failure) |msg| {
+        try wire.errorResponse(out, gpa, sqlStateOf(msg), messageOf(sqlStateOf(msg), msg));
+        return failed(txn);
+    }
+    try wire.commandComplete(out, gpa, "CREATE TABLE");
+    return txn;
+}
+
 fn endSavepoints(sess: *Session) void {
     sess.sp.frames.clearRetainingCapacity();
     sess.sp.touched.clearRetainingCapacity();
@@ -1402,7 +1643,83 @@ fn lockWrites(a: std.mem.Allocator, sess: *Session, t: []const u8, oids: []const
 }
 
 
-fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sql: []const u8, txn_in: u8) !u8 {
+fn splitStatements(a: std.mem.Allocator, sql: []const u8) ![]const []const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var quote: u8 = 0;
+    var start: usize = 0;
+    for (sql, 0..) |ch, i| {
+        if (quote != 0) {
+            if (ch == quote) quote = 0;
+            continue;
+        }
+        if (ch == '\'' or ch == '"') {
+            quote = ch;
+        } else if (ch == ';') {
+            const piece = std.mem.trim(u8, sql[start..i], " \t\r\n");
+            if (piece.len > 0) try parts.append(a, piece);
+            start = i + 1;
+        }
+    }
+    const last = std.mem.trim(u8, sql[start..], " \t\r\n");
+    if (last.len > 0) try parts.append(a, last);
+    return parts.items;
+}
+
+fn hasErrorIn(bytes: []const u8) bool {
+    var i: usize = 0;
+    while (i + 5 <= bytes.len) {
+        if (bytes[i] == 'E') return true;
+        const mlen = std.mem.readInt(u32, bytes[i + 1 ..][0..4], .big);
+        i += 1 + mlen;
+    }
+    return false;
+}
+
+fn stripComments(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < sql.len) {
+        const ch = sql[i];
+        if (quote != 0) {
+            try out.append(a, ch);
+            if (ch == quote) quote = 0;
+            i += 1;
+            continue;
+        }
+        if (ch == '\'' or ch == '"') {
+            quote = ch;
+            try out.append(a, ch);
+            i += 1;
+        } else if (ch == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
+            while (i < sql.len and sql[i] != '\n') i += 1;
+        } else if (ch == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < sql.len and !(sql[i] == '*' and sql[i + 1] == '/')) i += 1;
+            i += 2;
+            try out.append(a, ' ');
+        } else {
+            try out.append(a, ch);
+            i += 1;
+        }
+    }
+    return out.items;
+}
+
+fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sql_raw: []const u8, txn_in: u8) !u8 {
+    const sql = try stripComments(a, sql_raw);
+    const parts = try splitStatements(a, sql);
+    if (parts.len <= 1) return simpleOne(a, out, sess, sql, txn_in);
+    var txn = txn_in;
+    for (parts) |part| {
+        const before = out.items.len;
+        txn = try simpleOne(a, out, sess, part, txn);
+        if (hasErrorIn(out.items[before..])) break;
+    }
+    return txn;
+}
+
+fn simpleOne(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sql: []const u8, txn_in: u8) !u8 {
     const conn = sess.conn;
     const params = &sess.params;
     var txn = txn_in;
@@ -1444,6 +1761,10 @@ fn simpleQuery(a: std.mem.Allocator, out: *std.ArrayList(u8), sess: *Session, sq
     if (try databaseCommand(a, out, sess.shared, t)) return txn;
     if (try noopCommand(a, out, sess, t)) return txn;
     t = try rewriteStatement(a, conn, t);
+    t = try redirectInsert(a, conn, t);
+    if (try createInherits(out, sess, conn, t, txn)) |new_txn| return new_txn;
+    if (try inheritedWrite(out, sess, conn, t, txn)) |new_txn| return new_txn;
+    if (try alterInheritedParent(out, sess, conn, t, txn)) |new_txn| return new_txn;
     if (try alterAddConstraint(out, sess, conn, t, txn)) |new_txn| return new_txn;
     try trackWrite(sess, conn, t, txn);
     try lockWrites(a, sess, t, &.{}, &.{});
@@ -2305,6 +2626,121 @@ test "an ALTER TABLE ADD CONSTRAINT inside a savepoint is undone by ROLLBACK TO"
     thread.join();
 }
 
+test "a table created INHERITS another: the parent reads its own rows and the child's, and writes through it reach the child" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-inherits";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE inh_p(id int PRIMARY KEY, name varchar)");
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "CREATE TABLE inh_c(extra int, PRIMARY KEY (id)) INHERITS (inh_p)"), 'E'));
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "INSERT INTO inh_c (id, name, extra) VALUES (1, 'a', 10)"), 'E'));
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "INSERT INTO inh_p VALUES (2, 'b')"), 'E'));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM inh_p"), "2"));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT string_agg(name, ',' ORDER BY id) FROM inh_p"), "a,b"));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM inh_c"), "1"));
+    try std.testing.expect(commandTagIs(try runSimple(link, aa, "UPDATE inh_p SET name = 'z' WHERE id = 1"), "UPDATE 1"));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT name FROM inh_c"), "z"));
+    try std.testing.expect(commandTagIs(try runSimple(link, aa, "DELETE FROM inh_p WHERE id = 2"), "DELETE 1"));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM inh_p"), "1"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "a column added to an inheritance parent is added to its children, and the parent reads it" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-inherit-column";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    _ = try runSimple(link, aa, "CREATE TABLE col_p(id int PRIMARY KEY)");
+    _ = try runSimple(link, aa, "CREATE TABLE col_c(extra int) INHERITS (col_p)");
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "ALTER TABLE col_p ADD COLUMN note varchar"), 'E'));
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "INSERT INTO col_p (id, note) VALUES (1, 'n1')"), 'E'));
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "INSERT INTO col_c (id, note, extra) VALUES (2, 'n2', 5)"), 'E'));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT string_agg(note, ',' ORDER BY id) FROM col_p"), "n1,n2"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "a simple query with several statements runs them in order, and stops at the first error" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-multi";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    const script = "CREATE TABLE ms1(id int PRIMARY KEY); INSERT INTO ms1 VALUES (1); CREATE TABLE ms2(x int) INHERITS (ms1); INSERT INTO ms1 VALUES (2); SELECT count(*) FROM ms1; SELECT * FROM no_such_table; INSERT INTO ms1 VALUES (3)";
+    const msgs = try runSimple(link, aa, script);
+    try std.testing.expect(hasTag(msgs, 'E'));
+    try std.testing.expect(commandTagIs(msgs, "CREATE TABLE"));
+    try std.testing.expect(commandTagIs(msgs, "INSERT 0 1"));
+    try std.testing.expect(!commandTagIs(msgs, "INSERT 0 3"));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT count(*) FROM ms1"), "2"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
+test "comments before a statement are ignored, so SERIAL is still rewritten" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const io = std.testing.io;
+    const dir = "pgs-test-comments";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var shared = try Shared.init(io, dir, "secret");
+    var server = try listen(io, "127.0.0.1", 0);
+    defer server.deinit(io);
+    const port = server.socket.address.ip4.port;
+    const thread = try std.Thread.spawn(.{}, serveOn, .{ io, &server, &shared, @as(?usize, 1) });
+
+    const link = try connectTo(io, port);
+    _ = try login(link, aa, "secret");
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "-- Pure SQL\n/* block */ CREATE TABLE cm(id serial primary key, v varchar)"), 'E'));
+    try std.testing.expect(!hasTag(try runSimple(link, aa, "INSERT INTO cm (v) VALUES ('a')"), 'E'));
+    try std.testing.expect(showed(try runSimple(link, aa, "SELECT max(id) FROM cm"), "1"));
+
+    try link.writeAll(try Client.frame(aa, 'X', ""));
+    thread.join();
+}
+
 test "a transaction can name its isolation level, and SET TRANSACTION sets it" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -2339,6 +2775,13 @@ test "a transaction can name its isolation level, and SET TRANSACTION sets it" {
 
     try link.writeAll(try Client.frame(aa, 'X', ""));
     thread.join();
+}
+
+fn commandTagIs(msgs: []const Msg, tag: []const u8) bool {
+    for (msgs) |m| {
+        if (m.tag == 'C' and std.mem.indexOf(u8, m.body, tag) != null) return true;
+    }
+    return false;
 }
 
 fn showed(msgs: []const Msg, value: []const u8) bool {
