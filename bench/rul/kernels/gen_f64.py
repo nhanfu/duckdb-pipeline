@@ -8,6 +8,8 @@ Run: python3 gen_f64.py > f64.rul
 # name, rul opcode(s), arity
 OPS = [
     ("noop", None, 1),          # touches nothing: measures the cost of one C-ABI call
+    ("noop2", None, 2),         # the same with 2 input buffers
+    ("noop3", None, 3),         # and with 3
     ("sqrt", "Sqrt", 1),
     ("abs", "Abs", 1),
     ("floor", "Floor", 1),

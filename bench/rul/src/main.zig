@@ -494,12 +494,21 @@ fn timing(a: std.mem.Allocator, io: std.Io, con: c.duckdb_connection, rows: usiz
 
 // ---------------------------------------------------------------- 5. kernel only
 
-fn noopNs(io: std.Io, in: [*]const f64, out: [*]f64, iters: usize) !f64 {
+/// Cost of one Rul call that does no work, with `arity` input buffers of 2048 rows.
+fn noopNs(io: std.Io, arity: usize, in: [3][*]const f64, out: [*]f64, iters: usize) !f64 {
+    // Rul refuses two slots that point at the same buffer, so each input gets its own.
+    const a = c.rul_slice_t{ .ptr = in[0], .byte_len = 2048 * 8 };
+    const b = c.rul_slice_t{ .ptr = in[1], .byte_len = 2048 * 8 };
+    const d = c.rul_slice_t{ .ptr = in[2], .byte_len = 2048 * 8 };
+    var o = c.rul_slice_mut_t{ .ptr = out, .byte_len = 2048 * 8 };
     const t0 = nowNs(io);
     for (0..iters) |_| {
-        const a = c.rul_slice_t{ .ptr = in, .byte_len = 2048 * 8 };
-        var o = c.rul_slice_mut_t{ .ptr = out, .byte_len = 2048 * 8 };
-        if (c.rul_noop_f64(&a, &o, 2048).status != 0) return error.RulTrap;
+        const st = switch (arity) {
+            1 => c.rul_noop_f64(&a, &o, 2048).status,
+            2 => c.rul_noop2_f64(&a, &b, &o, 2048).status,
+            else => c.rul_noop3_f64(&a, &b, &d, &o, 2048).status,
+        };
+        if (st != 0) return error.RulTrap;
     }
     return @as(f64, @floatFromInt(nowNs(io) - t0)) / @as(f64, @floatFromInt(iters));
 }
@@ -520,14 +529,18 @@ fn kernelOnly(io: std.Io, big: std.mem.Allocator, reps: usize) !void {
     const scratch = try big.alloc(f64, reps);
     defer big.free(scratch);
 
-    // Cost of one call that does no work (ABI checks, context pool, landing pad).
-    for (0..reps) |r| scratch[r] = try noopNs(io, in[0], out.ptr, 1 << 20);
-    const noop = stat(scratch).med;
-    std.debug.print("empty Rul call with 2048-row buffers: {d:.1} ns per call\n", .{noop});
+    // Cost of one call that does no work, per number of input buffers (ABI checks, context pool, landing pad).
+    var noops: [3]f64 = undefined;
+    for (0..3) |k| {
+        for (0..reps) |r| scratch[r] = try noopNs(io, k + 1, in, out.ptr, 1 << 20);
+        noops[k] = stat(scratch).med;
+    }
+    std.debug.print("empty Rul call, ns: 1 input {d:.1}, 2 inputs {d:.1}, 3 inputs {d:.1}\n", .{ noops[0], noops[1], noops[2] });
 
-    std.debug.print("{s:<7} {s:>8} {s:>9} {s:>9} {s:>8} {s:>16}\n", .{ "op", "len", "rul_", "zig_", "zig/rul", "empty call share" });
+    std.debug.print("rul_ = whole call; rul_-call = rul_ minus the empty call, i.e. the kernel alone\n", .{});
+    std.debug.print("{s:<7} {s:>8} {s:>9} {s:>10} {s:>9} {s:>8} {s:>13} {s:>10}\n", .{ "op", "len", "rul_", "rul_-call", "zig_", "zig/rul", "zig/rul-call", "call share" });
     for (ops, 0..) |op, oi| {
-        for ([_]usize{ 2048, max_len }) |len| {
+        for ([_]usize{ 2048, 16384, 65536, max_len }) |len| {
             const iters: usize = @max(1, (32 << 20) / len);
             var med: [2]f64 = undefined;
             for (0..2) |k| {
@@ -543,11 +556,9 @@ fn kernelOnly(io: std.Io, big: std.mem.Allocator, reps: usize) !void {
                 }
                 med[k] = stat(scratch).med;
             }
-            if (len == 2048) {
-                std.debug.print("{s:<7} {d:>8} {d:>9.3} {d:>9.3} {d:>7.2}x {d:>15.1}%\n", .{ op.name, len, med[0], med[1], med[1] / med[0], noop / (med[0] * 2048) * 100 });
-            } else {
-                std.debug.print("{s:<7} {d:>8} {d:>9.3} {d:>9.3} {d:>7.2}x\n", .{ op.name, len, med[0], med[1], med[1] / med[0] });
-            }
+            const call_per_elem = noops[op.arity - 1] / @as(f64, @floatFromInt(len));
+            const kern = med[0] - call_per_elem;
+            std.debug.print("{s:<7} {d:>8} {d:>9.3} {d:>10.3} {d:>9.3} {d:>7.2}x {d:>12.2}x {d:>9.1}%\n", .{ op.name, len, med[0], kern, med[1], med[1] / med[0], med[1] / kern, call_per_elem / med[0] * 100 });
         }
     }
 }

@@ -55,6 +55,14 @@ In DuckDB, one thread, ms (reading and summing the columns alone takes 54.5 ms):
 | greatest | 132.0 | 52.6 | 55.5 | 1.05x |
 | x*y+z | 35.7 | 38.1 | 37.7 | 0.99x |
 
-Kernel alone: an empty Rul call costs about 94 to 106 ns. At 2048 rows that is 5% of `sqrt` but 15 to 31% of cheap functions such as `abs` and `+`, so Rul runs at 0.65 to 0.8x of the Zig loop there. At 4M rows the two are equal, because the work is limited by memory.
+Kernel alone, outside DuckDB. An empty Rul call costs about 102 ns with one input, 106 ns with two and 110 ns with three. Subtracting it gives the kernel's own time, which is what judges Rul's code (ratio is Zig time / Rul time, above 1 means Rul is faster):
+
+| Rows | Unary (sqrt, abs, floor, ceil) | Binary (+ - * /, least, greatest) | x*y+z |
+|---|---|---|---|
+| 2048 | 1.01 to 1.29x | 0.81 to 1.00x | 0.91x |
+| 16384 | 0.96 to 1.00x | 0.92 to 1.00x | 0.99x |
+| 4M | 0.98 to 1.00x | 0.98 to 1.07x | 0.88 to 0.97x |
+
+With the call included, Rul is 0.63 to 0.96x at 2048 rows, because the call is 15 to 35% of a cheap kernel. The binary kernels lag at 2048 rows even without the call: Rul's loop handles one AVX2 register per iteration with two branches, while LLVM unrolls the Zig loop.
 
 DuckDB's built-in `sqrt`, `least` and `greatest` are 2.4 to 3.8x slower than both Rul and Zig, so that gain comes from replacing DuckDB's implementation, not from Rul itself.
