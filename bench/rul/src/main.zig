@@ -1,4 +1,4 @@
-//! Rul vs DuckDB harness for the plan "Plan thay thế module DuckDB bằng Rul": stages 0, 1, 2 and 4.
+//! Rul vs DuckDB harness for the plan "Plan thay thế module DuckDB bằng Rul": stages 0 to 4.
 //!
 //! Each DOUBLE op in `ops` is registered in DuckDB 2.0.1 twice:
 //!   rul_<op>  calls the Rul kernel (librulk.so, C ABI) once per data chunk
@@ -14,6 +14,7 @@ const std = @import("std");
 const c = @import("c");
 const hash = @import("hash.zig");
 const cmp = @import("cmp.zig");
+const agg = @import("agg.zig");
 
 const ro = [*c]const c.rul_slice_t;
 const rw = [*c]c.rul_slice_mut_t;
@@ -584,7 +585,7 @@ pub fn main(init: std.process.Init) !void {
     const rows: usize = if (argv.len > 1) try std.fmt.parseInt(usize, argv[1], 10) else 1_000_000;
     const reps: usize = if (argv.len > 2) try std.fmt.parseInt(usize, argv[2], 10) else 10;
     // Third argument: which stages to run, e.g. "1" or "4"; all of them by default.
-    const stages: []const u8 = if (argv.len > 3) argv[3] else "124";
+    const stages: []const u8 = if (argv.len > 3) argv[3] else "1234";
 
     var db: c.duckdb_database = null;
     if (c.duckdb_open(null, &db) != c.DuckDBSuccess) return error.Open;
@@ -598,6 +599,7 @@ pub fn main(init: std.process.Init) !void {
     try registerAll(con);
     try hash.register(con);
     try cmp.register(con);
+    try agg.register(con);
 
     if (std.mem.indexOfScalar(u8, stages, '1') == null) {
         var any_bad = false;
@@ -605,6 +607,11 @@ pub fn main(init: std.process.Init) !void {
             const cbad = try cmp.run(arena, init.io, big, con, rows, reps, cpus);
             std.debug.print("\nRESULT stage 2: mismatches {d}\n", .{cbad});
             any_bad = any_bad or cbad != 0;
+        }
+        if (std.mem.indexOfScalar(u8, stages, '3') != null) {
+            const abad = try agg.run(arena, init.io, big, con, rows, reps, cpus);
+            std.debug.print("\nRESULT stage 3: mismatches {d}\n", .{abad});
+            any_bad = any_bad or abad != 0;
         }
         if (std.mem.indexOfScalar(u8, stages, '4') != null) {
             const hbad = try hash.run(arena, init.io, big, con, rows, reps, cpus);
@@ -641,11 +648,14 @@ pub fn main(init: std.process.Init) !void {
 
     var cbad: usize = 0;
     if (std.mem.indexOfScalar(u8, stages, '2') != null) cbad = try cmp.run(arena, init.io, big, con, rows, reps, cpus);
+    var abad: usize = 0;
+    if (std.mem.indexOfScalar(u8, stages, '3') != null) abad = try agg.run(arena, init.io, big, con, rows, reps, cpus);
     var hbad: usize = 0;
     if (std.mem.indexOfScalar(u8, stages, '4') != null) hbad = try hash.run(arena, init.io, big, con, rows, reps, cpus);
 
     std.debug.print("\nRESULT stage 1: tail mismatches {d}, special-value differences {d}, bulk mismatched rows {d}\n", .{ tail_bad, probe_diffs, bad });
     if (std.mem.indexOfScalar(u8, stages, '2') != null) std.debug.print("RESULT stage 2: mismatches {d}\n", .{cbad});
+    if (std.mem.indexOfScalar(u8, stages, '3') != null) std.debug.print("RESULT stage 3: mismatches {d}\n", .{abad});
     if (std.mem.indexOfScalar(u8, stages, '4') != null) std.debug.print("RESULT stage 4: mismatches {d}\n", .{hbad});
-    if (bad != 0 or tail_bad != 0 or cbad != 0 or hbad != 0) std.process.exit(1);
+    if (bad != 0 or tail_bad != 0 or cbad != 0 or abad != 0 or hbad != 0) std.process.exit(1);
 }

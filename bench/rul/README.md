@@ -1,4 +1,4 @@
-# Rul kernels inside DuckDB (stages 0, 1, 2 and 4)
+# Rul kernels inside DuckDB (stages 0 to 4)
 
 This harness checks whether [Rul](https://github.com/rul-lang/rul) can replace DuckDB's own per-row DOUBLE functions. It registers each Rul kernel as a DuckDB scalar function, compares the result bit by bit with DuckDB's built-in function, and times both. A Zig `@Vector(4, f64)` version of each function is the "C" baseline.
 
@@ -16,8 +16,8 @@ Functions: `sqrt`, `abs`, `floor`, `ceil`, `+`, `-`, `*`, `/`, `least`, `greates
 cd bench/rul
 python3 kernels/gen.py > kernels/kernels.rul     # only after editing the generator
 zig build -Doptimize=ReleaseFast -Dduckdb_dir=/path/to/duckdb -Drul=/path/to/rul
-./zig-out/bin/rulbench 10000000 5               # rows, timing runs; stages 1, 2 and 4
-./zig-out/bin/rulbench 100000000 3 4            # third argument picks stages, e.g. "2", "4" or "124"
+./zig-out/bin/rulbench 10000000 5               # rows, timing runs; stages 1 to 4
+./zig-out/bin/rulbench 100000000 3 4            # third argument picks stages, e.g. "3", "4" or "1234"
 ```
 
 Run the binary from `bench/rul`: it finds `librulk.so` through a path relative to that directory. It exits with status 1 if any bit differs.
@@ -136,3 +136,56 @@ Kernel alone, ns per row, empty call (about 120 ns) taken out:
 | gt_ieee | 2,048 | 0.27 | 0.35 | 0.10 | 0.12 | 0.27x | 0.44x |
 
 At DuckDB's 2,048 rows, the data sits in cache and Rul's loop is the cost: one AVX2 register per iteration with no unrolling, and the 8-byte output. At 1M rows both sides wait on memory and Rul matches Zig given the same output shape. The NaN rule costs Rul about 50% over the bare compare (0.40 vs 0.27 ns per row), and Zig about 40%. Raw output: `run-10M-stage2-2026-12-17.txt` in the project files.
+
+## Stage 3: `min`, `max`, `sum`, `avg` over DOUBLE
+
+`src/agg.zig` registers aggregates through DuckDB's C API: `rul_agg_{sum,avg,min,max}` (Rul's `ReduceSum`, `ReduceMin`, `ReduceMax`) and `zig_agg_*` (Zig `@Vector`). The names carry `agg_` because stage 1 already has scalar `rul_min`/`rul_max`.
+
+### What DuckDB 2.0.1 does, and how the shim matches it
+
+- `min`/`max`: NaN is the largest value and NaN equals NaN. On a tie the row read last wins, which shows in the sign of a zero (`min` over `0.0, -0.0` gives `-0.0`) and in the sign of a NaN. This holds across chunk boundaries.
+- `sum` adds the rows one after another in a single thread; `avg` is that sum over the count. `fsum` is the compensated (Kahan) sum. An empty or all-NULL input gives NULL.
+- Rul's `ReduceMin`/`ReduceMax` skip NaN and give ±inf on an empty input. Per chunk of 2,048 rows the shim runs the kernel, then: if the result is NaN or ±inf (a NaN may be hiding), it redoes that chunk in Zig with DuckDB's rule; if the result is a zero, it scans back for the last zero so the sign matches. NULL rows are copied out first and replaced by a neutral value. Chunks are merged with DuckDB's tie rule.
+- `ReduceMax` gives no NaN signal, so the Rul `max` kernel counts NaN in a second reduction and folds a flag into the result. That second pass is why `rul_agg_max` is the slowest kernel below.
+- `ReduceSum` adds in 8 lanes (`acc[k & 7] += x[k]`) and folds `((a0+a1)+(a2+a3))+((a4+a5)+(a6+a7))`. `zigSum8` does exactly the same, so Rul and Zig give the same bits. Neither matches DuckDB's sequential order, so `sum` is judged by its error against an exact sum instead.
+- GROUP BY hands the aggregate one state per row; the shim then goes row by row in Zig (no Rul call), as DuckDB does.
+
+### Results on 10,000,000 rows, Dec 17, 2026
+
+Bit checks: lengths 0 to 2,048 against DuckDB's rule with and without NULLs (2,432 cases), 1,111 queries over every sequence of up to 3 values from {NULL, ±0, ±NaN, ±inf, ±1, 2.5}, 121 queries over chunk edges (1 to 10,000 rows), and 97 GROUP BY groups: **0 differences** in `min`/`max` for `rul_` and `zig_`. `sum`/`avg`: Rul and Zig give the same bits, except where the input holds both NaN and -NaN, where the NaN that comes out depends on the order of the additions (IEEE does not fix it). DuckDB itself shows the same NaN-sign-only differences against our sum on 16 chunk-edge queries.
+
+Error of `sum` against an exact (f128) sum, largest over 16 prefixes, in ulp:
+
+| column | data | Rul (8 lanes) | DuckDB (sequential) |
+|---|---|---|---|
+| xm | signed, 14 decades | 33 | 4,017 |
+| xp | random() in [0, 1) | 10 | 285 |
+| xn | xm with NULLs | 66 | 9,051 |
+| xc | ± pairs on adjacent rows that cancel | 200,128,832 | 20,146 |
+| xz | small integers and ±0 | 0 | 0 |
+
+The 8 lanes are more accurate than DuckDB on ordinary data, but fail badly when neighbouring rows cancel: with signs alternating row by row, all the positive values go to even lanes and all the negative ones to odd lanes, so each lane grows huge before the final fold. On `xc` Rul's error is about 9,000 times DuckDB's. That fails the plan's gate for `sum` on such data.
+
+In DuckDB, ms, median of 10 (bi/rul above 1 means Rul is faster than the built-in):
+
+| column | f | 1 thread: built-in | rul_ | zig_ | 4 threads: built-in | rul_ | zig_ |
+|---|---|---|---|---|---|---|---|
+| xm | sum | 18.1 | 20.3 | 14.6 | 6.1 | 5.4 | 4.3 |
+| xm | avg | 17.2 | 18.6 | 13.8 | 5.4 | 5.8 | 4.5 |
+| xm | min | 37.5 | 16.3 | 15.5 | 9.3 | 5.5 | 4.6 |
+| xm | max | 37.7 | 24.1 | 16.8 | 9.6 | 7.2 | 4.9 |
+| xn | sum | 19.5 | 22.1 | 25.2 | 5.8 | 6.5 | 6.9 |
+| xn | min | 41.3 | 24.1 | 24.1 | 11.9 | 8.0 | 7.2 |
+| xn | max | 46.2 | 29.1 | 24.8 | 12.7 | 9.6 | 7.6 |
+
+DuckDB's `min`/`max` are 1.3 to 2.3x slower than ours; its `sum` is about as fast as Rul. Zig is 0.7 to 1.0x Rul's time.
+
+Kernel alone, ns per row, empty call (about 90 ns) taken out:
+
+| op | 2,048 rows Rul | Zig | 64K Rul | Zig | 1M Rul | Zig |
+|---|---|---|---|---|---|---|
+| sum | 0.13 | 0.10 | 0.12 | 0.12 | 0.53 | 0.45 |
+| min | 0.31 | 0.08 | 0.27 | 0.08 | 0.47 | 0.40 |
+| max | 0.66 | 0.10 | 0.66 | 0.10 | 0.72 | 0.38 |
+
+Rul's `ReduceSum` is close to Zig. `ReduceMin` and `ReduceMax` are about 3.5x slower than Zig while the data is in cache (0.27 against 0.08 ns per row), and `max` doubles that with its NaN count. At 1M rows memory hides most of it. Raw output: `run-10M-stage3-2026-12-17.txt` in the project files.
