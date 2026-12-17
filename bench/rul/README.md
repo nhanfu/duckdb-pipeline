@@ -100,7 +100,7 @@ The empty call is under 5% of a 2,048-row call, so the gap is in the loop itself
 
 ### With the fixed Rul compiler (branch `int-loop-opt`)
 
-The gap above came from code generation, not from the language. The branch `int-loop-opt` of [nhanfu/rul](https://github.com/nhanfu/rul/tree/int-loop-opt) adds a fast path to the x86_64 backend for counted `i64x1` loops that read and write i64 regions at `i .. i+C-1`. Before the loop it checks the region lengths and the loop-bound budget once, then runs as many whole iterations as are safe with no per-row checks, with region addresses and the multiplier kept in registers, four rows per iteration. The original loop then runs the rest, so results and error codes (70 for the loop bound, 71 for an out-of-bounds index) do not change. The hash loop goes from about 27 instructions per row to about 12, the same as the C loop.
+The gap above came from code generation, not from the language. The branch `int-loop-opt` of [nhanfu/rul-lang](https://github.com/nhanfu/rul-lang/tree/int-loop-opt) (a fork of rul-lang/rul) adds a fast path to the x86_64 backend for counted `i64x1` loops that read and write i64 regions at `i .. i+C-1`. Before the loop it checks the region lengths and the loop-bound budget once, then runs as many whole iterations as are safe with no per-row checks, with region addresses and the multiplier kept in registers, four rows per iteration. The original loop then runs the rest, so results and error codes (70 for the loop bound, 71 for an out-of-bounds index) do not change. The hash loop goes from about 27 instructions per row to about 12, the same as the C loop.
 
 Same machine, 10^8 rows, both compilers measured back to back (Dec 17, 2026). Bit-exact: 0 mismatched rows for `rul_hash` and `rul_hash4`, and 1,000,001 rows still returns status 70.
 
@@ -120,5 +120,20 @@ In DuckDB, C / Rul in the same run (absolute times move with machine load, so co
 | 1 thread | 0.79x | 0.93x | 0.90x | 1.00x |
 | 4 threads | 0.88x | 1.04x | 0.97x | 1.08x |
 
-Integer SIMD was checked with C before writing it. AVX2 has no 64-bit multiply, and gcc and clang loops that emulate it with three 32-bit multiplies are only 2 to 11% faster than the scalar loop at 16,384 rows. AVX-512 (`vpmullq`) is 1.7x faster at 256 bits and 2.3x at 512 bits on this CPU, but Rul targets AVX2 and would need a runtime CPU check for it. Raw output: `rul-bench/int-loop-opt/` in the project files.
+#### AVX-512 on top (same branch)
+
+AVX2 has no 64-bit multiply: gcc and clang loops that emulate it are only 2 to 11% faster than scalar here, so the branch goes straight to AVX-512 (`vpmullq`, 8 rows per register, 16 rows per iteration). The compiler still targets AVX2; the generated code checks the CPU once (CPUID and XGETBV, cached per Rul context) and falls back to the scalar fast path on CPUs without AVX-512 F + DQ. It only uses `zmm16`..`zmm31`, which the AVX2 code never touches. Bit-exact again on 10^7 and 10^8 rows; 1,000,001 rows still returns status 70.
+
+Kernel alone, ns per row with the empty call taken out (C / Rul):
+
+| rows per call | rul_hash scalar | rul_hash AVX-512 | rul_hash4 scalar | rul_hash4 AVX-512 |
+|---|---|---|---|---|
+| 2,048 | 0.54 (0.97x) | 0.25 (2.13x) | 0.53 (0.98x) | 0.26 (2.07x) |
+| 16,384 | 0.52 (1.00x) | 0.25 (2.15x) | 0.53 (1.00x) | 0.26 (2.01x) |
+| 65,536 | 0.54 (0.98x) | 0.26 (2.02x) | 0.53 (1.00x) | 0.25 (2.18x) |
+| 1,000,000 | 0.63 (1.00x) | 0.71 (1.12x) | 0.63 (1.00x) | 0.68 (1.15x) |
+
+At a million rows per call the loop waits on memory, so the gain shrinks. In DuckDB at 10^8 rows, `rul_hash` now takes 272 ms against 282 ms for the built-in `hash` and 322 ms for the C loop with 1 thread (1.04x the built-in), and 76 ms against 77 ms and 91 ms with 4 threads.
+
+Raw output: `rul-bench/int-loop-opt/` in the project files.
 
