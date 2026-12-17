@@ -5,8 +5,8 @@ Every export takes the input columns as buf_ro, the output column as buf_mut and
 and returns n.
   Stage 0/1 DOUBLE kernels: region slots 0..2 are f64 inputs, slot 3 is the f64 output (SIMD columns).
   Stage 4 BIGINT hash: slot 4 is the i64 input, slot 5 the i64 output (scalar loop).
-  Stage 2 DOUBLE comparisons: slots 0..2 in, slot 3 out, holding 1.0 (true) or 0.0 (false).
-    A Rul C export cannot hand back a mask region, so the shim turns 1.0/0.0 into DuckDB's BOOLEAN.
+  Stage 2 DOUBLE comparisons: slots 0..2 in, slot 6 out, a bool mask: one byte per row, 0 or 1,
+    which is DuckDB's BOOLEAN, so the kernel writes straight into DuckDB's result vector.
 Run: python3 gen.py > kernels.rul
 """
 # name, rul opcode(s), arity
@@ -32,6 +32,7 @@ SWAPPED = {"min", "max"}
 OUT = 3
 N = 16777216  # region bound: 128 MiB of f64 per buffer
 I64_IN, I64_OUT = 4, 5
+MASK_OUT = 6  # stage 2 output: bool mask, one byte per row
 # Without `cap DIVERGE` every Loop needs a LoopBound, and the verifier caps it at 1,000,000 iterations.
 # DuckDB calls with 2048 rows at a time; a call with more rows traps with status 70.
 LOOP_MAX = 1000000
@@ -39,12 +40,13 @@ MURMUR_M = 0xd6e8feb86659fd93 - (1 << 64)  # DuckDB's MurmurHash64 multiplier, a
 
 # Stage 2 exports: DOUBLE comparisons, x is column 0, the other operands columns 1 and 2.
 # *_ieee: the bare SIMD compare (NaN compares false). The others follow DuckDB, where NaN equals
-# NaN and is greater than every other value (+inf included). The fix is done with arithmetic on
-# 1.0/0.0, because a columnar Rul kernel has no vector MaskNot:
-#   ok(v) = 1.0 if v is not NaN (v == v), else 0.0
-#   gt(x, y) = [x > y] + (1 - ok x) * ok y        lt(x, y) = [x < y] + ok x * (1 - ok y)
-#   eq(x, y) = [x == y] + (1 - ok x) * (1 - ok y)
-#   between(x, lo, hi) = gt(x, lo) * lt(x, hi)    outside(x, lo, hi) = max(lt(x, lo), gt(x, hi))
+# NaN and is greater than every other value (+inf included). A columnar Rul kernel has no vector
+# MaskNot, so "is NaN" is built from compares on 1.0/0.0:
+#   u(v) = 1.0 if v is not NaN (v == v), else 0.0
+#   gt(x, y) = x > y  OR  u(y) > u(x)       (x NaN, y not)
+#   lt(x, y) = x < y  OR  u(x) > u(y)       (y NaN, x not)
+#   eq(x, y) = x == y OR  u(x) + u(y) == 0  (both NaN)
+#   between(x, lo, hi) = gt(x, lo) AND lt(x, hi)    outside(x, lo, hi) = lt(x, lo) OR gt(x, hi)
 CMP_OPS = [("gt_ieee", 2), ("lt_ieee", 2), ("eq_ieee", 2), ("gt", 2), ("lt", 2), ("eq", 2), ("between", 3), ("outside", 3)]
 
 # Stage 4 exports, after the DOUBLE ones.
@@ -60,13 +62,14 @@ def main():
         L.append(f'c_export {base + j} func={base + j} sym="rul_{name}" params=buf_ro({I64_IN}),buf_mut({I64_OUT}),i64 ret=i64')
     cbase = base + len(I64_OPS)
     for j, (name, ar) in enumerate(CMP_OPS):
-        params = ",".join([f"buf_ro({s})" for s in range(ar)] + [f"buf_mut({OUT})", "i64"])
+        params = ",".join([f"buf_ro({s})" for s in range(ar)] + [f"buf_mut({MASK_OUT})", "i64"])
         L.append(f'c_export {cbase + j} func={cbase + j} sym="rul_{name}_f64" params={params} ret=i64')
     p = 1
     for s in range(OUT + 1):
         L.append(f"proof {p} rule=region_decl target={s} lo=0 hi={N} witness=f64:plain"); p += 1
     for s in (I64_IN, I64_OUT):
         L.append(f"proof {p} rule=region_decl target={s} lo=0 hi={N} witness=i64:plain"); p += 1
+    L.append(f"proof {p} rule=region_decl target={MASK_OUT} lo=0 hi={N} witness=mask:plain"); p += 1
     for i, (name, _, ar) in enumerate(OPS):
         L.append(f"proof {p} rule=func_sig target={i} lo=1 hi=i64 witness=i64"); p += 1
         for s in range(ar):
@@ -82,7 +85,7 @@ def main():
         L.append(f"proof {p} rule=func_sig target={f} lo=1 hi=i64 witness=i64"); p += 1
         for s in range(ar):
             L.append(f"proof {p} rule=func_region_effect func={f} slot={s} pre=leased post=leased"); p += 1
-        L.append(f"proof {p} rule=func_region_effect func={f} slot={OUT} pre=owned post=owned"); p += 1
+        L.append(f"proof {p} rule=func_region_effect func={f} slot={MASK_OUT} pre=owned post=owned"); p += 1
     loop_proof = p
     L.append(f"proof {p} rule=loop_bound target=0 lo=0 hi={LOOP_MAX} witness=0"); p += 1
     h = "fg=1 pol=simd proof=0 tok=pure"
@@ -176,40 +179,35 @@ def main():
         L += [f"node $fn{t} = Func i64x1 {s0} a={f} b=0", f"node $n{t} = LocalGet i64x1 {s0} a=0 b=0"]
         for s in range(ar):
             L.append(f"node $c{s}{t} = RegionColumn f64x4 {h} a={s} b=$n{t}")
-        L.append(f"node $one{t} = ConstF64 f64x4 {h} const=1.0")
-        def sel(out, mask):
-            L.append(f"node ${out}{t} = SelectZero f64x4 {h} a=${mask}{t} b=$one{t}")
-        def cmp(out, op, a, b):
-            L.append(f"node $m{out}{t} = {op} maskx4 {h} a=$c{a}{t} b=$c{b}{t}")
-            sel(out, f"m{out}")
-        def ok(s):  # 1.0 where column s is not NaN
-            L.append(f"node $mok{s}{t} = CmpEq maskx4 {h} a=$c{s}{t} b=$c{s}{t}")
-            sel(f"ok{s}", f"mok{s}")
-            L.append(f"node $nan{s}{t} = Sub f64x4 {h} a=$one{t} b=$ok{s}{t}")
-        def bin(out, op, a, b):
-            L.append(f"node ${out}{t} = {op} f64x4 {h} a=${a}{t} b=${b}{t}")
+        def mk(out, op, a, b):  # mask node $out = op($a, $b)
+            L.append(f"node ${out}{t} = {op} maskx4 {h} a=${a}{t} b=${b}{t}")
+        CMP = {"gt": "CmpGt", "lt": "CmpLt", "eq": "CmpEq"}
         base_name = name.replace("_ieee", "")
         if name.endswith("_ieee"):
-            cmp("r", {"gt": "CmpGt", "lt": "CmpLt", "eq": "CmpEq"}[base_name], 0, 1)
+            mk("r", CMP[base_name], "c0", "c1")
         else:
-            for s in range(ar):
-                ok(s)
-            def duck(out, kind, a, b):  # DuckDB comparison of columns a and b into $out
-                cmp(f"{out}raw", {"gt": "CmpGt", "lt": "CmpLt", "eq": "CmpEq"}[kind], a, b)
+            L.append(f"node $one{t} = ConstF64 f64x4 {h} const=1.0")
+            for s in range(ar):  # u(column s): 1.0 where not NaN, else 0.0
+                mk(f"ok{s}", "CmpEq", f"c{s}", f"c{s}")
+                L.append(f"node $u{s}{t} = SelectZero f64x4 {h} a=$ok{s}{t} b=$one{t}")
+            def duck(out, kind, a, b):  # DuckDB comparison of columns a and b into mask $out
+                mk(f"{out}raw", CMP[kind], f"c{a}", f"c{b}")
                 if kind == "gt":
-                    bin(f"{out}fx", "Mul", f"nan{a}", f"ok{b}")
+                    mk(f"{out}fx", "CmpGt", f"u{b}", f"u{a}")
                 elif kind == "lt":
-                    bin(f"{out}fx", "Mul", f"ok{a}", f"nan{b}")
+                    mk(f"{out}fx", "CmpGt", f"u{a}", f"u{b}")
                 else:
-                    bin(f"{out}fx", "Mul", f"nan{a}", f"nan{b}")
-                bin(out, "Add", f"{out}raw", f"{out}fx")
+                    L.append(f"node $us{a}{b}{t} = Add f64x4 {h} a=$u{a}{t} b=$u{b}{t}")
+                    L.append(f"node $zero{t} = ConstF64 f64x4 {h} const=0.0")
+                    mk(f"{out}fx", "CmpEq", f"us{a}{b}", "zero")
+                mk(out, "MaskOr", f"{out}raw", f"{out}fx")
             if name in ("gt", "lt", "eq"):
                 duck("r", name, 0, 1)
             elif name == "between":
-                duck("p", "gt", 0, 1); duck("q", "lt", 0, 2); bin("r", "Mul", "p", "q")
+                duck("p", "gt", 0, 1); duck("q", "lt", 0, 2); mk("r", "MaskAnd", "p", "q")
             else:
-                duck("p", "lt", 0, 1); duck("q", "gt", 0, 2); bin("r", "Max", "p", "q")
-        L.append(f"node $st{t} = RegionColumnStore f64x4 {h} a={OUT} b=$n{t} c=$r{t}")
+                duck("p", "lt", 0, 1); duck("q", "gt", 0, 2); mk("r", "MaskOr", "p", "q")
+        L.append(f"node $st{t} = RegionColumnStore maskx4 {h} a={MASK_OUT} b=$n{t} c=$r{t}")
         L += [f"node $ret{t} = Return i64x1 {s0} a=$n{t} b=0", f"node $end{t} = End i64x1 {s0} a=0 b=0"]
     L.append(f"output $fn_{OPS[0][0]}")
     print("\n".join(L))

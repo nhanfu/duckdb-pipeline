@@ -7,7 +7,7 @@ Functions: `sqrt`, `abs`, `floor`, `ceil`, `+`, `-`, `*`, `/`, `least`, `greates
 ## Requirements
 
 - DuckDB 2.0.1 shared library and `duckdb.h` (the `libduckdb-linux-amd64.zip` release).
-- Rul 1.3.1 prebuilt toolchain (`rul-linux-x86_64.tar.gz` release).
+- Rul built from branch `f64-col-opt` of [nhanfu/rul-lang](https://github.com/nhanfu/rul-lang) (`cargo build --release`). The stage 2 kernels write a BOOLEAN mask from a C export, which the 1.3.1 release rejects, so `kernels.rul` no longer compiles with it.
 - Zig 0.17.1.
 
 ## Build and run
@@ -37,36 +37,40 @@ Run the binary from `bench/rul`: it finds `librulk.so` through a path relative t
 - In DuckDB 2.0.1, `sqrt` of a negative number returns NaN, and division by zero returns ±inf or NaN; neither raises an error.
 - Rul does not fuse `x * y + z` into an FMA instruction, and neither does DuckDB, so the results match.
 
-## Results (Dec 17, 2026)
+## Results (Dec 17, 2026, Rul from `f64-col-opt`)
 
 Intel Xeon @ 2.10 GHz, 4 CPUs, AVX2. 10M rows, median of 5 runs.
 
 Bit-exact: 0 differing rows for all 11 functions (110M values), 0 differences on the special values, 0 in the tail check.
 
-In DuckDB, one thread, ms (reading and summing the columns alone takes 54.5 ms):
+In DuckDB, one thread, ms (reading and summing the columns alone takes 52.5 ms):
 
 | Function | Built-in | Rul | Zig (C) | Zig/Rul |
 |---|---|---|---|---|
-| sqrt | 92.3 | 24.1 | 23.4 | 0.97x |
-| abs | 19.7 | 21.3 | 20.3 | 0.95x |
-| add | 26.1 | 27.2 | 25.7 | 0.95x |
-| mul | 24.3 | 25.0 | 24.3 | 0.97x |
-| div | 25.2 | 28.1 | 26.7 | 0.95x |
-| least | 134.4 | 56.8 | 55.6 | 0.98x |
-| greatest | 132.0 | 52.6 | 55.5 | 1.05x |
-| x*y+z | 35.7 | 38.1 | 37.7 | 0.99x |
+| sqrt | 79.9 | 22.4 | 21.6 | 0.96x |
+| abs | 19.5 | 21.4 | 21.5 | 1.00x |
+| add | 28.8 | 29.0 | 28.7 | 0.99x |
+| mul | 29.1 | 29.6 | 30.9 | 1.05x |
+| div | 35.2 | 37.1 | 30.0 | 0.81x |
+| least | 125.3 | 50.1 | 50.6 | 1.01x |
+| greatest | 143.5 | 59.3 | 50.5 | 0.85x |
+| x*y+z | 38.3 | 34.5 | 33.6 | 0.97x |
 
-Kernel alone, outside DuckDB. An empty Rul call costs about 102 ns with one input, 106 ns with two and 110 ns with three. Subtracting it gives the kernel's own time, which is what judges Rul's code (ratio is Zig time / Rul time, above 1 means Rul is faster):
+`div` and `greatest` vary from run to run by more than the gap; with 4 threads they come out at 1.07x and 1.03x.
+
+Kernel alone, outside DuckDB. An empty Rul call costs 86 to 105 ns. Subtracting it gives the kernel's own time (ratio is Zig time / Rul time, above 1 means Rul is faster):
 
 | Rows | Unary (sqrt, abs, floor, ceil) | Binary (+ - * /, least, greatest) | x*y+z |
 |---|---|---|---|
-| 2048 | 1.01 to 1.29x | 0.81 to 1.00x | 0.91x |
-| 16384 | 0.96 to 1.00x | 0.92 to 1.00x | 0.99x |
-| 4M | 0.98 to 1.00x | 0.98 to 1.07x | 0.88 to 0.97x |
+| 2048 | 0.99 to 1.36x | 0.74 to 1.13x | 0.94x |
+| 16384 | 1.00 to 1.12x | 0.99 to 1.24x | 0.99x |
+| 4M | 0.91 to 1.02x | 0.87 to 1.11x | 1.05x |
 
-With the call included, Rul is 0.63 to 0.96x at 2048 rows, because the call is 15 to 35% of a cheap kernel. The binary kernels lag at 2048 rows even without the call: Rul's loop handles one AVX2 register per iteration with two branches, while LLVM unrolls the Zig loop.
+The branch unrolls the AVX2 loop four times (16 rows per iteration, one branch). At 16,384 rows every function now matches or beats Zig. At 2,048 rows `-`, `*`, `least` and `greatest` still trail at 0.74 to 0.83x: Zig finishes 2,048 rows in about 280 ns, so the 20 to 50 ns Rul spends setting up the loop and finishing the last rows shows. With the call included, the call is 17 to 24% of a 2,048-row binary kernel.
 
-DuckDB's built-in `sqrt`, `least` and `greatest` are 2.4 to 3.8x slower than both Rul and Zig, so that gain comes from replacing DuckDB's implementation, not from Rul itself.
+DuckDB's built-in `sqrt`, `least` and `greatest` are 2.4 to 3.6x slower than both Rul and Zig, so that gain comes from replacing DuckDB's implementation, not from Rul itself.
+
+Raw output: `rul-bench/f64-col-opt/run-10M-r2-2026-12-17.txt` in the project files.
 
 ## Stage 4: `hash(BIGINT)`
 
@@ -137,41 +141,52 @@ At a million rows per call the loop waits on memory, so the gain shrinks. In Duc
 
 Raw output: `rul-bench/int-loop-opt/` in the project files.
 
+With `f64-col-opt` (which keeps this code), the 10M-row run gives the same picture: 0.25 ns per row against 0.69 for the C loop at 2,048 rows (2.75x), and 30.6 ms against 32.6 ms for the built-in `hash` in DuckDB with 1 thread.
+
 ## Stage 2: filters on DOUBLE
 
 DuckDB 2.0.1 orders DOUBLE totally: NaN equals NaN and is greater than every other value (+inf included), and -0.0 equals 0.0. `src/cmp.zig` registers, for `rul_` and `zig_`, functions that return BOOLEAN and follow that rule: `gt`, `lt`, `eq`, `between` (`x > lo AND x < hi`) and `outside` (`x < lo OR x > hi`), plus `gt_ieee`, `lt_ieee` and `eq_ieee`, the bare compare, timed to see what the NaN rule costs (they differ from DuckDB on NaN by design).
 
-Two Rul limits shape the kernels:
+How the Rul kernels work, with the `f64-col-opt` compiler:
 
-- A C export cannot hand back a mask region (only u8, i64 or f64 buffers), and a columnar kernel cannot mix SIMD columns with scalar loads or stores. So the Rul kernel writes 1.0/0.0 as DOUBLE and the shim turns that into BOOLEAN bytes; that pass is counted against Rul.
-- A columnar kernel has no vector `MaskNot`, so the NaN rule is done with arithmetic on 1.0/0.0 (see `kernels/gen.py`).
+- Each export writes the BOOLEAN bytes straight into DuckDB's result vector (a mutable `bool` mask buffer, one byte per row). Before this branch a C export could only hand back u8, i64 or f64 buffers, so the kernel wrote 1.0/0.0 as DOUBLE and a shim pass turned it into bytes.
+- A columnar kernel still has no vector `MaskNot`, so the NaN rule is built from compares on `u(v) = 1.0 if v is not NaN, else 0.0` (see `kernels/gen.py`).
 
-The shim also applies three-valued logic for AND and OR where an input is NULL (a false side makes AND false, a true side makes OR true).
+The callback applies three-valued logic for AND and OR where an input is NULL (a false side makes AND false, a true side makes OR true).
 
 Results on 10,000,000 rows, Dec 17, 2026, Xeon 2.1 GHz with 4 CPUs. Checks: lengths 0 to 4,096 against a scalar reference, 3,888 pairs and triples of special values (NULL, ±0, ±NaN, ±inf, subnormal, DBL_MAX) through DuckDB, then 7 expressions on every row (value and NULL) and the row set of `WHERE`: **0 differences** for both `rul_` and `zig_`.
 
-In DuckDB, 1 thread, ms (reading the columns alone: 30):
+In DuckDB, 1 thread, ms (reading the columns alone: 24):
 
 | expression | built-in | rul_ | zig_ | C / Rul |
 |---|---|---|---|---|
-| `count_if(x > y)` | 38 | 35 | 27 | 0.78x |
-| `count_if(x > 0.5)` | 29 | 42 | 28 | 0.67x |
-| `count_if(x = y)` | 34 | 34 | 27 | 0.79x |
-| `count_if(x > -0.5 AND x < 0.5)` | 44 | 47 | 40 | 0.85x |
-| `count_if(x < y OR x > z)` | 58 | 58 | 51 | 0.88x |
-| `WHERE x > y` | 31 | 82 | 78 | 0.94x |
-| `WHERE x > -0.5 AND x < 0.5` | 35 | 96 | 83 | 0.87x |
+| `count_if(x > y)` | 35.2 | 34.1 | 29.3 | 0.86x |
+| `count_if(x > 0.5)` | 25.6 | 32.5 | 27.7 | 0.85x |
+| `count_if(x = y)` | 35.3 | 36.8 | 24.5 | 0.67x |
+| `count_if(x > -0.5 AND x < 0.5)` | 38.5 | 40.1 | 33.6 | 0.84x |
+| `count_if(x > y AND x < z)` | 62.9 | 47.2 | 50.2 | 1.06x |
+| `count_if(x < y OR x > z)` | 68.2 | 47.5 | 44.7 | 0.94x |
+| `count_if(x = y)`, IEEE compare | 34.6 | 28.7 | 37.7 | 1.31x |
+| `WHERE x > y` | 49.3 | 78.5 | 66.5 | 0.85x |
+| `WHERE x < y OR x > z` | 119.0 | 70.5 | 60.7 | 0.86x |
 
-In `WHERE`, DuckDB's own compare is 2.5 to 3x faster than any function of ours, Zig included: its filter works on selection vectors and never builds a BOOLEAN column. A filter can only gain from Rul inside DuckDB itself (stage 7), not as a function.
+Rul beats the built-in on the two-sided filters (1.33x and 1.44x with `count_if`, 1.15x and 1.69x in `WHERE`). In a plain `WHERE x > y`, DuckDB's own compare still wins: its filter works on selection vectors and never builds a BOOLEAN column.
 
 Kernel alone, ns per row, empty call (about 120 ns) taken out:
 
-| op | rows | Rul kernel | Rul + shim | Zig (BOOLEAN) | Zig writing DOUBLE like Rul | C / (Rul + shim) | Zig DOUBLE / Rul kernel |
-|---|---|---|---|---|---|---|---|
-| gt | 2,048 | 0.40 | 0.51 | 0.13 | 0.16 | 0.26x | 0.39x |
-| gt | 1M | 0.94 | 1.30 | 0.62 | 0.91 | 0.47x | 0.97x |
-| between | 2,048 | 0.71 | 0.83 | 0.18 | 0.35 | 0.21x | 0.49x |
-| between | 1M | 1.21 | 1.48 | 0.89 | 1.17 | 0.60x | 0.97x |
-| gt_ieee | 2,048 | 0.27 | 0.35 | 0.10 | 0.12 | 0.27x | 0.44x |
+| op | rows | Rul before (kernel + shim) | Rul now | Zig | C / Rul now |
+|---|---|---|---|---|---|
+| gt_ieee | 2,048 | 0.35 | 0.09 | 0.07 | 0.73x |
+| gt_ieee | 1M | | 0.60 | 0.60 | 1.00x |
+| gt | 2,048 | 0.51 | 0.45 | 0.11 | 0.24x |
+| gt | 1M | 1.30 | 1.20 | 1.07 | 0.89x |
+| between | 2,048 | 0.83 | 0.75 | 0.26 | 0.34x |
+| between | 1M | 1.48 | 1.39 | 0.88 | 0.63x |
 
-At DuckDB's 2,048 rows, the data sits in cache and Rul's loop is the cost: one AVX2 register per iteration with no unrolling, and the 8-byte output. At 1M rows both sides wait on memory and Rul matches Zig given the same output shape. The NaN rule costs Rul about 50% over the bare compare (0.40 vs 0.27 ns per row), and Zig about 40%. Raw output: `run-10M-stage2-2026-12-17.txt` in the project files.
+The bare compare is now 4x faster than before and close to Zig. The DuckDB-order compares (`gt`, `lt`, `eq`, `between`, `outside`) gained only 10 to 15%: the NaN rule takes 7 vector instructions per 4 rows in Rul IR (two `x == x` compares, two ANDs with 1.0, two compares and an OR), where Zig needs about 3, and the loop is limited by the CPU's compare ports, not by memory. Closing that gap needs a vector `MaskNot` (or a NaN-aware compare) in Rul itself, which touches the verifier, the interpreter and every backend.
+
+Raw output: `rul-bench/f64-col-opt/run-10M-r2-2026-12-17.txt` in the project files (the earlier stage 2 run is `run-10M-stage2-2026-12-17.txt`).
+
+## ARM (aarch64)
+
+The same branch ports the work to the aarch64 backend: the NEON loop is unrolled four times (8 rows per iteration), the BOOLEAN mask store is shorter, and the integer-loop fast path from `int-loop-opt` (no per-row checks, four rows per iteration) is there too. It was checked under `qemu-aarch64` on this x86 machine only: all 25 exports of `kernels.rul` give the same bits as the old compiler, the compares match a C reference with DuckDB's rules, and `hash` matches. No ARM timings are given, because times under an emulator say nothing about a real ARM CPU.

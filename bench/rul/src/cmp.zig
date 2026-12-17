@@ -5,9 +5,9 @@
 //! function comes in two forms:
 //!   *_ieee   the bare SIMD compare, timed only, to see what the NaN rule costs (not bit-exact);
 //!   the rest follow DuckDB, with the NaN rule inside the Rul kernel (see kernels/gen.py).
-//! A Rul C export cannot hand back a mask, so the Rul kernel writes 1.0/0.0 into a DOUBLE scratch
-//! buffer and the shim turns that into DuckDB's BOOLEAN (one byte, 0 or 1). That pass counts
-//! against Rul. The Zig baseline writes the BOOLEAN bytes directly.
+//! The Rul kernel writes a bool mask, one byte per row (0 or 1), which is DuckDB's BOOLEAN, so it
+//! writes straight into DuckDB's result vector, like the Zig baseline. (Before the Rul compiler
+//! allowed mask buffers in C exports, it wrote 1.0/0.0 as DOUBLE and the shim converted them.)
 
 const std = @import("std");
 const c = @import("c");
@@ -109,27 +109,6 @@ fn zigLoopT(comptime id: OpId, in: [3][*]const f64, out: [*]u8, n: usize) void {
     while (i < n) : (i += 1) out[i] = @intFromBool(evalOne(id, in[0][i], in[1][i], in[2][i]));
 }
 
-/// The same work with Rul's output shape (1.0/0.0 as DOUBLE), to split the gap into what the
-/// 8-byte output costs and what Rul's code costs.
-fn zigLoopF64T(comptime id: OpId, in: [3][*]const f64, out: [*]f64, n: usize) void {
-    const of: V = @splat(1.0);
-    const zf: V = @splat(0.0);
-    var i: usize = 0;
-    while (i + W <= n) : (i += W) {
-        const x: V = in[0][i..][0..W].*;
-        const y: V = in[1][i..][0..W].*;
-        const z: V = in[2][i..][0..W].*;
-        out[i..][0..W].* = @select(f64, evalVec(id, x, y, z) != zero, of, zf);
-    }
-    while (i < n) : (i += 1) out[i] = if (evalOne(id, in[0][i], in[1][i], in[2][i])) 1.0 else 0.0;
-}
-
-fn zigLoopF64(id: OpId, in: [3][*]const f64, out: [*]f64, n: usize) void {
-    switch (id) {
-        inline else => |t| zigLoopF64T(t, in, out, n),
-    }
-}
-
 fn zigLoop(id: OpId, in: [3][*]const f64, out: [*]u8, n: usize) void {
     switch (id) {
         inline else => |t| zigLoopT(t, in, out, n),
@@ -138,38 +117,20 @@ fn zigLoop(id: OpId, in: [3][*]const f64, out: [*]u8, n: usize) void {
 
 // ---------------------------------------------------------------- Rul
 
-fn callRul(oi: usize, in: [3][*]const f64, out: [*]f64, n: usize) i32 {
+/// Rul kernel: DuckDB BOOLEAN bytes straight into out.
+fn callRul(oi: usize, in: [3][*]const f64, out: [*]u8, n: usize) i32 {
     const len = n * 8;
     const a = [3]c.rul_slice_t{
         .{ .ptr = in[0], .byte_len = len },
         .{ .ptr = in[1], .byte_len = len },
         .{ .ptr = in[2], .byte_len = len },
     };
-    var o = c.rul_slice_mut_t{ .ptr = out, .byte_len = len };
+    var o = c.rul_slice_mut_t{ .ptr = out, .byte_len = n };
     const r: Res = if (ops[oi].arity == 2)
         @as(Fn2, @ptrCast(ops[oi].rul))(&a[0], &a[1], &o, @intCast(n))
     else
         @as(Fn3, @ptrCast(ops[oi].rul))(&a[0], &a[1], &a[2], &o, @intCast(n));
     return r.status;
-}
-
-/// The shim's own pass: 1.0/0.0 from the Rul kernel into BOOLEAN bytes.
-fn toBool(src: [*]const f64, dst: [*]u8, n: usize) void {
-    const zf: V = @splat(0);
-    var i: usize = 0;
-    while (i + W <= n) : (i += W) {
-        const v: V = src[i..][0..W].*;
-        dst[i..][0..W].* = b8(v != zf);
-    }
-    while (i < n) : (i += 1) dst[i] = @intFromBool(src[i] != 0);
-}
-
-/// Rul kernel plus the shim pass. tmp holds n DOUBLEs.
-fn rulBool(oi: usize, in: [3][*]const f64, tmp: [*]f64, out: [*]u8, n: usize) i32 {
-    const st = callRul(oi, in, tmp, n);
-    if (st != 0) return st;
-    toBool(tmp, out, n);
-    return 0;
 }
 
 // ---------------------------------------------------------------- DuckDB functions
@@ -194,8 +155,7 @@ fn cmpCb(info: c.duckdb_function_info, input: c.duckdb_data_chunk, output: c.duc
     const out: [*]u8 = @ptrCast(c.duckdb_vector_get_data(output));
     switch (impl.kind) {
         .rul => {
-            var tmp: [VEC]f64 = undefined;
-            const st = if (n > VEC) 71 else rulBool(impl.op, in, &tmp, out, n);
+            const st = if (n > VEC) 71 else callRul(impl.op, in, out, n);
             if (st != 0) {
                 var buf: [64]u8 = undefined;
                 const msg = std.fmt.bufPrintSentinel(&buf, "rul kernel failed with status {d}", .{st}, 0) catch "rul kernel failed";
@@ -310,8 +270,6 @@ fn tailCheck(big: std.mem.Allocator) !usize {
     var bufs: [3][]f64 = undefined;
     for (&bufs) |*b| b.* = try big.alloc(f64, cap);
     defer for (bufs) |b| big.free(b);
-    const tmp = try big.alloc(f64, cap);
-    defer big.free(tmp);
     const out = try big.alloc(u8, cap);
     defer big.free(out);
     const pool = [_]f64{ 0.0, -0.0, 1.0, -1.0, 0.5, std.math.nan(f64), -std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64), 1e-310 };
@@ -326,7 +284,7 @@ fn tailCheck(big: std.mem.Allocator) !usize {
         var n: usize = 0;
         while (n <= 4096) : (n += if (n < 70 or (n >= 2040 and n < 2056)) 1 else 997) {
             @memset(out, 0xAA);
-            if (rulBool(oi, in, tmp.ptr, out.ptr, n) != 0) return error.RulTrap;
+            if (callRul(oi, in, out.ptr, n) != 0) return error.RulTrap;
             for (0..n) |i| {
                 if (out[i] != @intFromBool(evalOne(ops[oi].id, in[0][i], in[1][i], in[2][i]))) bad += 1;
             }
@@ -486,15 +444,15 @@ fn timing(a: std.mem.Allocator, io: std.Io, con: c.duckdb_connection, rows: usiz
     }
 }
 
-/// The kernels alone, outside DuckDB. "rul" is the kernel (1.0/0.0 out) minus an empty call of the
-/// same arity; "rul+shim" adds the pass to BOOLEAN bytes, which is what DuckDB needs.
+/// The kernels alone, outside DuckDB. Both sides write BOOLEAN bytes. "rul-call" is the Rul time
+/// minus an empty Rul call of the same arity.
 fn kernelOnly(io: std.Io, big: std.mem.Allocator, reps: usize) !void {
     std.debug.print("\n-- Kernel only, no DuckDB: ns per row, median of {d} (>1x means Rul is faster)\n", .{reps});
     const max_len: usize = 1 << 20;
     var bufs: [3][]f64 = undefined;
     for (&bufs) |*b| b.* = try big.alloc(f64, max_len);
     defer for (bufs) |b| big.free(b);
-    const tmp = try big.alloc(f64, max_len);
+    const tmp = try big.alloc(f64, 2048);
     defer big.free(tmp);
     const out = try big.alloc(u8, max_len);
     defer big.free(out);
@@ -525,22 +483,18 @@ fn kernelOnly(io: std.Io, big: std.mem.Allocator, reps: usize) !void {
         noop[k] = m.stat(scratch).med;
     }
     std.debug.print("empty Rul call: {d:.1} ns with 2 inputs, {d:.1} ns with 3\n", .{ noop[0], noop[1] });
-    std.debug.print("{s:<8} {s:>8} {s:>9} {s:>10} {s:>10} {s:>8} {s:>9} | {s:>10} {s:>14} {s:>15} {s:>17}\n", .{ "op", "len", "rul", "rul-call", "rul+shim", "zig", "zig f64", "zig/rul", "zig/rul-call", "zig/(rul+shim)", "zig f64/rul-call" });
+    std.debug.print("{s:<8} {s:>8} {s:>9} {s:>10} {s:>8} | {s:>10} {s:>14}\n", .{ "op", "len", "rul", "rul-call", "zig", "zig/rul", "zig/rul-call" });
     for (0..ops.len) |oi| for ([_]usize{ 2048, 16384, 65536, max_len }) |len| {
         const reps_in: usize = @max(1, (32 << 20) / len);
-        var med: [4]f64 = undefined;
-        for (0..4) |k| {
+        var med: [2]f64 = undefined;
+        for (0..2) |k| {
             for (0..reps) |r| {
                 const t0 = m.nowNs(io);
                 for (0..reps_in) |_| {
-                    switch (k) {
-                        0 => if (callRul(oi, in, tmp.ptr, len) != 0) return error.RulTrap,
-                        1 => if (rulBool(oi, in, tmp.ptr, out.ptr, len) != 0) return error.RulTrap,
-                        2 => zigLoop(ops[oi].id, in, out.ptr, len),
-                        else => zigLoopF64(ops[oi].id, in, tmp.ptr, len),
-                    }
+                    if (k == 0) {
+                        if (callRul(oi, in, out.ptr, len) != 0) return error.RulTrap;
+                    } else zigLoop(ops[oi].id, in, out.ptr, len);
                     std.mem.doNotOptimizeAway(out[len - 1]);
-                    std.mem.doNotOptimizeAway(tmp[len - 1]);
                 }
                 scratch[r] = @as(f64, @floatFromInt(m.nowNs(io) - t0)) / @as(f64, @floatFromInt(reps_in * len));
             }
@@ -548,7 +502,7 @@ fn kernelOnly(io: std.Io, big: std.mem.Allocator, reps: usize) !void {
         }
         const call = noop[ops[oi].arity - 2] / @as(f64, @floatFromInt(len));
         const kern = med[0] - call;
-        std.debug.print("{s:<8} {d:>8} {d:>9.3} {d:>10.3} {d:>10.3} {d:>8.3} {d:>9.3} | {d:>9.2}x {d:>13.2}x {d:>14.2}x {d:>16.2}x\n", .{ @tagName(ops[oi].id), len, med[0], kern, med[1] - call, med[2], med[3], med[2] / med[0], med[2] / kern, med[2] / (med[1] - call), med[3] / kern });
+        std.debug.print("{s:<8} {d:>8} {d:>9.3} {d:>10.3} {d:>8.3} | {d:>9.2}x {d:>13.2}x\n", .{ @tagName(ops[oi].id), len, med[0], kern, med[1], med[1] / med[0], med[1] / kern });
     };
 }
 
