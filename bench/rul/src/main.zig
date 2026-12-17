@@ -1,4 +1,4 @@
-//! Rul vs DuckDB harness, stages 0 and 1 of the plan "Plan thay thế module DuckDB bằng Rul".
+//! Rul vs DuckDB harness for the plan "Plan thay thế module DuckDB bằng Rul": stages 0, 1 and 4.
 //!
 //! Each DOUBLE op in `ops` is registered in DuckDB 2.0.1 twice:
 //!   rul_<op>  calls the Rul kernel (librulk.so, C ABI) once per data chunk
@@ -12,6 +12,7 @@
 //!   6. more than 64 threads calling the Rul library at once (its context pool has 64 slots)
 const std = @import("std");
 const c = @import("c");
+const hash = @import("hash.zig");
 
 const ro = [*c]const c.rul_slice_t;
 const rw = [*c]c.rul_slice_mut_t;
@@ -223,7 +224,7 @@ fn registerAll(con: c.duckdb_connection) !void {
     }
 }
 
-fn exec(con: c.duckdb_connection, sql: []const u8) !void {
+pub fn exec(con: c.duckdb_connection, sql: []const u8) !void {
     var buf: [4096]u8 = undefined;
     const z = try std.fmt.bufPrintSentinel(&buf, "{s}", .{sql}, 0);
     var res: c.duckdb_result = undefined;
@@ -448,13 +449,13 @@ fn bitExact(big: std.mem.Allocator, a: std.mem.Allocator, con: c.duckdb_connecti
 
 // ---------------------------------------------------------------- 4. timing in DuckDB
 
-fn nowNs(io: std.Io) i128 {
+pub fn nowNs(io: std.Io) i128 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
 }
 
-const Stat = struct { med: f64, p95: f64 };
+pub const Stat = struct { med: f64, p95: f64 };
 
-fn stat(xs: []f64) Stat {
+pub fn stat(xs: []f64) Stat {
     std.mem.sort(f64, xs, {}, std.sort.asc(f64));
     const p95_i = @min(xs.len - 1, (xs.len * 95 + 99) / 100 - 1);
     const med = if (xs.len % 2 == 1) xs[xs.len / 2] else (xs[xs.len / 2 - 1] + xs[xs.len / 2]) / 2;
@@ -462,7 +463,7 @@ fn stat(xs: []f64) Stat {
 }
 
 /// 3 warm-up runs, then `reps` timed runs.
-fn timeQuery(io: std.Io, con: c.duckdb_connection, sql: []const u8, reps: usize, scratch: []f64) !Stat {
+pub fn timeQuery(io: std.Io, con: c.duckdb_connection, sql: []const u8, reps: usize, scratch: []f64) !Stat {
     for (0..3) |_| try exec(con, sql);
     for (0..reps) |r| {
         const t0 = nowNs(io);
@@ -581,6 +582,8 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(arena);
     const rows: usize = if (argv.len > 1) try std.fmt.parseInt(usize, argv[1], 10) else 1_000_000;
     const reps: usize = if (argv.len > 2) try std.fmt.parseInt(usize, argv[2], 10) else 10;
+    // Third argument: which stages to run, e.g. "1" or "4"; all of them by default.
+    const stages: []const u8 = if (argv.len > 3) argv[3] else "14";
 
     var db: c.duckdb_database = null;
     if (c.duckdb_open(null, &db) != c.DuckDBSuccess) return error.Open;
@@ -592,6 +595,14 @@ pub fn main(init: std.process.Init) !void {
     const cpus = std.Thread.getCpuCount() catch 1;
     std.debug.print("DuckDB {s}, rows={d}, reps={d}, cpus={d}\n", .{ c.duckdb_library_version(), rows, reps, cpus });
     try registerAll(con);
+    try hash.register(con);
+
+    if (std.mem.indexOfScalar(u8, stages, '1') == null) {
+        const hbad = try hash.run(arena, init.io, big, con, rows, reps, cpus);
+        std.debug.print("\nRESULT stage 4: mismatches {d}\n", .{hbad});
+        if (hbad != 0) std.process.exit(1);
+        return;
+    }
 
     const tail_bad = try tailCheck(big);
     const probe_diffs = try probe(arena, con);
@@ -617,6 +628,10 @@ pub fn main(init: std.process.Init) !void {
     try kernelOnly(init.io, big, reps);
     try manyThreads(arena, con);
 
-    std.debug.print("\nRESULT: tail mismatches {d}, special-value differences {d}, bulk mismatched rows {d}\n", .{ tail_bad, probe_diffs, bad });
-    if (bad != 0 or tail_bad != 0) std.process.exit(1);
+    var hbad: usize = 0;
+    if (std.mem.indexOfScalar(u8, stages, '4') != null) hbad = try hash.run(arena, init.io, big, con, rows, reps, cpus);
+
+    std.debug.print("\nRESULT stage 1: tail mismatches {d}, special-value differences {d}, bulk mismatched rows {d}\n", .{ tail_bad, probe_diffs, bad });
+    if (std.mem.indexOfScalar(u8, stages, '4') != null) std.debug.print("RESULT stage 4: mismatches {d}\n", .{hbad});
+    if (bad != 0 or tail_bad != 0 or hbad != 0) std.process.exit(1);
 }

@@ -1,4 +1,4 @@
-# Rul kernels inside DuckDB (stage 0 and 1)
+# Rul kernels inside DuckDB (stages 0, 1 and 4)
 
 This harness checks whether [Rul](https://github.com/rul-lang/rul) can replace DuckDB's own per-row DOUBLE functions. It registers each Rul kernel as a DuckDB scalar function, compares the result bit by bit with DuckDB's built-in function, and times both. A Zig `@Vector(4, f64)` version of each function is the "C" baseline.
 
@@ -14,9 +14,10 @@ Functions: `sqrt`, `abs`, `floor`, `ceil`, `+`, `-`, `*`, `/`, `least`, `greates
 
 ```
 cd bench/rul
-python3 kernels/gen_f64.py > kernels/f64.rul    # only after editing the generator
+python3 kernels/gen.py > kernels/kernels.rul     # only after editing the generator
 zig build -Doptimize=ReleaseFast -Dduckdb_dir=/path/to/duckdb -Drul=/path/to/rul
-./zig-out/bin/rulbench 10000000 5               # rows, timing runs
+./zig-out/bin/rulbench 10000000 5               # rows, timing runs; stages 1 and 4
+./zig-out/bin/rulbench 100000000 3 4            # third argument picks stages: "1", "4" or "14"
 ```
 
 Run the binary from `bench/rul`: it finds `librulk.so` through a path relative to that directory. It exits with status 1 if any bit differs.
@@ -66,3 +67,33 @@ Kernel alone, outside DuckDB. An empty Rul call costs about 102 ns with one inpu
 With the call included, Rul is 0.63 to 0.96x at 2048 rows, because the call is 15 to 35% of a cheap kernel. The binary kernels lag at 2048 rows even without the call: Rul's loop handles one AVX2 register per iteration with two branches, while LLVM unrolls the Zig loop.
 
 DuckDB's built-in `sqrt`, `least` and `greatest` are 2.4 to 3.8x slower than both Rul and Zig, so that gain comes from replacing DuckDB's implementation, not from Rul itself.
+
+## Stage 4: `hash(BIGINT)`
+
+DuckDB 2.0.1 hashes a BIGINT with MurmurHash64 (`x ^= x >> 32; x *= 0xd6e8feb86659fd93; x ^= x >> 32; x *= M; x ^= x >> 32`), and a NULL hashes to `0xbf58476d1ce4e5b9`; the result is UBIGINT and never NULL. `src/hash.zig` registers three functions on BIGINT and checks each against the built-in `hash()`:
+
+- `rul_hash`: the Rul loop, one row per iteration.
+- `rul_hash4`: the same loop written with four rows per iteration in the Rul IR, then a one-row tail loop.
+- `zig_hash`: a plain Zig loop (LLVM makes it scalar and unrolls it four times; no AVX-512 multiply).
+
+The kernel writes every row and the callback then writes the NULL hash into NULL rows. The test table mixes NULL, 0, -1, 1, INT64_MIN, INT64_MAX, small values and random 64-bit values. A Rul loop without `cap DIVERGE` needs a bound proof, so a single call takes at most 1,000,000 rows; the harness checks that 1,000,001 rows returns a nonzero status (70).
+
+Results on 100,000,000 rows (10^8, 100,000 NULL), Dec 17, 2026, Xeon 2.1 GHz with 4 CPUs:
+
+| | built-in | rul_hash | rul_hash4 | zig_hash |
+|---|---|---|---|---|
+| Mismatched rows vs built-in | | 0 | 0 | 0 |
+| DuckDB, 1 thread, ms (column alone 255) | 381 | 522 | 420 | 368 |
+| C / Rul in DuckDB, 1 thread | | 0.71x | 0.88x | |
+| DuckDB, 4 threads, ms (column alone 55) | 80 | 114 | 114 | 95 |
+
+Kernel alone, outside DuckDB, ns per row, with the cost of an empty Rul call (104 ns) taken out:
+
+| rows per call | rul_hash | rul_hash4 | zig | C / Rul (plain, x4) |
+|---|---|---|---|---|
+| 2,048 | 1.17 | 1.02 | 0.63 to 0.70 | 0.54x, 0.69x |
+| 16,384 | 1.17 | 1.10 | 0.63 to 0.66 | 0.54x, 0.61x |
+| 65,536 | 1.21 | 1.03 | 0.61 to 0.63 | 0.52x, 0.59x |
+| 1,000,000 | 1.39 | 1.13 | 0.76 to 0.87 | 0.62x, 0.67x |
+
+The empty call is under 5% of a 2,048-row call, so the gap is in the loop itself: Rul emits one scalar multiply chain per row with a bounds check on each load and store, while LLVM unrolls and overlaps four. Writing the unrolled loop by hand in Rul recovers about a third of the gap. Raw output: `run-100M-stage4-2026-12-17.txt` in the project files.

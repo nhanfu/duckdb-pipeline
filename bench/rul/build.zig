@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
     const hdr = rk.addOutputFileArg("rulk.h");
     rk.addArg("-o");
     const so = rk.addOutputFileArg("librulk.so");
-    rk.addFileArg(b.path("kernels/f64.rul"));
+    rk.addFileArg(b.path("kernels/kernels.rul"));
 
     const tc = b.addTranslateC(.{
         .root_source_file = b.path("src/c.h"),
