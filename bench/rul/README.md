@@ -1,4 +1,4 @@
-# Rul kernels inside DuckDB (stages 0, 1 and 4)
+# Rul kernels inside DuckDB (stages 0, 1, 2 and 4)
 
 This harness checks whether [Rul](https://github.com/rul-lang/rul) can replace DuckDB's own per-row DOUBLE functions. It registers each Rul kernel as a DuckDB scalar function, compares the result bit by bit with DuckDB's built-in function, and times both. A Zig `@Vector(4, f64)` version of each function is the "C" baseline.
 
@@ -16,8 +16,8 @@ Functions: `sqrt`, `abs`, `floor`, `ceil`, `+`, `-`, `*`, `/`, `least`, `greates
 cd bench/rul
 python3 kernels/gen.py > kernels/kernels.rul     # only after editing the generator
 zig build -Doptimize=ReleaseFast -Dduckdb_dir=/path/to/duckdb -Drul=/path/to/rul
-./zig-out/bin/rulbench 10000000 5               # rows, timing runs; stages 1 and 4
-./zig-out/bin/rulbench 100000000 3 4            # third argument picks stages: "1", "4" or "14"
+./zig-out/bin/rulbench 10000000 5               # rows, timing runs; stages 1, 2 and 4
+./zig-out/bin/rulbench 100000000 3 4            # third argument picks stages, e.g. "2", "4" or "124"
 ```
 
 Run the binary from `bench/rul`: it finds `librulk.so` through a path relative to that directory. It exits with status 1 if any bit differs.
@@ -97,3 +97,42 @@ Kernel alone, outside DuckDB, ns per row, with the cost of an empty Rul call (10
 | 1,000,000 | 1.39 | 1.13 | 0.76 to 0.87 | 0.62x, 0.67x |
 
 The empty call is under 5% of a 2,048-row call, so the gap is in the loop itself: Rul emits one scalar multiply chain per row with a bounds check on each load and store, while LLVM unrolls and overlaps four. Writing the unrolled loop by hand in Rul recovers about a third of the gap. Raw output: `run-100M-stage4-2026-12-17.txt` in the project files.
+
+## Stage 2: filters on DOUBLE
+
+DuckDB 2.0.1 orders DOUBLE totally: NaN equals NaN and is greater than every other value (+inf included), and -0.0 equals 0.0. `src/cmp.zig` registers, for `rul_` and `zig_`, functions that return BOOLEAN and follow that rule: `gt`, `lt`, `eq`, `between` (`x > lo AND x < hi`) and `outside` (`x < lo OR x > hi`), plus `gt_ieee`, `lt_ieee` and `eq_ieee`, the bare compare, timed to see what the NaN rule costs (they differ from DuckDB on NaN by design).
+
+Two Rul limits shape the kernels:
+
+- A C export cannot hand back a mask region (only u8, i64 or f64 buffers), and a columnar kernel cannot mix SIMD columns with scalar loads or stores. So the Rul kernel writes 1.0/0.0 as DOUBLE and the shim turns that into BOOLEAN bytes; that pass is counted against Rul.
+- A columnar kernel has no vector `MaskNot`, so the NaN rule is done with arithmetic on 1.0/0.0 (see `kernels/gen.py`).
+
+The shim also applies three-valued logic for AND and OR where an input is NULL (a false side makes AND false, a true side makes OR true).
+
+Results on 10,000,000 rows, Dec 17, 2026, Xeon 2.1 GHz with 4 CPUs. Checks: lengths 0 to 4,096 against a scalar reference, 3,888 pairs and triples of special values (NULL, ±0, ±NaN, ±inf, subnormal, DBL_MAX) through DuckDB, then 7 expressions on every row (value and NULL) and the row set of `WHERE`: **0 differences** for both `rul_` and `zig_`.
+
+In DuckDB, 1 thread, ms (reading the columns alone: 30):
+
+| expression | built-in | rul_ | zig_ | C / Rul |
+|---|---|---|---|---|
+| `count_if(x > y)` | 38 | 35 | 27 | 0.78x |
+| `count_if(x > 0.5)` | 29 | 42 | 28 | 0.67x |
+| `count_if(x = y)` | 34 | 34 | 27 | 0.79x |
+| `count_if(x > -0.5 AND x < 0.5)` | 44 | 47 | 40 | 0.85x |
+| `count_if(x < y OR x > z)` | 58 | 58 | 51 | 0.88x |
+| `WHERE x > y` | 31 | 82 | 78 | 0.94x |
+| `WHERE x > -0.5 AND x < 0.5` | 35 | 96 | 83 | 0.87x |
+
+In `WHERE`, DuckDB's own compare is 2.5 to 3x faster than any function of ours, Zig included: its filter works on selection vectors and never builds a BOOLEAN column. A filter can only gain from Rul inside DuckDB itself (stage 7), not as a function.
+
+Kernel alone, ns per row, empty call (about 120 ns) taken out:
+
+| op | rows | Rul kernel | Rul + shim | Zig (BOOLEAN) | Zig writing DOUBLE like Rul | C / (Rul + shim) | Zig DOUBLE / Rul kernel |
+|---|---|---|---|---|---|---|---|
+| gt | 2,048 | 0.40 | 0.51 | 0.13 | 0.16 | 0.26x | 0.39x |
+| gt | 1M | 0.94 | 1.30 | 0.62 | 0.91 | 0.47x | 0.97x |
+| between | 2,048 | 0.71 | 0.83 | 0.18 | 0.35 | 0.21x | 0.49x |
+| between | 1M | 1.21 | 1.48 | 0.89 | 1.17 | 0.60x | 0.97x |
+| gt_ieee | 2,048 | 0.27 | 0.35 | 0.10 | 0.12 | 0.27x | 0.44x |
+
+At DuckDB's 2,048 rows, the data sits in cache and Rul's loop is the cost: one AVX2 register per iteration with no unrolling, and the 8-byte output. At 1M rows both sides wait on memory and Rul matches Zig given the same output shape. The NaN rule costs Rul about 50% over the bare compare (0.40 vs 0.27 ns per row), and Zig about 40%. Raw output: `run-10M-stage2-2026-12-17.txt` in the project files.
